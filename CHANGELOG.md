@@ -5,6 +5,12 @@ own list: [server/CHANGELOG.md](server/CHANGELOG.md). Each release's notes on Gi
 
 Entries before 0.2.0 were written afterwards, from the git history.
 
+## [Unreleased]
+
+### Fixed
+
+- Measuring sounds: a sound package the reader cannot read (some made with old engine versions) no longer ends its whole pack. Its audio is read straight from the file when it is stored there, and Play uses the same fallback.
+
 ## [0.4.0] - 2026-11-25
 
 ### New

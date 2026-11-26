@@ -70,10 +70,12 @@ static class Sounds
         foreach (string key in provider.Files.Keys.Where(k => k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase) && listed?.Contains(k) != false).Order(StringComparer.Ordinal))
         {
             byte[]? bytes = Wav(provider, key, out string? name);
-            if (name is null)
+            if (name is null && listed is null)
             {
                 continue;  // not a sound
             }
+
+            name ??= Path.GetFileNameWithoutExtension(key);  // the index says it is a sound; the package could not be read
 
             string path = "/Game/" + key["Content/".Length..^".uasset".Length] + "." + name;
             if (bytes is null || Pcm.Parse(bytes) is not { } pcm)
@@ -152,14 +154,16 @@ static class Sounds
 
             return Inline(file);
         }
-        catch (Exception e) when (e is not OutOfMemoryException)
+        catch (Exception e)
         {
+            // Out of memory included: a package the reader misreads (old engine versions) states a nonsense size, and
+            // the allocation that fails was never made. One such sound must not lose the pack's other sounds.
             if (Environment.GetEnvironmentVariable("SHELF_DEBUG") is not null)
             {
                 Console.Error.WriteLine($"{key}: {e.GetType().Name}: {e.Message}");
             }
 
-            return null;
+            return Inline(Path.Combine(_pack, key));
         }
     }
 }
