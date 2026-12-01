@@ -194,7 +194,11 @@ def download(item, packs, token, stage_root):
             break
     if raw is None or hashlib.sha1(raw).hexdigest() != info.get('manifestHash', hashlib.sha1(raw).hexdigest()):
         raise RuntimeError('manifest could not be fetched or does not match its hash')
-    m = Manifest.read_all(raw)
+    if raw.lstrip()[:1] == b'{':  # builds made for old engine versions still ship the older JSON manifest
+        from legendary.models.json_manifest import JSONManifest
+        m = JSONManifest.read_all(raw)
+    else:
+        m = Manifest.read_all(raw)
     bases = [dp['manifestUrl'].split('?')[0].rsplit('/', 1)[0] for dp in info['distributionPoints']]
     need = {p.guid_num for fm in m.file_manifest_list.elements for p in fm.chunk_parts}
     chunks = [c for c in m.chunk_data_list.elements if c.guid_num in need]
