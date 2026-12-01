@@ -7,6 +7,8 @@ Entries before 0.2.0 were written afterwards, from the git history.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
 ### New
 
 - **Views.** The Assets page has a Views list in the left panel: Icons, Interface pieces, Code and systems, Characters and creatures, Animations, Weapons and armour, Buildings and environments, Props, Nature, Effects, Materials and textures, Sounds and music. Tick one to see only that. The sorting is worked out from each asset's kind, name and folder and from its pack, by fixed rules: no model and no service is involved.
