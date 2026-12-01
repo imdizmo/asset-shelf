@@ -20,6 +20,7 @@ public sealed class PacksView
     private const double CardMin = 250;
     private readonly ListBox _grid = new();
     private readonly StackPanel _tabs = new() { Orientation = Orientation.Horizontal, Spacing = 2 };
+    private readonly WrapPanel _filters = new() { Orientation = Orientation.Horizontal };
     private readonly Dictionary<Pack, Border> _cardOf = [];
     private List<Pack> _all = [];
     private List<Pack> _shown = [];
@@ -32,6 +33,21 @@ public sealed class PacksView
 
     /// <summary>A pack's origin gap to mark on its card ("Unknown origin", "Licence not saved"), or null; set by the window.</summary>
     public Func<Pack, string?> OriginFlag { get; set; } = _ => null;
+
+    /// <summary>The current project's fit for a pack ("Good", "Maybe", "Unknown", "Unlikely"); set by the window.</summary>
+    public Func<Pack, string> Fit { get; set; } = _ => "Unknown";
+
+    /// <summary>Whether the current project's words hide a pack; set by the window.</summary>
+    public Func<Pack, bool> Hidden { get; set; } = _ => false;
+
+    /// <summary>The tab: "all", "indexed" or "notshown".</summary>
+    public string TabKey { get => _tab; set => _tab = value; }
+
+    /// <summary>Only packs of this type, or all when null.</summary>
+    public string? PackType { get; set; }
+
+    /// <summary>Only packs judged one of these for the project; none = all. The window shares its own set (the Assets page's fit switches).</summary>
+    public HashSet<string> FitOn { get; set; } = [];
 
     public PacksView()
     {
@@ -57,7 +73,7 @@ public sealed class PacksView
             Padding = new Thickness(10, 6),
             BorderBrush = Look.Theme.BorderSubtle,
             BorderThickness = new Thickness(0, 0, 0, 1),
-            Child = _tabs,
+            Child = new StackPanel { Spacing = 4, Children = { _tabs, _filters } },
         };
         var middle = new DockPanel();
         DockPanel.SetDock(tabsBar, Dock.Top);
@@ -111,18 +127,27 @@ public sealed class PacksView
     {
         _all = packs.ToList();
         _search = search;
-        string[] words = search.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        // also by what the pack is (Sorting): its type, look and the game features its logic covers; a word finds its group's words too
+        string[][] words = [.. search.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(Sorting.Expand)];
         List<Pack> matching = _all.Where(p =>
         {
-            string text = string.Join(' ', [p.Title, p.Seller, p.Category, .. p.Tags]).ToLowerInvariant();
-            return words.All(w => text.Contains(w, StringComparison.Ordinal));
+            if (Hidden(p))
+            {
+                return false;
+            }
+
+            string text = string.Join(' ', [p.Title, p.Seller, p.Category, p.Type, p.Style, p.Theme, .. p.Also, .. p.Systems, .. p.Tags]).ToLowerInvariant();
+            return Sorting.Matches(text, words);
         }).ToList();
-        IEnumerable<Pack> pick = _tab switch
+        // the type and fit lists count from what the search and the tab leave, before themselves
+        List<Pack> inTab = _tab switch
         {
-            "indexed" => matching.Where(p => p.Indexed),
-            "waiting" => matching.Where(p => !p.Indexed),
+            "indexed" => matching.Where(p => p.Indexed).ToList(),
+            "notshown" => matching.Where(p => p.NotShown is not null).ToList(),
             _ => matching,
         };
+        Dictionary<string, string> fit = inTab.ToDictionary(p => p.Id, Fit);
+        IEnumerable<Pack> pick = inTab.Where(p => (PackType is null || p.Type == PackType) && (FitOn.Count == 0 || FitOn.Contains(fit[p.Id])));
         _shown = (_sort == "name"
             ? pick.OrderBy(p => MainWindow.ShortTitle(p.Title), StringComparer.OrdinalIgnoreCase)
             : pick.OrderByDescending(p => p.Acquired, StringComparer.Ordinal)).ToList();
@@ -130,10 +155,58 @@ public sealed class PacksView
         _tabs.Children.Clear();
         _tabs.Children.Add(MakeTab($"All {matching.Count:N0}", "all", "Every pack in the library."));
         _tabs.Children.Add(MakeTab($"Indexed {matching.Count(p => p.Indexed):N0}", "indexed", "Packs whose assets are in the Assets view."));
-        _tabs.Children.Add(MakeTab($"Not indexed yet {matching.Count(p => !p.Indexed):N0}", "waiting", "Packs whose assets have not been indexed yet."));
+        _tabs.Children.Add(MakeTab($"Not shown properly {matching.Count(p => p.NotShown is not null):N0}", "notshown",
+            "Packs whose assets are not in the Assets view, or only a few of them: not indexed yet, indexed with nothing found, or far more files than assets (known only for packs indexed since files were counted)."));
         _tabs.Children.Add(new Border { Width = 18 });
         _tabs.Children.Add(MakeSort("Newest first", "acquired", "The packs added to the library last come first."));
         _tabs.Children.Add(MakeSort("A to Z", "name", "By name."));
+
+        _filters.Children.Clear();
+        var types = new ComboBox { FontSize = Look.Theme.Label, MinWidth = 170, Margin = new Thickness(0, 0, 14, 0) };
+        Look.Chrome.Tip(types, "Only packs of one type: what most of their assets are.");
+        var typeKeys = new List<string?> { null };
+        types.Items.Add($"Any type  {inTab.Count(p => FitOn.Count == 0 || FitOn.Contains(fit[p.Id])):N0}");
+        foreach (var (t, n) in inTab.Where(p => p.Type.Length > 0 && (FitOn.Count == 0 || FitOn.Contains(fit[p.Id]))).CountBy(p => p.Type).OrderByDescending(x => x.Value))
+        {
+            typeKeys.Add(t);
+            types.Items.Add($"{t}  {n:N0}");
+        }
+
+        if (PackType is not null && !typeKeys.Contains(PackType))
+        {
+            typeKeys.Add(PackType);
+            types.Items.Add($"{PackType}  0");
+        }
+
+        types.SelectedIndex = typeKeys.IndexOf(PackType);
+        types.SelectionChanged += (_, _) =>
+        {
+            if (types.SelectedIndex >= 0 && typeKeys[types.SelectedIndex] != PackType)
+            {
+                PackType = typeKeys[types.SelectedIndex];
+                Show(_all, _search);
+                Changed?.Invoke();
+            }
+        };
+        _filters.Children.Add(types);
+        foreach (string f in Project.Fits)
+        {
+            string key = f;
+            int n = inTab.Count(p => fit[p.Id] == key && (PackType is null || p.Type == PackType));
+            var t = new Tab($"{f} {n:N0}", $"Only packs judged {f} for the project (several can be on; none shows all).") { IsChecked = FitOn.Contains(f), Margin = new Thickness(0, 0, 2, 0) };
+            t.Click += (_, _) =>
+            {
+                if (!FitOn.Remove(key))
+                {
+                    FitOn.Add(key);
+                }
+
+                Show(_all, _search);
+                Changed?.Invoke();
+            };
+            _filters.Children.Add(t);
+        }
+
         FillGrid();
     }
 
@@ -245,10 +318,10 @@ public sealed class PacksView
             TextTrimming = TextTrimming.CharacterEllipsis,
             Margin = new Thickness(2, 6, 2, 0),
         };
-        string count = p.Indexed ? Assets(p.AssetCount) : "not indexed yet";
+        string count = p.NotShown is { } why && why != "Not indexed" ? why : p.Indexed ? Assets(p.AssetCount) : "not indexed yet";
         var sub = new TextBlock
         {
-            Text = p.Seller.Length > 0 ? $"{p.Seller} · {count}" : count,
+            Text = p.Type.Length > 0 ? $"{p.Type} · {count}" : count,
             FontSize = Look.Theme.Caption,
             Foreground = Look.Theme.TextTertiary,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -433,6 +506,11 @@ public sealed class PacksView
         }
 
         about.Body.Children.Add(MainWindow.InfoRow("Assets", p.Indexed ? $"{p.AssetCount:N0}" : "not indexed yet"));
+        about.Body.Children.Add(MainWindow.InfoRow("Sorted as", string.Join(", ", new[] { p.Type }.Concat(p.Also).Append(p.Style).Append(p.Theme).Where(x => x.Length > 0))));
+        if (p.Systems.Count > 0)
+        {
+            about.Body.Children.Add(MainWindow.InfoRow("Game systems", string.Join(", ", p.Systems)));
+        }
         if (p.Tags.Count > 0)
         {
             about.Body.Children.Add(MainWindow.InfoRow("Tags", string.Join(", ", p.Tags)));

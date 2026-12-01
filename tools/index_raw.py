@@ -174,7 +174,9 @@ def main():
     unpack(raw)
     os.makedirs(os.path.join(out, 'thumbs'), exist_ok=True)
     models, images = [], []
+    seen = 0  # every file of the pack, so the app can tell a pack shown only in part
     for d, _, files in os.walk(raw):
+        seen += len(files)
         for f in sorted(files):
             p = os.path.join(d, f); ext = os.path.splitext(f)[1].lower()
             if ext in MODELS and not f.endswith('.blend1'):
@@ -223,7 +225,7 @@ def main():
             by_dir.setdefault(os.path.dirname(p), []).append(p)
         assets = materials(raw, out, [p for ps in by_dir.values() if is_material(ps) for p in ps])
     assets += sheets(raw, out, images, models, o.size)
-    json.dump({'source': 'raw', 'assets': assets}, open(os.path.join(out, 'index.json'), 'w'), indent=1)
+    json.dump({'source': 'raw', 'files_seen': seen, 'assets': assets}, open(os.path.join(out, 'index.json'), 'w'), indent=1)
     for f in (job, res):
         if os.path.exists(f):
             os.remove(f)

@@ -29,6 +29,25 @@ shelf show <pack id>                          # a pack: licence, source, what ki
 shelf show <asset id>                         # an asset: licence, credit, conditions, original source, picture, formats
 ```
 
+**Views, features and projects.** The library is sorted by fixed rules into views, and `shelf views` lists them with
+counts, together with the game features and clip actions there are to ask for.
+
+```sh
+shelf search --view icons potion                      # views: icons, interface, logic, characters, animations, weapons,
+                                                      #        buildings, props, nature, effects, materials, sounds
+shelf search --view logic --feature interaction       # blueprints, widgets, tables whose name fits a game feature
+shelf search pickaxe --view animations --skeleton mannequin --action work   # clips by action and skeleton
+shelf packs --system crafting                         # packs whose logic covers a feature; also --type "code and systems"
+shelf search sword --view weapons --fit Good,Maybe --hide lowpoly,scifi     # judged for the user's current project
+```
+
+A typed word also finds the words of its group (pickaxe: mining, dig; sword: blade); `--exact` turns that off. `--fit`
+uses the verdict for the user's current project (`--project <name>` for another): a guess from the pack's style and
+theme unless the user set their own. When the user asks "is there already something for X", look both ways: assets
+with `search` (`--view logic --feature ...` for systems) and whole packs with `packs --system ...`. Sorting and
+features are matched on names, so read the names in the result and say when a match looks wrong; a clip's skeleton
+tells whether it can be moved to the user's character without much work (a mannequin skeleton is the easy case).
+
 If the `shelf-meaning` add-on is installed, `shelf search --meaning "a slime monster"` finds assets by what their
 picture shows, and `--like <asset id>` finds ones that look like it; results carry a `score` (a big drop means the rest
 are weak). Without the add-on it says so: use word search. Don't install it yourself.

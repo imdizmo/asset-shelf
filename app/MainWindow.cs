@@ -71,6 +71,15 @@ public sealed class MainWindow : Window
     private readonly Collections _keep = Collections.Load();
     private string? _collection;                      // showing only this collection (Favourites included), or all
     private readonly FoldGroup _keepGroup = new("Collections");
+
+    // The view being looked at (Sorting.Views: icons, interface pieces, logic, clips...) and what the current project wants
+    // (Projects.cs: its fit for each pack, its words that hide assets). Both narrow the grid like any other filter.
+    private readonly Projects _projects = Projects.Load();
+    private string? _view, _feature, _action, _skeleton;
+    private readonly HashSet<string> _fitOn = [];
+    private readonly FoldGroup _viewsGroup = new("Views");
+    private readonly FoldGroup _narrowGroup = new("In this view");
+    private readonly FoldGroup _projectGroup = new("Project");
     private readonly HashSet<Item> _selected = [];  // Ctrl/Shift-clicked tiles, sent together; holds the picked one too
     private Item? _anchor;                            // where a Shift-click range starts
     private HashSet<string> _inProject = new(StringComparer.OrdinalIgnoreCase);  // packages already in the Unreal project
@@ -242,7 +251,14 @@ public sealed class MainWindow : Window
             }
         }, RoutingStrategies.Tunnel, handledEventsToo: true);
         _packsView.OpenPage += async u => await Launcher.LaunchUriAsync(u);
-        _packsView.Changed += () => _counts.Text = $"{_packsView.ShownCount:N0} packs shown";
+        _packsView.Changed += () =>
+        {
+            _counts.Text = $"{_packsView.ShownCount:N0} packs shown";
+            Record();
+        };
+        _packsView.FitOn = _fitOn;  // one set of fit switches for both pages
+        _packsView.Fit = p => _projects.Now.FitOf(p);
+        _packsView.Hidden = p => _projects.Now.Hides(p);
 
         ShowDetails(null);
         UseLibrary();
@@ -423,7 +439,7 @@ public sealed class MainWindow : Window
                 },
             },
         };
-        var filters = new StackPanel { Children = { leftHead, _activeTags, _keepGroup, _tagsGroup, _soundGroup, _licenceGroup, _originGroup, _packsGroup } };
+        var filters = new StackPanel { Children = { leftHead, _activeTags, _viewsGroup, _narrowGroup, _projectGroup, _keepGroup, _tagsGroup, _soundGroup, _licenceGroup, _originGroup, _packsGroup } };
         var leftPanel = new Border
         {
             Width = 270,
@@ -597,9 +613,24 @@ public sealed class MainWindow : Window
     // ---- back and forward ----
 
     /// <summary>Where the user was: the view, the filters and what was picked.</summary>
-    private sealed record Place(bool Packs, string? Kind, string Search, string[] PackOff, string[] LicenceOff, string[] TagOn, Item? Item, Pack? Pack, string? Collection)
+    private sealed record Place(bool Packs, string? Kind, string Search, string[] PackOff, string[] LicenceOff, string[] TagOn, Item? Item, Pack? Pack, string? Collection, string Narrow)
     {
-        public string Key => $"{Packs}|{Kind}|{Search}|{string.Join(',', PackOff)}|{string.Join(',', LicenceOff)}|{string.Join(',', TagOn)}|{Item?.Package}|{Pack?.Id}|{Collection}";
+        public string Key => $"{Packs}|{Kind}|{Search}|{string.Join(',', PackOff)}|{string.Join(',', LicenceOff)}|{string.Join(',', TagOn)}|{Item?.Package}|{Pack?.Id}|{Collection}|{Narrow}";
+    }
+
+    private const char Sep = '\u001f';
+
+    /// <summary>The view and its chips, the fit switches and the Packs page's tab and type, as one string.</summary>
+    private string NarrowKey() => string.Join(Sep, _view, _feature, _action, _skeleton, string.Join(',', _fitOn.Order(StringComparer.Ordinal)), _packsView.TabKey, _packsView.PackType);
+
+    private void SetNarrow(string key)
+    {
+        string?[] a = [.. key.Split(Sep).Select(s => s.Length == 0 ? null : s)];
+        (_view, _feature, _action, _skeleton) = (a[0], a[1], a[2], a[3]);
+        _fitOn.Clear();
+        _fitOn.UnionWith((a[4] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries));
+        _packsView.TabKey = a[5] ?? "all";
+        _packsView.PackType = a[6];
     }
 
     private const int HistoryMax = 100;
@@ -609,7 +640,7 @@ public sealed class MainWindow : Window
     private long _lastRecord;
 
     private Place Here() => new(_packsMode, _kind, _search.Box.Text ?? "", [.. _packOff.Order(StringComparer.Ordinal)],
-        [.. _licenceOff.Order(StringComparer.Ordinal)], [.. _tagOn.Order(StringComparer.OrdinalIgnoreCase)], _picked, _packsView.Current, _collection);
+        [.. _licenceOff.Order(StringComparer.Ordinal)], [.. _tagOn.Order(StringComparer.OrdinalIgnoreCase)], _picked, _packsView.Current, _collection, NarrowKey());
 
     /// <summary>Adds where the user is now to the history. Changes within a moment of each other (a pack filter and then
     /// the asset picked in it) make one step.</summary>
@@ -660,7 +691,7 @@ public sealed class MainWindow : Window
         Place now = Here();
         // only the picked asset or pack differs: the grid stays as it is
         bool sameView = now.Packs == p.Packs && now.Kind == p.Kind && now.Search == p.Search && now.PackOff.SequenceEqual(p.PackOff)
-            && now.LicenceOff.SequenceEqual(p.LicenceOff) && now.TagOn.SequenceEqual(p.TagOn) && now.Collection == p.Collection;
+            && now.LicenceOff.SequenceEqual(p.LicenceOff) && now.TagOn.SequenceEqual(p.TagOn) && now.Collection == p.Collection && now.Narrow == p.Narrow;
         try
         {
             if (sameView)
@@ -681,6 +712,7 @@ public sealed class MainWindow : Window
 
             _kind = p.Kind;
             _collection = p.Collection;
+            SetNarrow(p.Narrow);
             _packOff.Clear();
             _packOff.UnionWith(p.PackOff);
             _licenceOff.Clear();
@@ -730,16 +762,26 @@ public sealed class MainWindow : Window
         _search.Box.Text = "";
         _tagOn.Clear();
         _kind = null;
+        _view = _feature = _action = _skeleton = null;
+        _fitOn.Clear();
         Refresh();
     }
 
+    /// <summary>Everything the filters let through, before the view is applied (the Views list counts from this).</summary>
     private IEnumerable<Item> Pool()
     {
-        string[] words = (_search.Box.Text ?? "").ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        // a typed word also finds the other words of its group (Sorting.Expand): pickaxe finds mining and dig
+        string[][] words = [.. (_search.Box.Text ?? "").ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(Sorting.Expand)];
+        Project pr = _projects.Now;
+        Dictionary<string, string>? fit = _fitOn.Count == 0 ? null : _lib.Packs.ToDictionary(p => p.Id, pr.FitOf);
         return _lib.Items.Where(i => !_packOff.Contains(i.Pack.Id) && !_licenceOff.Contains(LicenceOf(i.Pack)) && OriginMatch(i.Pack)
-            && _tagOn.All(t => i.Tags.Contains(t)) && words.All(w => i.SearchText.Contains(w, StringComparison.Ordinal)) && SoundFacts.Fits(i.Sound, _soundOn)
+            && _tagOn.All(t => i.Tags.Contains(t)) && Sorting.Matches(i.SearchText, words) && SoundFacts.Fits(i.Sound, _soundOn)
+            && (fit is null || _fitOn.Contains(fit[i.Pack.Id])) && !pr.Hides(i)
             && (_collection is null || (_keep.Members(_collection)?.Contains(Collections.Key(i)) ?? false)));
     }
+
+    private bool InView(Item i) => (_view is null || i.Views.Contains(_view)) && (_feature is null || i.Features.Contains(_feature))
+        && (_action is null || i.Action == _action) && (_skeleton is null || i.Skeleton == _skeleton);
 
     private void SetMode(bool packs)
     {
@@ -770,13 +812,15 @@ public sealed class MainWindow : Window
             return;
         }
 
-        List<Item> pool = Pool().ToList();
+        List<Item> wide = Pool().ToList();
+        List<Item> pool = _view is null ? wide : wide.Where(InView).ToList();
         Dictionary<string, int> perKind = pool.CountBy(i => i.Kind).ToDictionary(k => k.Key, k => k.Value);
-        _shown = pool.Where(i => _kind is null ? Library.DefaultKinds.Contains(i.Kind) : i.Kind == _kind)
+        // inside a view every kind shows (icons are textures, which the All tab otherwise leaves out)
+        _shown = pool.Where(i => _kind is null ? _view is not null || Library.DefaultKinds.Contains(i.Kind) : i.Kind == _kind)
             .OrderBy(i => Array.IndexOf(Library.Kinds, i.Kind)).ThenBy(i => SoundKey(i)).ThenBy(i => i.Pack.Title, StringComparer.OrdinalIgnoreCase)
             .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList();
 
-        int allCount = pool.Count(i => Library.DefaultKinds.Contains(i.Kind));
+        int allCount = pool.Count(i => _view is not null || Library.DefaultKinds.Contains(i.Kind));
         var tabs = new List<UnderlineTab> { MakeTab("All", allCount, null, "Meshes, characters, animations, effects, sounds, blueprints and maps. Materials, textures and the rest have their own tabs.") };
         foreach (var (kind, plural) in TabKinds)
         {
@@ -787,7 +831,12 @@ public sealed class MainWindow : Window
 
         _activeTags.Children.Clear();
         Pack? only = _lib.Packs.Count > 1 && _packOff.Count == _lib.Packs.Count - 1 ? _lib.Packs.FirstOrDefault(p => !_packOff.Contains(p.Id)) : null;
-        _activeTags.IsVisible = _tagOn.Count > 0 || only is not null || _collection is not null;
+        _activeTags.IsVisible = _tagOn.Count > 0 || only is not null || _collection is not null || _view is not null;
+        if (_view is { } inView)
+        {
+            _activeTags.Children.Add(Chip(Sorting.LabelOf(inView), on: true, "Showing only this view. Click to show everything again.", () => _view = _feature = _action = _skeleton = null));
+        }
+
         if (_collection is { } col)
         {
             _activeTags.Children.Add(Chip($"{col}", on: true, "Showing only this collection. Click to show everything again.", () => _collection = null));
@@ -808,6 +857,8 @@ public sealed class MainWindow : Window
         }
 
         FillTags();
+        FillViews(wide);
+        FillProject();
         FillGrid();
         FillKeep();
         GroupActions();
@@ -815,6 +866,178 @@ public sealed class MainWindow : Window
         _counts.Text = $"{_shown.Count:N0} shown";
         UpdateProjectButton();
         Record();
+    }
+
+    /// <summary>The Views list with how many assets each holds under the other filters, and under it what narrows the
+    /// chosen view: the game features of logic, a clip's action and skeleton.</summary>
+    private void FillViews(List<Item> wide)
+    {
+        var per = new Dictionary<string, int>();
+        foreach (Item i in wide)
+        {
+            foreach (string v in i.Views)
+            {
+                per[v] = per.GetValueOrDefault(v) + 1;
+            }
+        }
+
+        _viewsGroup.Body.Children.Clear();
+        foreach (Sorting.View v in Sorting.Views)
+        {
+            _viewsGroup.Body.Children.Add(new CheckRow(v.Label, $"{per.GetValueOrDefault(v.Key):N0}", _view == v.Key, v.Tip, on =>
+            {
+                _view = on ? v.Key : null;
+                _feature = _action = _skeleton = null;
+                Refresh();
+            }));
+        }
+
+        _narrowGroup.Body.Children.Clear();
+        _narrowGroup.IsVisible = _view is "animations" or "logic";
+        if (!_narrowGroup.IsVisible)
+        {
+            return;
+        }
+
+        List<Item> here = wide.Where(i => i.Views.Contains(_view!)).ToList();
+        var wrap = new WrapPanel();
+        _narrowGroup.Body.Children.Add(wrap);
+        if (_view == "logic")
+        {
+            foreach (var (f, n) in here.SelectMany(i => i.Features).CountBy(f => f).OrderByDescending(f => f.Value))
+            {
+                wrap.Children.Add(Chip($"{f}  {n:N0}", _feature == f, $"Only logic whose name fits: {f}. Matched on names, so judge by the name.", () => _feature = _feature == f ? null : f));
+            }
+
+            return;
+        }
+
+        foreach (var (a, n) in here.Where(i => _skeleton is null || i.Skeleton == _skeleton).CountBy(i => i.Action).OrderByDescending(a => a.Value))
+        {
+            wrap.Children.Add(Chip($"{a}  {n:N0}", _action == a, $"Only clips for: {a}. Read from the clip's name.", () => _action = _action == a ? null : a));
+        }
+
+        _narrowGroup.Body.Children.Add(new TextBlock { Text = "Skeleton", FontSize = Look.Theme.Caption, Foreground = Look.Theme.TextTertiary, Margin = new Thickness(4, 6, 0, 2) });
+        foreach (var (sk, n) in here.Where(i => _action is null || i.Action == _action).CountBy(i => i.Skeleton).OrderByDescending(x => x.Value).Take(40))
+        {
+            _narrowGroup.Body.Children.Add(new CheckRow(sk.Length > 0 ? sk : "(not recorded)", $"{n:N0}", _skeleton == sk, "Only clips that play on this skeleton. Clips on a mannequin skeleton are the easy ones to move to another character.", on =>
+            {
+                _skeleton = on ? sk : null;
+                Refresh();
+            }));
+        }
+    }
+
+    /// <summary>The Project group: which project the library is judged for, its fit switches, and its words that hide assets.</summary>
+    private void FillProject()
+    {
+        Project pr = _projects.Now;
+        _projectGroup.Body.Children.Clear();
+        var pick = new ComboBox
+        {
+            ItemsSource = _projects.List.Select(p => p.Name).Append("New project…").ToList(),
+            SelectedIndex = Math.Clamp(_projects.Current, 0, _projects.List.Count - 1),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            FontSize = Look.Theme.Label,
+        };
+        Button edit = Chrome.TextButton("Edit…", "The project's name and the styles and themes it wants.");
+        async Task EditAsync()
+        {
+            await new ProjectDialog(_projects).ShowDialog<bool>(this);
+            _projects.Save();
+            Refresh();
+        }
+
+        pick.SelectionChanged += async (_, _) =>
+        {
+            if (pick.SelectedIndex < 0)
+            {
+                return;
+            }
+
+            if (pick.SelectedIndex >= _projects.List.Count)
+            {
+                _projects.List.Add(new Project { Name = "New project" });
+                _projects.Current = _projects.List.Count - 1;
+                await EditAsync();
+                return;
+            }
+
+            _projects.Current = pick.SelectedIndex;
+            _projects.Save();
+            Refresh();
+        };
+        edit.Click += async (_, _) => await EditAsync();
+        var top = new DockPanel { Margin = new Thickness(0, 2, 0, 6) };
+        DockPanel.SetDock(edit, Dock.Right);
+        top.Children.Add(edit);
+        top.Children.Add(pick);
+        _projectGroup.Body.Children.Add(top);
+
+        var perFit = _lib.Packs.Where(p => p.Indexed).CountBy(pr.FitOf).ToDictionary(k => k.Key, k => k.Value);
+        foreach (string f in Project.Fits)
+        {
+            int n = perFit.GetValueOrDefault(f);
+            _projectGroup.Body.Children.Add(new CheckRow(f, n == 1 ? "1 pack" : $"{n:N0} packs", _fitOn.Contains(f), $"Show only assets of packs judged {f} for {pr.Name}. None ticked shows all.", on => Toggle(_fitOn, f, on)));
+        }
+
+        var hide = new TextBox { PlaceholderText = "Hide assets with a word…", FontSize = Look.Theme.Label, Margin = new Thickness(0, 6, 0, 4) };
+        Chrome.Tip(hide, "Type a word and press Enter: assets with it in their name, or in their pack's title, tags, style or theme, are hidden for this project. Spaces and dashes are ignored.");
+        hide.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && (hide.Text ?? "").Trim().ToLowerInvariant() is { Length: > 0 } w)
+            {
+                if (!pr.Hide.Contains(w))
+                {
+                    pr.Hide.Add(w);
+                    pr.Changed();
+                    _projects.Save();
+                }
+
+                Refresh();
+            }
+        };
+        _projectGroup.Body.Children.Add(hide);
+        var words = new WrapPanel();
+        foreach (string w in pr.Hide.ToList())
+        {
+            words.Children.Add(Chip(w, on: true, $"Assets with \"{w}\" are hidden. Click to show them again.", () =>
+            {
+                pr.Hide.Remove(w);
+                pr.Changed();
+                _projects.Save();
+            }));
+        }
+
+        _projectGroup.Body.Children.Add(words);
+        _projectGroup.Count = pr.Hide.Count + _fitOn.Count > 0 ? $"{pr.Hide.Count + _fitOn.Count}" : "";
+    }
+
+    /// <summary>The four verdicts for a pack in the current project; the guess is marked, a click makes it the user's own.</summary>
+    private Control FitChips(Pack pack)
+    {
+        Project pr = _projects.Now;
+        string guess = pr.Guess(pack), now = pr.FitOf(pack);
+        var wrap = new WrapPanel();
+        foreach (string f in Project.Fits)
+        {
+            wrap.Children.Add(Chip(f == guess ? f + " (guess)" : f, f == now, $"Judge this pack {f} for {pr.Name}. The guess comes from its style and theme.", () =>
+            {
+                if (f == guess)
+                {
+                    pr.Fit.Remove(pack.Id);
+                }
+                else
+                {
+                    pr.Fit[pack.Id] = f;
+                }
+
+                _projects.Save();
+                Dispatcher.UIThread.Post(() => ShowDetails(_picked));
+            }));
+        }
+
+        return wrap;
     }
 
     private UnderlineTab MakeTab(string name, int count, string? kind, string tip)
@@ -1436,7 +1659,7 @@ public sealed class MainWindow : Window
         }
 
         _keepGroup.Count = $"{1 + _keep.Lists.Count + _keep.Saved.Count}";
-        _keepGroup.SetAction("Save filter…", "Keep the current search, kind, tags, packs and licences as a saved filter.", async () =>
+        _keepGroup.SetAction("Save filter…", "Keep the current search, view, kind, tags, fit, packs and licences as a saved filter.", async () =>
         {
             if (await Prompt.Ask(this, "Save this filter", $"A name for this filter ({Describe(Current())}):") is { } name)
             {
@@ -1447,7 +1670,8 @@ public sealed class MainWindow : Window
     }
 
     private Collections.SavedView Current() => new(_search.Box.Text ?? "", _kind, [.. _tagOn.Order(StringComparer.OrdinalIgnoreCase)],
-        [.. _packOff.Order(StringComparer.Ordinal)], [.. _licenceOff.Order(StringComparer.Ordinal)], _collection);
+        [.. _packOff.Order(StringComparer.Ordinal)], [.. _licenceOff.Order(StringComparer.Ordinal)], _collection,
+        _view, _feature, _action, _skeleton, [.. _fitOn.Order(StringComparer.Ordinal)]);
 
     private static string Describe(Collections.SavedView v)
     {
@@ -1457,9 +1681,19 @@ public sealed class MainWindow : Window
             parts.Add($"\"{v.Search}\"");
         }
 
+        if (v.View is not null)
+        {
+            parts.Add(string.Join(" ", new[] { Sorting.LabelOf(v.View), v.Feature, v.Action, v.Skeleton }.Where(x => x is not null)));
+        }
+
         if (v.Kind is not null)
         {
             parts.Add(v.Kind);
+        }
+
+        if (v.FitOn is { Length: > 0 })
+        {
+            parts.Add("fit " + string.Join("/", v.FitOn));
         }
 
         if (v.TagOn.Length > 0)
@@ -1484,6 +1718,9 @@ public sealed class MainWindow : Window
     {
         _kind = v.Kind;
         _collection = v.Collection;
+        (_view, _feature, _action, _skeleton) = (v.View, v.Feature, v.Action, v.Skeleton);
+        _fitOn.Clear();
+        _fitOn.UnionWith(v.FitOn ?? []);
         _tagOn.Clear();
         _tagOn.UnionWith(v.TagOn);
         _packOff.Clear();
@@ -1794,6 +2031,17 @@ public sealed class MainWindow : Window
         Chrome.Tip(packLink, $"Show only {ShortTitle(pack.Title)}'s assets.");
         packLink.Click += (_, _) => OnlyPack(pack);
         about.Body.Children.Add(InfoRow("Pack", packLink));
+        about.Body.Children.Add(InfoRow("Sorted as", string.Join(", ", new[] { pack.Type }.Concat(pack.Also).Append(pack.Style).Append(pack.Theme).Where(x => x.Length > 0))));
+        about.Body.Children.Add(InfoRow("Fit", FitChips(pack)));
+        if (item.Features.Count > 0)
+        {
+            about.Body.Children.Add(InfoRow("Game features", string.Join(", ", item.Features)));
+        }
+
+        if (item.Action.Length > 0)
+        {
+            about.Body.Children.Add(InfoRow("Clip", item.Skeleton.Length > 0 ? $"{item.Action}, on {item.Skeleton}" : item.Action));
+        }
         AddOrigin(about, item.Pack, item);
 
         if (item.Twins.Count > 0)

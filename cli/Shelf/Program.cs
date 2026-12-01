@@ -16,6 +16,8 @@ public static class Cli
             return args switch
             {
                 ["search", .. var rest] => await Search(rest),
+                ["views", .. var rest] => await Views(rest),
+                ["packs", .. var rest] => await Packs(rest),
                 ["show", var id, .. var rest] => await Show(id, rest),
                 ["pull", var id, .. var rest] => await Pull(id, rest),
                 ["install-skill"] => InstallSkill(),
@@ -35,6 +37,11 @@ public static class Cli
         Console.Error.WriteLine("""
             usage:
               shelf search <words...> [--kind Mesh,Character,...] [--pack <words>] [--licence <words>] [--limit 20] [--json]
+              shelf search ... [--view icons|interface|logic|characters|animations|weapons|buildings|props|nature|effects|materials|sounds]
+                               [--feature <words>] [--action <words>] [--skeleton <words>]   (logic by game feature; clips by what they are for)
+                               [--project <name>] [--fit Good,Maybe] [--hide pixel,scifi] [--exact]
+              shelf views [--json]           (the views, game features and clip actions, with how many assets each holds)
+              shelf packs [<words...>] [--type <words>] [--system <words>] [--project <name>] [--fit Good,Maybe] [--limit 40] [--json]
               shelf show <pack id | asset id> [--json]
               shelf pull <asset id> --to <folder> [--format model|unreal|raw] [--force] [--json]
               shelf search <words...> --sound short,loud,low,unpitched,dark,loops,mono,...   (measured sounds; any word of a kind, all kinds)
@@ -74,9 +81,18 @@ public static class Cli
             return await SearchByMeaning(args);
         }
 
-        string[] flags = ["--kind", "--pack", "--licence", "--limit", "--meaning", "--like", "--sound"];
-        var free = args.Where((a, i) => !a.StartsWith("--", StringComparison.Ordinal) && (i == 0 || !flags.Contains(args[i - 1]))).ToList();
+        var free = args.Where((a, i) => !a.StartsWith("--", StringComparison.Ordinal) && (i == 0 || !ValueFlags.Contains(args[i - 1]))).ToList();
         string[] query = Words(string.Join(' ', free));
+        // a word also finds the other words of its group (pickaxe: mining, dig...), unless --exact
+        string[][] wide = [.. query.Select(w => args.Contains("--exact") ? [w] : Sorting.Expand(w))];
+        string? view = Option(args, "--view")?.ToLowerInvariant();
+        if (view is not null && Sorting.Views.All(v => v.Key != view))
+        {
+            throw new InvalidOperationException($"--view takes {string.Join(", ", Sorting.Views.Select(v => v.Key))} (not {view}).");
+        }
+
+        string[] feature = Words(Option(args, "--feature")), action = Words(Option(args, "--action")), skeleton = Words(Option(args, "--skeleton"));
+        var (project, fits) = ProjectOf(args);
         HashSet<string>? kinds = Option(args, "--kind") is { } k ? new(k.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase) : null;
         string[] pack = Words(Option(args, "--pack")), licence = Words(Option(args, "--licence"));
         int limit = int.TryParse(Option(args, "--limit"), out int l) ? Math.Clamp(l, 1, 500) : 20;
@@ -88,19 +104,24 @@ public static class Cli
 
         Library lib = await LoadAsync();
         var hits = lib.Items
-            .Where(i => i.Published is null && (kinds is null ? Library.DefaultKinds.Contains(i.Kind) : kinds.Contains(i.Kind)))
-            .Where(i => query.All(w => i.SearchText.Contains(w, StringComparison.Ordinal)))
+            .Where(i => i.Published is null && (kinds is null ? view is not null || feature.Length + action.Length + skeleton.Length > 0 || Library.DefaultKinds.Contains(i.Kind) : kinds.Contains(i.Kind)))
+            .Where(i => view is null || i.Views.Contains(view))
+            .Where(i => feature.All(w => i.Features.Any(f => f.Contains(w, StringComparison.OrdinalIgnoreCase))))
+            .Where(i => action.All(w => i.Action.Contains(w, StringComparison.OrdinalIgnoreCase)) && skeleton.All(w => i.Skeleton.Contains(w, StringComparison.OrdinalIgnoreCase)))
+            .Where(i => !project.Hides(i) && (fits is null || fits.Contains(project.FitOf(i.Pack))))
+            .Where(i => Sorting.Matches(i.SearchText, wide))
             .Where(i => pack.All(w => (i.Pack.Title + " " + i.Pack.Id).Contains(w, StringComparison.OrdinalIgnoreCase)))
             .Where(i => licence.All(w => LicenceOf(i.Pack).Contains(w, StringComparison.OrdinalIgnoreCase)))
             .Where(i => SoundFacts.Fits(i.Sound, sound))
             // ponytail: words in the name count three times; no stemming or synonyms (search by meaning comes later)
-            .Select(i => (Item: i, Score: query.Sum(w => i.Name.Contains(w, StringComparison.OrdinalIgnoreCase) ? 3 : 1)))
+            .Select(i => (Item: i, Score: query.Sum(w => i.Name.Contains(w, StringComparison.OrdinalIgnoreCase) ? 3 : i.SearchText.Contains(w, StringComparison.Ordinal) ? 1 : 0)))
             .OrderByDescending(h => h.Score).ThenBy(h => h.Item.Name, StringComparer.OrdinalIgnoreCase)
             .Take(limit).Select(h => h.Item).ToList();
 
         if (args.Contains("--json"))
         {
-            Console.WriteLine(JsonSerializer.Serialize(hits.Select(i => new { id = Id(i), name = i.Name, kind = i.Kind, @class = i.Class, pack = i.Pack.Title, licence = LicenceOf(i.Pack), picture = i.Thumb, sound = i.Sound }), Pretty));
+            Console.WriteLine(JsonSerializer.Serialize(hits.Select(i => new { id = Id(i), name = i.Name, kind = i.Kind, @class = i.Class, pack = i.Pack.Title, licence = LicenceOf(i.Pack), picture = i.Thumb, sound = i.Sound,
+                views = i.Views, features = i.Features, action = i.Action.Length > 0 ? i.Action : null, skeleton = i.Skeleton.Length > 0 ? i.Skeleton : null, packType = i.Pack.Type, fit = project.FitOf(i.Pack) }), Pretty));
             return 0;
         }
 
@@ -111,7 +132,86 @@ public static class Cli
 
         foreach (Item i in hits)
         {
-            Console.WriteLine($"{T(i.Name)}  [{i.Kind}]  {T(i.Pack.Title)}  ({T(LicenceOf(i.Pack))})\n  {T(Id(i))}");
+            string more = string.Join(" · ", new[] { i.Action, i.Skeleton, string.Join(", ", i.Features) }.Where(x => x.Length > 0));
+            Console.WriteLine($"{T(i.Name)}  [{i.Kind}]  {T(i.Pack.Title)}  ({T(LicenceOf(i.Pack))}){(more.Length > 0 ? "\n  " + T(more) : "")}\n  {T(Id(i))}");
+        }
+
+        return 0;
+    }
+
+    private static readonly string[] ValueFlags = ["--kind", "--pack", "--licence", "--limit", "--meaning", "--like", "--sound", "--view", "--feature", "--action", "--skeleton", "--project", "--fit", "--hide", "--type", "--system"];
+
+    /// <summary>The project to judge by (--project by name, else the one chosen in the app), with --hide words added for
+    /// this run, and the fits asked for (--fit), or null for any.</summary>
+    private static (Project Project, HashSet<string>? Fits) ProjectOf(string[] args)
+    {
+        Projects all = Projects.Load();
+        Project p = all.Now;
+        if (Option(args, "--project") is { } name)
+        {
+            p = all.List.FirstOrDefault(x => x.Name.Contains(name, StringComparison.OrdinalIgnoreCase))
+                ?? throw new InvalidOperationException($"No project named {name}. There are: {string.Join(", ", all.List.Select(x => x.Name))}.");
+        }
+
+        if (Option(args, "--hide") is { } hide)
+        {
+            p = new Project { Name = p.Name, Styles = p.Styles, Themes = p.Themes, Fit = p.Fit, Hide = [.. p.Hide, .. hide.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)] };
+        }
+
+        HashSet<string>? fits = Option(args, "--fit") is { } f ? new(f.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase) : null;
+        return (p, fits);
+    }
+
+    /// <summary>The views, the game features and the clip actions, with how many assets each holds: what there is to ask for.</summary>
+    private static async Task<int> Views(string[] args)
+    {
+        Library lib = await LoadAsync();
+        var views = Sorting.Views.Select(v => new { key = v.Key, label = v.Label, assets = lib.Items.Count(i => i.Views.Contains(v.Key)) }).ToList();
+        var features = lib.Items.SelectMany(i => i.Features).CountBy(f => f).OrderByDescending(f => f.Value).Select(f => new { feature = f.Key, assets = f.Value }).ToList();
+        var actions = lib.Items.Where(i => i.Action.Length > 0).CountBy(i => i.Action).OrderByDescending(a => a.Value).Select(a => new { action = a.Key, clips = a.Value }).ToList();
+        var types = lib.Packs.CountBy(p => p.Type).OrderByDescending(t => t.Value).Select(t => new { type = t.Key, packs = t.Value }).ToList();
+        if (args.Contains("--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { views, features, actions, packTypes = types }, Pretty));
+            return 0;
+        }
+
+        Console.WriteLine("Views (--view):\n" + string.Join('\n', views.Select(v => $"  {v.key,-11} {v.assets,8:N0}  {v.label}")));
+        Console.WriteLine("Game features (--feature):\n" + string.Join('\n', features.Select(f => $"  {f.assets,8:N0}  {f.feature}")));
+        Console.WriteLine("Clip actions (--action):\n" + string.Join('\n', actions.Select(a => $"  {a.clips,8:N0}  {a.action}")));
+        Console.WriteLine("Pack types (packs --type):\n" + string.Join('\n', types.Select(t => $"  {t.packs,8:N0}  {t.type}")));
+        return 0;
+    }
+
+    /// <summary>Packs by what they are: type, the game features their logic covers, and their fit for a project.</summary>
+    private static async Task<int> Packs(string[] args)
+    {
+        var free = args.Where((a, i) => !a.StartsWith("--", StringComparison.Ordinal) && (i == 0 || !ValueFlags.Contains(args[i - 1]))).ToList();
+        string[][] wide = [.. Words(string.Join(' ', free)).Select(Sorting.Expand)];
+        string[] type = Words(Option(args, "--type")), system = Words(Option(args, "--system"));
+        int limit = int.TryParse(Option(args, "--limit"), out int l) ? Math.Clamp(l, 1, 2000) : 40;
+        var (project, fits) = ProjectOf(args);
+        Library lib = await LoadAsync();
+        var hits = lib.Packs.Where(p => !p.Published && !project.Hides(p) && (fits is null || fits.Contains(project.FitOf(p))))
+            .Where(p => type.All(w => (p.Type + " " + string.Join(' ', p.Also)).Contains(w, StringComparison.OrdinalIgnoreCase)))
+            .Where(p => system.All(w => p.Systems.Any(x => x.Contains(w, StringComparison.OrdinalIgnoreCase))))
+            .Where(p => Sorting.Matches($"{p.Title} {p.Seller} {string.Join(' ', p.Tags)} {p.Type} {string.Join(' ', p.Systems)}".ToLowerInvariant(), wide))
+            .OrderBy(p => Array.IndexOf(Project.Fits, project.FitOf(p))).ThenByDescending(p => p.Systems.Count).ThenBy(p => p.Title, StringComparer.OrdinalIgnoreCase).Take(limit).ToList();
+        if (args.Contains("--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(hits.Select(p => new { id = p.Id, title = p.Title, type = p.Type, also = p.Also, style = p.Style, theme = p.Theme, systems = p.Systems,
+                fit = project.FitOf(p), indexed = p.Indexed, assets = p.AssetCount, licence = LicenceOf(p) }), Pretty));
+            return 0;
+        }
+
+        foreach (Pack p in hits)
+        {
+            Console.WriteLine($"{T(p.Title)}  [{p.Type}]  {project.FitOf(p)}{(p.Indexed ? $"  {p.AssetCount:N0} assets" : "  not indexed")}{(p.Systems.Count > 0 ? "\n  " + string.Join(", ", p.Systems) : "")}\n  {T(p.Id)}");
+        }
+
+        if (hits.Count == 0)
+        {
+            Console.WriteLine("No pack fits.");
         }
 
         return 0;

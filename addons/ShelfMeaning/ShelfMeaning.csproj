@@ -12,7 +12,7 @@
     <Version>0.1.0</Version>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../app/Library.cs;../../app/Provenance.cs;../../app/Settings.cs;../../app/Team.cs;../../app/Log.cs;../../cli/Shelf/Shelves.cs" LinkBase="shared" />
+    <Compile Include="../../app/Library.cs;../../app/Sorting.cs;../../app/Projects.cs;../../app/Provenance.cs;../../app/Settings.cs;../../app/Team.cs;../../app/Log.cs;../../cli/Shelf/Shelves.cs" LinkBase="shared" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.32.0" />

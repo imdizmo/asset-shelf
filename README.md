@@ -117,6 +117,10 @@ pack's licence text beside it:
 
 ```sh
 shelf search tavern table --kind Mesh
+shelf search pickaxe --view animations --skeleton mannequin   # clips, by what they are for and their skeleton
+shelf search --view logic --feature interaction               # blueprints and widgets whose name fits a game feature
+shelf packs --system crafting --fit Good,Maybe                # packs by the features their logic covers, judged for the current project
+shelf views                                                    # the views, features and actions, with counts
 shelf show <asset id>
 shelf pull <asset id> --to ~/my-game/assets            # a model file (glTF) with its textures
 shelf pull <asset id> --to ~/MyUnrealProject --format unreal

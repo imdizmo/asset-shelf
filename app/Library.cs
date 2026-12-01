@@ -21,6 +21,13 @@ public sealed class Pack
     /// <summary>The newest Unreal version that saved any of the pack's files (ShelfIndex), or null.</summary>
     public string? Engine { get; set; }
     public int AssetCount { get; set; }
+
+    /// <summary>Files the raw indexer saw in the pack (0 = not recorded).</summary>
+    public int FilesSeen { get; set; }
+
+    /// <summary>Why the pack is not shown properly (not indexed, nothing found, far more files than assets), or null.</summary>
+    public string? NotShown => !Indexed ? "Not indexed" : AssetCount == 0 ? "Indexed, nothing found"
+        : FilesSeen >= AssetCount * 5 && FilesSeen - AssetCount > 20 ? $"{FilesSeen:N0} files, {AssetCount:N0} shown" : null;
     public IReadOnlyList<string> Tags { get; init; } = [];
 
     /// <summary>True for "Team maps" and "Team props": what teammates published to the team server, not a store pack.</summary>
@@ -30,6 +37,13 @@ public sealed class Pack
 
     /// <summary>Where the pack came from and its licence (index/&lt;pack&gt;/provenance.json); null when not recorded yet.</summary>
     public Provenance? Provenance { get; set; }
+
+    /// <summary>What the pack is (Sorting): its main type, the others it also counts as, its look, and the game features its logic covers.</summary>
+    public string Type { get; set; } = "";
+    public List<string> Also { get; } = [];
+    public string Style { get; set; } = "";
+    public string Theme { get; set; } = "";
+    public List<string> Systems { get; } = [];
     public Dictionary<string, Item> ByPackage { get; } = new(StringComparer.Ordinal);
 }
 
@@ -49,6 +63,13 @@ public sealed class Item
     public IReadOnlyList<string> Refs { get; init; } = [];
     public HashSet<string> Tags { get; } = new(StringComparer.OrdinalIgnoreCase);
     public string SearchText { get; set; } = "";
+
+    /// <summary>The views the asset belongs in (Sorting.Views keys); for logic the game features its name fits; for a clip
+    /// what it is for and the skeleton it plays on.</summary>
+    public HashSet<string> Views { get; } = new(StringComparer.Ordinal);
+    public List<string> Features { get; } = [];
+    public string Action { get; set; } = "";
+    public string Skeleton { get; set; } = "";
 
     /// <summary>What was measured from a sound's audio (index/&lt;pack&gt;/sounds.json, ShelfIndex sounds); null when not measured.</summary>
     public SoundFacts? Sound { get; set; }
@@ -142,11 +163,17 @@ public sealed partial class Library
         var items = new List<Item>();
         if (!indexed)
         {
+            Sorting.Sort(pack, items);
             return (pack, items);  // a pack known from its pack.json only: shown in the Packs view, no assets yet
         }
 
         using JsonDocument doc = JsonDocument.Parse(File.ReadAllBytes(file));
         bool raw = doc.RootElement.TryGetProperty("source", out JsonElement src) && src.GetString() == "raw";
+        if (doc.RootElement.TryGetProperty("files_seen", out JsonElement seen) && seen.TryGetInt32(out int n))
+        {
+            pack.FilesSeen = n;
+        }
+
         // only ShelfIndex records the pack's own version; the Unreal indexer wrote the version of the engine it ran in
         if (doc.RootElement.TryGetProperty("reader", out JsonElement rd) && rd.GetString() == "ShelfIndex" && doc.RootElement.TryGetProperty("engine", out JsonElement en))
         {
@@ -181,6 +208,7 @@ public sealed partial class Library
         }
 
         ReadSounds(dir, pack);
+        Sorting.Sort(pack, items);
         return (pack, items);
     }
 

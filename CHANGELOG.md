@@ -7,6 +7,20 @@ Entries before 0.2.0 were written afterwards, from the git history.
 
 ## [Unreleased]
 
+### New
+
+- **Views.** The Assets page has a Views list in the left panel: Icons, Interface pieces, Code and systems, Characters and creatures, Animations, Weapons and armour, Buildings and environments, Props, Nature, Effects, Materials and textures, Sounds and music. Tick one to see only that. The sorting is worked out from each asset's kind, name and folder and from its pack, by fixed rules: no model and no service is involved.
+- **Code and systems by game feature.** In that view, chips narrow blueprints, widgets and tables to a feature their name fits: interaction, inventory, crafting, building, combat, save and load and about twenty more. A pack's details list the features its logic covers.
+- **Animations by action and skeleton.** In the Animations view, chips narrow clips to what they are for (work, attack, defend, move, emote and so on, read from the clip's name) and a list narrows them to one skeleton.
+- **Projects.** A Project group holds what each of your projects wants: tick the styles and themes that suit it and every pack is judged Good, Maybe, Unlikely or Unknown for it. Switches show only the packs of a verdict, and an asset's details let you set your own verdict for its pack, which wins over the guess. Kept in `projects.json` beside the settings.
+- **Words that hide.** Per project, type a word (pixel, sci-fi...) to hide every asset that has it in its name or in its pack's title, tags, style or theme.
+- **Search finds related words.** A typed word also finds the other words of its group: pickaxe finds mining and dig, sword finds blade. The groups ship with the app; add your own, one group per line, in `words.txt` beside the settings.
+- **Packs** can be searched by type, look and game feature, and show what they were sorted as.
+- **Packs page filters.** Pick a type, switch on the project's verdicts (Good, Maybe, Unknown, Unlikely; the same switches as on the Assets page), and the project's hidden words hide packs too.
+- **Not shown properly.** A Packs tab for packs whose assets are missing from the Assets page: not indexed yet, indexed with nothing found, or (for raw packs indexed from now on, which record how many files they hold) far more files than assets.
+- Back and forward and saved filters keep the view, its chips and the fit switches, and on the Packs page its tab and type.
+- `shelf search` takes `--view`, `--feature`, `--action`, `--skeleton`, `--project`, `--fit`, `--hide` and `--exact`; `shelf views` lists what there is to ask for; `shelf packs` finds packs by type, game feature and fit.
+
 ### Fixed
 
 - Measuring sounds: a sound package the reader cannot read (some made with old engine versions) no longer ends its whole pack. Its audio is read straight from the file when it is stored there, and Play uses the same fallback.

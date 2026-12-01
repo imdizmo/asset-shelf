@@ -12,7 +12,9 @@ public sealed class Collections
     public SortedDictionary<string, SavedView> Saved { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>A filter to come back to: the search, the kind tab, the tags, the packs and licences turned off.</summary>
-    public sealed record SavedView(string Search, string? Kind, string[] TagOn, string[] PackOff, string[] LicenceOff, string? Collection);
+    /// <summary>A filter to come back to; also the view and its chips and the fit switches (null in files from before them).</summary>
+    public sealed record SavedView(string Search, string? Kind, string[] TagOn, string[] PackOff, string[] LicenceOff, string? Collection,
+        string? View = null, string? Feature = null, string? Action = null, string? Skeleton = null, string[]? FitOn = null);
 
     public const string FavouritesName = "Favourites";
 
