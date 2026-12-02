@@ -7,6 +7,8 @@ Entries before 0.2.0 were written afterwards, from the git history.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
 ### New
 
 - `shelf find <what you need>`: one answer to "is there something for this": what your project already holds (set a project's `Folders` in `projects.json`: content folders, and code folders whose headers are read too), then the library's best packs with the assets that matched, then the best single assets.
