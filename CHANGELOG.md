@@ -7,6 +7,17 @@ Entries before 0.2.0 were written afterwards, from the git history.
 
 ## [Unreleased]
 
+### New
+
+- `shelf find <what you need>`: one answer to "is there something for this": what your project already holds (set a project's `Folders` in `projects.json`: content folders, and code folders whose headers are read too), then the library's best packs with the assets that matched, then the best single assets.
+- Search ranks by how well the name fits (a whole word first, then a word of its folders, then a related word, then a word that only starts with it) and by the project's fit, and shows copies of one asset (LOD0, LOD1, _02) as one row.
+- `shelf pull` takes several asset ids at once (`shelf pull <id> <id> --to <folder>`): the library is read once, and one that fails is reported while the rest are still pulled.
+- More related words: sky, clouds, sun, night, weather, levers, interaction, HUD, health, quests, dialogue, crafting, building, saving, shore, waterfall, foam and others.
+
+### Fixed
+
+- Fab sync reads builds made for old engine versions, which still ship the older JSON manifest (in 0.5.0, missing from its notes).
+
 ## [0.5.0] - 2026-12-01
 
 ### New

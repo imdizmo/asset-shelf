@@ -21,6 +21,7 @@ text, so the project can show its right to use it.
 Add `--json` when you parse the output.
 
 ```sh
+shelf find sky dome                           # start here: what the project has, then the best packs and assets, one call
 shelf search tavern table                     # words in names, folders, pack titles, tags
 shelf search sword --kind Mesh,Character      # kinds: Mesh, Character, Animation, VFX, Sound, Blueprint, Map, Material, Texture, Other
 shelf search rock --pack nature               # only packs whose title matches

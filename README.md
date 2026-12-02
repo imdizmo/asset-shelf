@@ -116,6 +116,7 @@ shows a pack or an asset, and pulls an asset into a project, with a line in `Ass
 pack's licence text beside it:
 
 ```sh
+shelf find sky dome                                     # one answer: what your project has, then the best packs and assets
 shelf search tavern table --kind Mesh
 shelf search pickaxe --view animations --skeleton mannequin   # clips, by what they are for and their skeleton
 shelf search --view logic --feature interaction               # blueprints and widgets whose name fits a game feature

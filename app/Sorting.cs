@@ -427,6 +427,31 @@ public static partial class Sorting
         "stairs, staircase, steps, ladder",
         "footstep, footsteps, step",
         "ambience, ambient, atmosphere",
+        "sky, skybox, skysphere, skydome, hdri, cubemap, skylight",
+        "cloud, clouds, cloudy, overcast",
+        "sun, sunlight, daylight, sunset, sunrise, dusk, dawn",
+        "night, moon, moonlight, stars, starry",
+        "weather, rain, storm, snowfall, drizzle",
+        "dayandnight, daynight, timeofday, daycycle",
+        "lever, switch, crank, handle",
+        "interact, interaction, interactable, usable",
+        "pickup, loot, drop",
+        "hud, widget, menu, interface",
+        "tooltip, hint",
+        "health, hitpoints, life",
+        "mana, energy, stamina",
+        "minimap, compass, worldmap",
+        "quest, mission, objective, task",
+        "dialogue, dialog, conversation, speech",
+        "craft, crafting, workbench, anvil, forge",
+        "build, building, construction, placement",
+        "save, savegame, load, checkpoint",
+        "shore, beach, coast, sand",
+        "waterfall, cascade",
+        "foam, splash, spray",
+        "ocean, sea, waves, tide",
+        "skin, skins, skincolor",
+        "hair, hairstyle, beard",
     ];
 
     private static readonly Lazy<Dictionary<string, string[]>> Groups = new(() =>
@@ -477,6 +502,42 @@ public static partial class Sorting
 
         return [.. all.Distinct()];
     }
+
+    /// <summary>How well an asset fits the typed words: a whole word of its name scores most, a group word in its name
+    /// next, then a word of its folders or pack, then a name word that starts with it ("sky" in "skyship"), then
+    /// anywhere. Every typed word adds its best.</summary>
+    public static int Score(Item i, string[] query, string[][] expanded)
+    {
+        HashSet<string> name = [.. Library.Words(i.Name)];
+        // the asset's own words (its folders): the pack's store tags are on every asset of it and say nothing about this one
+        bool Own(string t) => i.Tags.Contains(t) && !i.Pack.Tags.Contains(t, StringComparer.OrdinalIgnoreCase);
+        int score = 0;
+        for (int k = 0; k < query.Length; k++)
+        {
+            string w = query[k];
+            string[] alts = expanded[k];
+            score += name.Contains(w) || (alts.Length > 1 && name.Contains(alts[1]) && alts[1].Length == w.Length - 1) ? 6
+                : name.Any(n => n.StartsWith(w, StringComparison.Ordinal)) || Own(w) ? 4
+                : alts.Any(name.Contains) ? 3
+                : alts.Any(Own) ? 2
+                : name.Any(n => alts.Any(a => n.StartsWith(a, StringComparison.Ordinal))) ? 2
+                : 1;
+            // a word that names a game feature ("inventory") favours the logic sorted under it over things named like it
+            if (i.Features.Any(f => f.Contains(w, StringComparison.OrdinalIgnoreCase)))
+            {
+                score += 3;
+            }
+        }
+
+        return score;
+    }
+
+    /// <summary>An asset's name without its level-of-detail or number ending, with its pack: copies of one thing
+    /// ("Rock_LOD0", "Rock_LOD1", "Rock_02") share it, so a list can show them as one.</summary>
+    public static string VariantKey(Item i) => i.Pack.Id + "|" + i.Kind + "|" + VariantRx().Replace(i.Name, "").ToLowerInvariant();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"([-_ ]?(lod|var|v)?\d+[a-z]?)+$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex VariantRx();
 
     /// <summary>True when every typed word, or a word of its group, is in <paramref name="searchText"/>. The typed word is
     /// tried first, so an exact match costs nothing extra.</summary>

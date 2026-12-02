@@ -16,7 +16,14 @@ public sealed class Project
     /// <summary>The user's own verdict by pack id; wins over the guess.</summary>
     public Dictionary<string, string> Fit { get; set; } = [];
 
+    /// <summary>The project's own content folders (an Unreal project's Content, a Unity Assets folder): `shelf find`
+    /// lists what is already there before the library.</summary>
+    public List<string> Folders { get; set; } = [];
+
     public static readonly string[] Fits = ["Good", "Maybe", "Unknown", "Unlikely"];
+
+    /// <summary>Added to a search score so the packs that suit the project come first.</summary>
+    public int Bonus(Pack p) => FitOf(p) switch { "Good" => 3, "Maybe" => 1, "Unlikely" => -3, _ => 0 };
 
     /// <summary>The fit a pack's style and theme give, without the user's verdict.</summary>
     public string Guess(Pack p)

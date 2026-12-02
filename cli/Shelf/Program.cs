@@ -18,8 +18,9 @@ public static class Cli
                 ["search", .. var rest] => await Search(rest),
                 ["views", .. var rest] => await Views(rest),
                 ["packs", .. var rest] => await Packs(rest),
+                ["find", .. var rest] => await Find(rest),
                 ["show", var id, .. var rest] => await Show(id, rest),
-                ["pull", var id, .. var rest] => await Pull(id, rest),
+                ["pull", .. var rest] => await PullAll(rest),
                 ["install-skill"] => InstallSkill(),
                 ["prep", var id, .. var rest] => await Prep(id, rest),
                 _ => Usage(),
@@ -41,9 +42,11 @@ public static class Cli
                                [--feature <words>] [--action <words>] [--skeleton <words>]   (logic by game feature; clips by what they are for)
                                [--project <name>] [--fit Good,Maybe] [--hide pixel,scifi] [--exact]
               shelf views [--json]           (the views, game features and clip actions, with how many assets each holds)
+              shelf find <what you need> [--project <name>] [--json]
+                               one answer: what the project already has, then the best packs and assets for it
               shelf packs [<words...>] [--type <words>] [--system <words>] [--project <name>] [--fit Good,Maybe] [--limit 40] [--json]
               shelf show <pack id | asset id> [--json]
-              shelf pull <asset id> --to <folder> [--format model|unreal|raw] [--force] [--json]
+              shelf pull <asset id> [<asset id>...] --to <folder> [--format model|unreal|raw] [--force] [--json]
               shelf search <words...> --sound short,loud,low,unpitched,dark,loops,mono,...   (measured sounds; any word of a kind, all kinds)
               shelf search --meaning "<description>" | --like <asset id> [--kind ...] [--pack ...] [--limit 20] [--json]
                                              (needs the shelf-meaning add-on, installed on its own)
@@ -60,7 +63,38 @@ public static class Cli
 
     private static Settings? _settings => Shelves.Settings;
 
-    private static async Task<Library> LoadAsync() => await Shelves.LoadAsync();
+    private static Library? _loaded;
+
+    // one load per run: several pulls in one call share it
+    private static async Task<Library> LoadAsync() => _loaded ??= await Shelves.LoadAsync();
+
+    /// <summary>`shelf pull <id> [<id>...]`: every id before the first option, one library load for all; a failed one is
+    /// reported and the rest go on.</summary>
+    private static async Task<int> PullAll(string[] args)
+    {
+        string[] ids = [.. args.TakeWhile(a => !a.StartsWith("--", StringComparison.Ordinal))];
+        string[] rest = args[ids.Length..];
+        if (ids.Length == 0)
+        {
+            return Usage();
+        }
+
+        int failed = 0;
+        foreach (string id in ids)
+        {
+            try
+            {
+                await Pull(id, rest);
+            }
+            catch (InvalidOperationException e) when (ids.Length > 1)
+            {
+                Console.Error.WriteLine($"{T(id)}: {e.Message}");
+                failed++;
+            }
+        }
+
+        return failed == 0 ? 0 : 1;
+    }
 
     private static string LibraryRoot => Shelves.LibraryRoot;
 
@@ -113,9 +147,9 @@ public static class Cli
             .Where(i => pack.All(w => (i.Pack.Title + " " + i.Pack.Id).Contains(w, StringComparison.OrdinalIgnoreCase)))
             .Where(i => licence.All(w => LicenceOf(i.Pack).Contains(w, StringComparison.OrdinalIgnoreCase)))
             .Where(i => SoundFacts.Fits(i.Sound, sound))
-            // ponytail: words in the name count three times; no stemming or synonyms (search by meaning comes later)
-            .Select(i => (Item: i, Score: query.Sum(w => i.Name.Contains(w, StringComparison.OrdinalIgnoreCase) ? 3 : i.SearchText.Contains(w, StringComparison.Ordinal) ? 1 : 0)))
+            .Select(i => (Item: i, Score: Sorting.Score(i, query, wide) + project.Bonus(i.Pack)))
             .OrderByDescending(h => h.Score).ThenBy(h => h.Item.Name, StringComparer.OrdinalIgnoreCase)
+            .DistinctBy(h => Sorting.VariantKey(h.Item))  // Rock_LOD0, Rock_LOD1, Rock_02: one row
             .Take(limit).Select(h => h.Item).ToList();
 
         if (args.Contains("--json"))
@@ -212,6 +246,104 @@ public static class Cli
         if (hits.Count == 0)
         {
             Console.WriteLine("No pack fits.");
+        }
+
+        return 0;
+    }
+
+    /// <summary>One call for "is there something for X": the project's own folders first, then the library's best
+    /// packs (each with the assets that matched) and the best single assets, ranked by name and the project's fit.</summary>
+    private static async Task<int> Find(string[] args)
+    {
+        var free = args.Where((a, i) => !a.StartsWith("--", StringComparison.Ordinal) && (i == 0 || !ValueFlags.Contains(args[i - 1]))).ToList();
+        string[] query = Words(string.Join(' ', free));
+        if (query.Length == 0)
+        {
+            throw new InvalidOperationException("shelf find takes what you need, in a few words (shelf find sky dome).");
+        }
+
+        string[][] wide = [.. query.Select(Sorting.Expand)];
+        var (project, _) = ProjectOf(args);
+
+        // what the project already holds, by file name (its folders are on local disk)
+        var own = new List<string>();
+        foreach (string folder in project.Folders.Where(Directory.Exists))
+        {
+            // ponytail: walks the folders each call (a second or two for 100k files); cache if projects grow far past that
+            foreach (string f in Directory.EnumerateFiles(folder, "*", NoLinks).Take(300_000))
+            {
+                string ext = Path.GetExtension(f).ToLowerInvariant();
+                if (ext is not (".uasset" or ".umap" or ".prefab" or ".mat" or ".fbx" or ".glb" or ".png" or ".cs" or ".h" or ".cpp"))
+                {
+                    continue;
+                }
+
+                string text = string.Join(' ', Library.Words(Path.GetFileNameWithoutExtension(f) + " " + Path.GetRelativePath(folder, Path.GetDirectoryName(f)!).Replace('/', ' ')));
+                if (Sorting.Matches(text, wide))
+                {
+                    own.Add(Path.GetRelativePath(folder, f));
+                }
+                else if (ext is ".h" or ".cs" && new FileInfo(f).Length < 512 * 1024
+                    && string.Join(' ', Library.Words(File.ReadAllText(f))) is var code && Sorting.Matches(code, wide))
+                {
+                    // game code lives in a few big files: a header that declares the thing counts too
+                    own.Add(Path.GetRelativePath(folder, f) + "  (in its code)");
+                }
+            }
+        }
+
+        own = [.. own.OrderBy(f => -query.Count(w => Path.GetFileName(f).Contains(w, StringComparison.OrdinalIgnoreCase))).ThenBy(f => f.Length)];
+
+        Library lib = await LoadAsync();
+        var hits = lib.Items
+            .Where(i => i.Published is null && !project.Hides(i) && Sorting.Matches(i.SearchText, wide))
+            .Select(i => (Item: i, Score: Sorting.Score(i, query, wide)))
+            .Where(h => h.Score >= 2 * query.Length)  // each typed word, or its group's, at least in a name or a folder
+            .OrderByDescending(h => h.Score).ThenBy(h => h.Item.Name, StringComparer.OrdinalIgnoreCase)
+            .DistinctBy(h => Sorting.VariantKey(h.Item)).ToList();
+
+        // a pack ranks by its five best matches, its fit and whether its own title, tags or systems match
+        var packs = hits.GroupBy(h => h.Item.Pack).Select(g =>
+        {
+            Pack p = g.Key;
+            string about = $"{p.Title} {string.Join(' ', p.Tags)} {string.Join(' ', p.Systems)}".ToLowerInvariant();
+            int score = g.Take(5).Sum(h => h.Score) + project.Bonus(p) * 4 + (Sorting.Matches(about, wide) ? 6 : 0);
+            return (Pack: p, Score: score, Top: g.Take(4).Select(h => h.Item).ToList(), Count: g.Count());
+        }).OrderByDescending(x => x.Score).Take(8).ToList();
+        var assets = hits.Select(h => (h.Item, Score: h.Score + project.Bonus(h.Item.Pack))).OrderByDescending(h => h.Score).Take(12).Select(h => h.Item).ToList();
+
+        if (args.Contains("--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                project = project.Name,
+                inProject = own.Take(15),
+                packs = packs.Select(x => new { id = x.Pack.Id, title = x.Pack.Title, type = x.Pack.Type, fit = project.FitOf(x.Pack), matches = x.Count, examples = x.Top.Select(i => new { id = Id(i), name = i.Name, kind = i.Kind }) }),
+                assets = assets.Select(i => new { id = Id(i), name = i.Name, kind = i.Kind, pack = i.Pack.Title, fit = project.FitOf(i.Pack), picture = i.Thumb }),
+            }, Pretty));
+            return 0;
+        }
+
+        Console.WriteLine($"In {project.Name} already{(project.Folders.Count == 0 ? " (no folders set for this project)" : "")}: {(own.Count == 0 ? "nothing by that name" : $"{own.Count:N0} files")}");
+        foreach (string f in own.Take(10))
+        {
+            Console.WriteLine("  " + T(f));
+        }
+
+        Console.WriteLine(packs.Count == 0 ? "Library: nothing fits. Try other words, or shelf search for a wider net." : "Best packs:");
+        foreach (var x in packs)
+        {
+            Console.WriteLine($"  {T(x.Pack.Title)}  [{x.Pack.Type}]  {project.FitOf(x.Pack)}  {x.Count:N0} matching\n    {T(string.Join(", ", x.Top.Select(i => $"{i.Name} ({i.Kind})")))}");
+        }
+
+        if (assets.Count > 0)
+        {
+            Console.WriteLine("Best assets (shelf show <id> for details, shelf pull <id> to bring one in):");
+        }
+
+        foreach (Item i in assets)
+        {
+            Console.WriteLine($"  {T(i.Name)}  [{i.Kind}]  {T(i.Pack.Title)}  {project.FitOf(i.Pack)}\n    {T(Id(i))}");
         }
 
         return 0;
