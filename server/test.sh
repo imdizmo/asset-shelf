@@ -43,6 +43,10 @@ echo "ok projects-checked"
 want "$(code $u/library)" 200 library; grep -q '"pack.json"' "$s/out"
 want "$(code $u/library/P1/index/thumbs/a.png)" 200 thumb
 want "$(code $u/library/P1/files)" 200 listing; grep -q 'A.uasset' "$s/out"; ! grep -q '"link"' "$s/out"
+[[ -f "$s/store/cache/listings/P1.json" ]] && ! ls "$s"/store/cache/listings/*.tmp 2>/dev/null; cp "$s/out" "$s/first"
+want "$(code $u/library/P1/files)" 200 listing-cached; cmp -s "$s/out" "$s/first"
+touch "$s/lib/packs/P1"; echo b > "$s/lib/packs/P1/unreal/Content/B.uasset"
+want "$(code $u/library/P1/files)" 200 listing-after-change; grep -q 'B.uasset' "$s/out"; rm "$s/lib/packs/P1/unreal/Content/B.uasset"
 want "$(code $u/library/P1/files/unreal/Content/A.uasset)" 200 file
 want "$(code $u/library/P1/files/link)" 404 symlink
 want "$(code --path-as-is $u/library/P1/files/../../index/P1/pack.json)" 404 dotdot

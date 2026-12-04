@@ -953,10 +953,46 @@ public static partial class Server
             return;
         }
 
+        // Kept on disk for a day: walking a big pack on a network share takes minutes (Project Titan: 32 MB of listing,
+        // 130 s over NFS), and setup checks ask for the same packs every time. A pack rewritten in the library (its folder
+        // newer than the copy) is walked again.
+        string cached = Path.Combine(_store, "cache", "listings", pack + ".json");
+        var made = File.GetLastWriteTimeUtc(cached);
+        if (!File.Exists(cached) || DateTime.UtcNow - made > TimeSpan.FromDays(1) || Directory.GetLastWriteTimeUtc(dir) > made)
+        {
+            // sent while it is walked (a client waiting minutes in silence gives up), and copied to the cache as it goes
+            Directory.CreateDirectory(Path.GetDirectoryName(cached)!);
+            string tmp = cached + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            res.StatusCode = 200;
+            res.ContentType = "application/json; charset=utf-8";
+            try
+            {
+                await using (var fs = File.Create(tmp))
+                {
+                    await WriteListing(new Tee(res.OutputStream, fs), dir);
+                }
+
+                File.Move(tmp, cached, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(tmp); // gone already when it was kept; a walk cut short (client gone) leaves nothing behind
+            }
+            return;
+        }
+
         res.StatusCode = 200;
         res.ContentType = "application/json; charset=utf-8";
-        // written as it is walked: a big pack lists tens of thousands of files
-        await using var w = new Utf8JsonWriter(res.OutputStream);
+        await using (var src = File.OpenRead(cached))
+        {
+            res.ContentLength64 = src.Length;
+            await src.CopyToAsync(res.OutputStream);
+        }
+    }
+
+    static async Task WriteListing(Stream to, string dir)
+    {
+        await using var w = new Utf8JsonWriter(to);
         w.WriteStartArray();
         foreach (FileInfo f in new DirectoryInfo(dir).EnumerateFiles("*", NoLinks(true)))
         {
@@ -973,6 +1009,23 @@ public static partial class Server
 
         w.WriteEndArray();
         await w.FlushAsync();
+    }
+
+    /// <summary>Writes to two streams: the response and the cache file.</summary>
+    sealed class Tee(Stream a, Stream b) : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { a.Flush(); b.Flush(); }
+        public override async Task FlushAsync(CancellationToken ct) { await a.FlushAsync(ct); await b.FlushAsync(ct); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { a.Write(buffer, offset, count); b.Write(buffer, offset, count); }
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) { await a.WriteAsync(buffer, ct); await b.WriteAsync(buffer, ct); }
     }
 
     static EnumerationOptions NoLinks(bool recurse) => new()
