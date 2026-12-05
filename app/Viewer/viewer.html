@@ -247,7 +247,7 @@ async function open(tok) {
   if (root) { scene.remove(root); dispose(root); root = null; }
   mixer = null; mats = [];
   info = await api(`api/model/${encodeURIComponent(tok)}`);
-  $("large").hidden = info.large === false;
+  $("large").style.display = info.large === false ? "none" : "";  // the phone page has no large window
   $("name").textContent = info.name;
   $("who").textContent = info.pack ? (info.canFix ? "Your texture choices are saved into the pack." : "The library is read-only here: texture choices are shown, not saved.") : "";
   if (info.pack && pictures?.pack !== info.pack) {
