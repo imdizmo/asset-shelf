@@ -83,7 +83,7 @@ def main():
     for f in job['files']:
         bridge.import_file(f)
     objs = [o for o in bpy.context.scene.objects if o.type == 'MESH']
-    bridge.link_textures(objs, job.get('textures'), unreal=bool(job.get('unreal')))
+    bridge.link_textures(objs, job.get('textures'), unreal=bool(job.get('unreal')), files=job['files'])
     mats = []
     for m in sorted({s.material for o in objs for s in o.material_slots if s.material}, key=lambda m: m.name):
         b = next((n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) if m.node_tree else None

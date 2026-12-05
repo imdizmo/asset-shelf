@@ -228,7 +228,7 @@ def main():
         bridge.import_file(f)
     sc = bpy.context.scene
     objs = [o for o in sc.objects if o.type == 'MESH']
-    bridge.link_textures(objs, job.get('textures'), unreal=bool(job.get('unreal')))
+    bridge.link_textures(objs, job.get('textures'), unreal=bool(job.get('unreal')), files=job['files'])
     bpy.context.view_layer.update()
     objs = [o for o in objs if o.visible_get()]
     if not objs:

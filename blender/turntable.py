@@ -26,7 +26,7 @@ def main():
     for f in job['files']:
         bridge.import_file(f)
     meshes = [o for o in bpy.context.scene.objects if o.type == 'MESH']
-    bridge.link_textures(meshes, job.get('textures'), unreal=bool(job.get('unreal')))
+    bridge.link_textures(meshes, job.get('textures'), unreal=bool(job.get('unreal')), files=job['files'])
     sc = bpy.context.scene
     if not meshes:
         raise SystemExit('nothing to show')

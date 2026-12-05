@@ -215,7 +215,7 @@ UNITY_ROLES = {'_BaseMap': 'base', '_MainTex': 'base', '_BaseColorMap': 'base', 
                '_EmissionMap': 'emit'}
 
 
-def unity_materials(paths, mats, metas):
+def unity_materials(paths, mats, metas, prefabs=None):
     """Which texture each model's materials use, from Unity's own files: a model's .meta maps its material names to
     Unity materials (externalObjects), a .mat names its textures by guid. {model path: {material: {role: texture path,
     "color": [r, g, b, a]}}}, paths as inside the package. Models without such a map are matched by material name."""
@@ -238,6 +238,22 @@ def unity_materials(paths, mats, metas):
             continue
         links = re.findall(r'type: UnityEngine:Material[ \t]*\r?\n[ \t]*assembly: [^\n]*\n[ \t]*name: ([^\n]+)\n[ \t]*second: \{fileID: -?\d+, guid: ([0-9a-f]{32})', meta)
         out[path] = {name.strip(): by_guid[g] for name, g in links if g in by_guid}
+    # a prefab variant of a model can swap its materials slot by slot (m_Materials.Array.data[i]): what Unity shows.
+    # ponytail: only variants overriding one renderer (the model's single mesh); a plain prefab's own MeshRenderer is skipped
+    for pg in sorted(prefabs or {}, key=lambda g: paths.get(g, '')):
+        hits = re.findall(r'- target: \{fileID: (-?\d+), guid: ([0-9a-f]{32}),?\s*(?:type: \d+\})?\s*propertyPath: m_Materials\.Array\.data\[(\d+)\]'
+                          r'\s*value:[^\n]*\n\s*objectReference: \{fileID: -?\d+, guid: ([0-9a-f]{32})', prefabs[pg])
+        if not hits or len({(f, m) for f, m, _, _ in hits}) != 1 or paths.get(hits[0][1], '') not in out:
+            continue
+        model = out[paths[hits[0][1]]]
+        if '@slots' in model:
+            continue  # the first variant (by path) wins
+        slots = [None] * (max(int(i) for _, _, i, _ in hits) + 1)
+        for _, _, i, mg in hits:
+            if mg in paths and mg in by_guid:
+                slots[int(i)] = os.path.splitext(os.path.basename(paths[mg]))[0]
+        if any(slots):
+            model['@slots'] = slots
     out['*'] = by_name  # Unity's "search by name": a model material named like a .mat
     return out
 
@@ -246,7 +262,7 @@ def from_unitypackage(pkg, dest):
     """Models and textures out of a .unitypackage (a tar.gz of <guid>/asset + <guid>/pathname), streamed; each asset
     parked under its guid until its path is known. Paths outside dest are refused. Unity's material links (which
     texture each model uses) go to <dest>/materials.unity.json."""
-    park, paths, mats, metas = os.path.join(dest, '.guid'), {}, {}, {}
+    park, paths, mats, metas, prefabs = os.path.join(dest, '.guid'), {}, {}, {}, {}
     kept, KEEP, MAXN = 0, 64 << 20, 50000  # a package is a stranger's file: what is held in memory has a total cap
     os.makedirs(park, exist_ok=True)
     with tarfile.open(pkg, 'r|gz') as t:
@@ -271,6 +287,9 @@ def from_unitypackage(pkg, dest):
                         if b'm_TexEnvs' in data and kept + len(data) <= KEEP and len(mats) < MAXN:
                             mats[guid] = data.decode('utf-8', 'replace')
                             kept += len(data)
+                        elif b'm_Materials.Array.data' in data and kept + len(data) <= KEEP and len(prefabs) < MAXN:
+                            prefabs[guid] = data.decode('utf-8', 'replace')
+                            kept += len(data)
                     else:
                         shutil.copyfileobj(src, f)
     root = os.path.realpath(dest)
@@ -283,7 +302,8 @@ def from_unitypackage(pkg, dest):
         os.replace(src, to)
     shutil.rmtree(park)
     with open(os.path.join(dest, 'materials.unity.json'), 'w') as f:
-        json.dump(unity_materials(paths, {g: t for g, t in mats.items() if paths.get(g, '').endswith('.mat')}, metas), f, indent=1)
+        json.dump(unity_materials(paths, {g: t for g, t in mats.items() if paths.get(g, '').endswith('.mat')}, metas,
+                                   {g: t for g, t in prefabs.items() if paths.get(g, '').endswith('.prefab')}), f, indent=1)
 
 
 def itch_host(url):

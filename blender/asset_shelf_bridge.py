@@ -260,9 +260,41 @@ def drop_outside_images(roots):
     return dropped
 
 
-def link_textures(objects, tex_dir, unreal=False, given=None):
+def unity_map(files):
+    """Unity's own materials for models unpacked from a .unitypackage: Asset Shelf writes materials.unity.json into the
+    unity folder ({model path: {material: {role: path}}, "*": by material name}, paths relative to that folder). None
+    when the files did not come from one."""
+    out = {}
+    for f in files or []:
+        d = os.path.dirname(os.path.abspath(f))
+        for _ in range(12):  # ponytail: a model sits at most this deep under its unity folder
+            m = os.path.join(d, 'materials.unity.json')
+            if os.path.isfile(m):
+                umap = json.load(open(m))
+                rel = os.path.relpath(os.path.abspath(f), d)
+                for name, roles in {**umap.get('*', {}), **umap.get(rel, {})}.items():
+                    out[name] = roles if name == '@slots' else {r: (v if r == 'color' else os.path.join(d, v)) for r, v in roles.items()}
+                break
+            if os.path.dirname(d) == d:
+                break
+            d = os.path.dirname(d)
+    return out or None
+
+
+def link_textures(objects, tex_dir, unreal=False, given=None, files=None):
     """given: {material name: {role: texture file, "color": [r, g, b, a]}} known from elsewhere (Unity's own material
-    files): it wins over guessing by name. Names are matched without Blender's .001 suffixes, case ignored."""
+    files): it wins over guessing by name. Without it, the imported files' Unity map is used when there is one.
+    Names are matched without Blender's .001 suffixes, case ignored."""
+    given = dict(given or unity_map(files) or {})
+    slots = given.pop('@slots', None)
+    if slots:  # Unity's prefab gives the mesh with this many slots other materials, slot by slot
+        for o in objects:
+            if o.type == 'MESH' and len(o.material_slots) == len(slots):
+                for i, n in enumerate(slots):
+                    if n:
+                        m = bpy.data.materials.get(n) or bpy.data.materials.new(n)
+                        m.use_nodes = True
+                        o.material_slots[i].material = m
     return _link_textures(objects, tex_dir, unreal, {re.sub(r'\.\d{3}$', '', k).lower(): v for k, v in (given or {}).items()})
 
 
@@ -327,7 +359,7 @@ def run_job(path):
             c.objects.unlink(o)
         coll.objects.link(o)
         o.select_set(True)
-    print('asset shelf: materials', link_textures(new, job.get('textures'), unreal=bool(job.get('unreal'))))
+    print('asset shelf: materials', link_textures(new, job.get('textures'), unreal=bool(job.get('unreal')), files=job['files']))
     # where the asset came from (source, licence, acquired): kept in the .blend so it travels with the file
     if isinstance(job.get('provenance'), str) and len(job['provenance']) < 4096:
         text = bpy.data.texts.get('AssetShelf provenance') or bpy.data.texts.new('AssetShelf provenance')
