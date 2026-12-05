@@ -150,7 +150,9 @@ def wire(m, files, by_role, single, unreal, explicit=None):
             return None  # the material's graph already said how roughness and metallic come in
         cands = by_role.get(role, [])
         scored = sorted(((score(p), p) for p in cands), key=lambda x: x[0], reverse=True)
-        if scored and (scored[0][0][0] > 0 or single):
+        # with no name in common, a single-material model takes the texture only when the pack has just that one: a
+        # pack's other textures (a roof on a bush) look worse than none
+        if scored and (scored[0][0][0] > 0 or (single and len(cands) == 1)):
             return scored[0][1]
         return None
 
