@@ -296,6 +296,11 @@ async function refresh() {
   const [s, m] = decodeURIComponent(location.hash.slice(1)).split("/");
   const start = models.find(x => x.set === s && x.model === m) || models[0];
   if (start) choose(start); else $("nlist").replaceChildren(el("p", "empty", "No models to review yet."));
+  window.addEventListener("hashchange", () => {   // a link to another model on this page
+    const [hs, hm] = decodeURIComponent(location.hash.slice(1)).split("/");
+    const to = models.find(x => x.set === hs && x.model === hm);
+    if (to && to !== cur) choose(to);
+  });
   setInterval(() => { if (!document.hidden && !$("form").style.display.includes("block") && !document.querySelector("#nlist textarea")) refresh(); }, 20000);
 })();
 </script>
