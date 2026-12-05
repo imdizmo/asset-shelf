@@ -66,6 +66,13 @@ def convert(job):
                 n.inputs['Specular IOR Level'].default_value = 0.5
                 if not n.inputs['Specular Tint'].links:
                     n.inputs['Specular Tint'].default_value = (1, 1, 1, 1)
+    # an alpha wired straight from a texture without holes (the FBX importer does that) makes the material "see-through"
+    # in glTF, and viewers then draw it with sorting errors: unplug it; real cut-outs (through Round) stay
+    for m in bpy.data.materials:
+        for n in (m.node_tree.nodes if m.node_tree else []):
+            if n.type == 'BSDF_PRINCIPLED' and (ln := n.inputs['Alpha'].links) and ln[0].from_node.type == 'TEX_IMAGE' \
+                    and not bridge.has_holes(ln[0].from_node.image):
+                m.node_tree.links.remove(ln[0])
     # a texture node whose file was never found would go out as a texture without an image, which viewers fail on:
     # drop it, the material keeps its plain colour
     for m in bpy.data.materials:

@@ -283,7 +283,8 @@ def link_textures(objects, tex_dir, unreal=False):
                 if not hit and want:
                     # ponytail: packs often ship the texture under a slightly different name (typos, a suffix):
                     # the closest name of the same role, if close enough
-                    same = [k for k in by_name if role_of(k) == role_of(want)] or list(by_name)
+                    # and a word in common: "2.png" is not "roof 2.png", "main.png" is not "sky map.png"
+                    same = [k for k in by_name if role_of(k) == role_of(want) and words(os.path.splitext(k)[0]) & words(os.path.splitext(want)[0])]
                     close = difflib.get_close_matches(want, same, n=1, cutoff=0.6)
                     hit = by_name[close[0]] if close else None
                 if hit:
