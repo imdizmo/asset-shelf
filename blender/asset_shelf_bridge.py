@@ -183,6 +183,8 @@ def wire(m, files, by_role, single, unreal, explicit=None):
         t = image(p, y=300)
         nt.links.new(t.outputs['Color'], bsdf.inputs['Base Color'])
         done.append('base')
+        if explicit and explicit.get('only') and (old := bsdf.inputs['Alpha'].links) and has_holes(t.image):
+            nt.links.remove(old[0])  # the importer's alpha came from the texture this one replaces
         if not bsdf.inputs['Alpha'].links and (has_holes(t.image) or any(k in m.name.lower() for k in ('leaf', 'leaves', 'foliage', 'grass', 'plant', 'hair', 'fur', 'fern', 'branch'))):
             # a cut-out (foliage, torn cloth) keeps its mask in the alpha; through Round it is a clean cut, which
             # glTF writes as alphaMode MASK instead of blended glass
