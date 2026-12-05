@@ -2,7 +2,8 @@
 
     blender -b --factory-startup -P to_glb.py -- job.json
 
-job.json: {"files": [...], "textures": dir or null, "unreal": bool, "out": "<path>.glb"}
+job.json: {"files": [...], "textures": dir or null, "unreal": bool, "out": "<path>.glb", "image_format": AUTO|WEBP|JPEG}, or {"jobs": [job, ...]}: many in
+one Blender run (each prints ASSETSHELF_GLB or ASSETSHELF_FAILED with its "out"; one failing does not stop the rest).
 Imports like the Blender add-on does (same materials), puts the origin at the base (the bounds' bottom centre, where
 the model meets the ground) and writes glTF's metres with Y up. Only meshes and the armatures they hang on go out.
 """
@@ -19,7 +20,21 @@ import asset_shelf_bridge as bridge  # noqa: E402
 
 def main():
     job = json.load(open(sys.argv[sys.argv.index('--') + 1]))
+    if 'jobs' not in job:
+        return convert(job)
+    for one in job['jobs']:
+        if os.path.isfile(one['out']):
+            continue  # done in an earlier run: a run cut short starts again where it stopped
+        try:
+            convert(one)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - a broken model must not stop the batch
+            print('ASSETSHELF_FAILED', json.dumps({'out': one['out'], 'error': str(e)[:300]}), flush=True)
+
+
+def convert(job):
     bpy.ops.wm.read_homefile(use_empty=True)
+    for img in list(bpy.data.images):  # read_homefile keeps nothing, but images loaded by a failed job can linger
+        bpy.data.images.remove(img)
     for f in job['files']:
         bridge.import_file(f)
     sc = bpy.context.scene
@@ -52,11 +67,12 @@ def main():
             img.scale(max(1, w * MAX // max(w, h)), max(1, h * MAX // max(w, h)))
     out = job['out']
     bpy.ops.export_scene.gltf(filepath=out, export_format='GLB', use_selection=True, export_apply=True,
-                              export_yup=True, export_animations=False, export_cameras=False, export_lights=False)
+                              export_yup=True, export_animations=False, export_cameras=False, export_lights=False,
+                              export_image_format=job.get('image_format', 'AUTO'))  # WEBP: a fifth of the size, for web pages
     if not os.path.isfile(out):
         raise SystemExit('the glTF export wrote nothing')
     size = hi - lo
-    print('ASSETSHELF_GLB', json.dumps({'size': [size.x, size.y, size.z]}), flush=True)
+    print('ASSETSHELF_GLB', json.dumps({'size': [size.x, size.y, size.z], 'out': out}), flush=True)
 
 
 main()

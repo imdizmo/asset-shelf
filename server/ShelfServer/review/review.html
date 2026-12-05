@@ -59,6 +59,13 @@
   .empty { color:var(--mute); }
   #err { color:var(--bad); }
   #pick { display:none; }
+  .mark { display:inline-block; width:16px; font-weight:700; }
+  .keep { color:var(--ok); } .drop { color:var(--bad); } .maybe { color:var(--accent); }
+  #vbox { display:none; gap:8px; }
+  #vbox button.on.keep { background:var(--ok); color:#000; } #vbox button.on.drop { background:var(--bad); color:#000; } #vbox button.on.maybe { background:var(--accent); color:#000; }
+  #about { width:100%; color:var(--mute); font-size:12px; }
+  #list label { color:var(--mute); font-size:12px; display:flex; align-items:center; gap:6px; margin-bottom:6px; }
+  #list label input { width:auto; margin:0; }
   /* phones: the model on top, the notes under it, the piece list as a dropdown */
   @media (max-width: 800px) {
     body { display:block; height:auto; }
@@ -74,10 +81,10 @@
 <header>
   <h1>Model review</h1>
   <select id="pick"></select>
-  <span class="help">Pick a model, turn it with the mouse (wheel to zoom, right drag to move). <b>Pin a note</b>, then click the spot on the model, write what is wrong and how it should be. Say it as you would to someone fixing it.</span>
+  <span class="help">Pick a model, turn it with the mouse (wheel to zoom, right drag to move). <b>Pin a note</b>, then click the spot on the model, write what is wrong and how it should be. Say it as you would to someone fixing it. For packs: <b>Keep</b>, <b>Maybe</b> or <b>Drop</b> (keys K, M, D; N skips) moves on to the next model.</span>
   <span id="who"></span>
 </header>
-<aside id="list"><input id="filter" placeholder="Find a model"><div id="models"></div></aside>
+<aside id="list"><input id="filter" placeholder="Find a model"><label><input type="checkbox" id="undecided"> only models without a verdict</label><div id="models"></div></aside>
 <main>
   <model-viewer id="mv" camera-controls shadow-intensity="1" exposure="1" environment-image="neutral" interaction-prompt="none" disable-tap></model-viewer>
   <div class="bar">
@@ -86,6 +93,8 @@
     <button id="pin">Pin a note</button>
     <button id="whole">Note on the whole model</button>
     <button id="reset">Reset view</button>
+    <span id="vbox"><button class="keep" id="vkeep" title="K">✓ Keep</button><button class="maybe" id="vmaybe" title="M">? Maybe</button><button class="drop" id="vdrop" title="D">✗ Drop</button><button id="vnext" title="N">Next →</button></span>
+    <span id="about"></span>
   </div>
 </main>
 <section id="notes">
@@ -98,13 +107,16 @@
 <script type="module">
 const $ = id => document.getElementById(id);
 const mv = $("mv");
-let models = [], notes = [], me = {}, cur = null, pinning = false, draft = null, sel = null;
+let models = [], notes = [], verdicts = {}, me = {}, cur = null, pinning = false, draft = null, sel = null;
 const api = (path, opts = {}) => fetch(path, { ...opts, headers: { "X-Jatify": "1", "Content-Type": "application/json", ...(opts.headers || {}) } })
   .then(async r => { if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText); return r.json(); });
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const short = m => m.replace(/^FB_/, "").replace(/_/g, " ");
 const when = s => new Date(s).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const mine = n => n.login === me.login || me.role === "owner" || me.role === "admin";
+const vOf = m => (verdicts[m.set + "/" + m.model] || {}).verdict;
+const MARK = { keep: "✓", drop: "✗", maybe: "?" };
+const hidden = m => $("undecided").checked && m.verdicts && vOf(m) && !(cur && cur === m);
 const ofCur = () => notes.filter(n => cur && n.set === cur.set && n.model === cur.model);
 
 function renderList() {
@@ -112,10 +124,15 @@ function renderList() {
   const f = $("filter").value.toLowerCase(), box = $("models"); box.replaceChildren();
   let set = null;
   for (const m of models) {
-    if (f && !short(m.model).toLowerCase().includes(f)) continue;
-    if (m.set !== set) { set = m.set; box.append(el("div", "set", set)); }
+    if ((f && !short(m.model).toLowerCase().includes(f)) || hidden(m)) continue;
+    if (m.set !== set) {
+      set = m.set; const all = models.filter(x => x.set === set);
+      box.append(el("div", "set", set + (m.verdicts ? ` · ${all.filter(vOf).length}/${all.length} decided` : "")));
+    }
     const it = el("div", "item" + (cur && cur.set === m.set && cur.model === m.model ? " on" : ""));
-    it.append(el("span", "", short(m.model)));
+    const v = vOf(m), name = el("span", "");
+    if (m.verdicts) name.append(el("span", "mark " + (v || ""), MARK[v] || ""));
+    name.append(document.createTextNode(short(m.model))); it.append(name);
     const mn = notes.filter(n => n.set === m.set && n.model === m.model), open = mn.filter(n => n.status === "open").length;
     if (mn.length) it.append(el("span", "badge" + (open ? "" : " done"), String(open || mn.length)));
     it.onclick = () => choose(m);
@@ -129,7 +146,7 @@ function renderPick() {
   for (const m of models) {
     if (!group || group.label !== m.set) { group = el("optgroup"); group.label = m.set; p.append(group); }
     const open = notes.filter(n => n.set === m.set && n.model === m.model && n.status === "open").length;
-    const o = el("option", "", short(m.model) + (open ? ` (${open})` : "")); o.value = models.indexOf(m);
+    const o = el("option", "", (m.verdicts ? (MARK[vOf(m)] || "·") + " " : "") + short(m.model) + (open ? ` (${open})` : "")); o.value = models.indexOf(m);
     o.selected = cur === m; group.append(o);
   }
 }
@@ -139,6 +156,8 @@ function choose(m) {
   cur = m; sel = null; draft = null; setPinning(false); $("form").style.display = "none";
   mv.src = `/review/models/${encodeURIComponent(m.set)}/${encodeURIComponent(m.model)}.glb`;
   $("name").textContent = short(m.model); $("dims").textContent = "";
+  $("vbox").style.display = m.verdicts ? "inline-flex" : "none"; $("about").textContent = m.about || "";
+  showVerdict();
   history.replaceState(null, "", `#${encodeURIComponent(m.set)}/${encodeURIComponent(m.model)}`);
   renderList(); renderNotes();
 }
@@ -239,8 +258,33 @@ $("save").onclick = () => {
 $("filter").oninput = renderList;
 $("showdone").onchange = () => { renderHotspots(); renderNotes(); };
 
+function showVerdict() { for (const v of ["keep", "maybe", "drop"]) $("v" + v).classList.toggle("on", !!cur && vOf(cur) === v); }
+function nextUndecided() {
+  const i = models.indexOf(cur), order = models.slice(i + 1).concat(models.slice(0, i));
+  const n = order.find(m => m.verdicts && !vOf(m) && m.set === cur.set) || order.find(m => m.verdicts && !vOf(m));
+  if (n) choose(n); else fail("Every model has a verdict.");
+}
+async function give(v) {
+  if (!cur || !cur.verdicts || me.role === "observer") return;
+  const again = vOf(cur) === v; document.activeElement?.blur();
+  try { verdicts = await api("/review/verdicts", { method: "POST", body: JSON.stringify({ set: cur.set, model: cur.model, verdict: again ? "" : v }) }); }
+  catch (e) { return fail(e); }
+  showVerdict(); renderList();
+  if (!again) nextUndecided();
+}
+for (const v of ["keep", "maybe", "drop"]) $("v" + v).onclick = () => give(v);
+$("vnext").onclick = nextUndecided;
+$("undecided").onchange = renderList;
+document.addEventListener("keydown", e => {
+  if (e.target.closest("textarea, input, select") || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = { k: "keep", m: "maybe", d: "drop" }[e.key.toLowerCase()];
+  if (k) give(k); else if (e.key.toLowerCase() === "n" && cur && cur.verdicts) nextUndecided();
+});
+
 async function refresh() {
+  verdicts = await api("/review/verdicts").catch(() => verdicts);
   notes = await api("/review/notes").catch(e => (fail(e), notes));
+  showVerdict();
   renderList(); renderNotes(); renderHotspots();
 }
 

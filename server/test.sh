@@ -34,6 +34,11 @@ nid=$(sed -E 's/.*"id":"([0-9a-f]{12})".*/\1/' "$s/out"); grep -q '"login":"me@x
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"reply":"fixed in kit v2","status":"done"}' $u/review/notes/$nid)" 200 review-answer; grep -q '"status":"done"' "$s/out"
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"status":"maybe"}' $u/review/notes/$nid)" 400 review-bad-status
 want "$(code $u/review/notes)" 200 review-list; grep -q 'fixed in kit v2' "$s/out"
+echo '{"verdicts":true,"about":"Pack · CC0"}' > "$s/store/review/models/Kit/review.json"
+want "$(code $u/review/models)" 200 review-models-verdicts; grep -q '"verdicts":true' "$s/out"; grep -q '"about":"Pack' "$s/out"
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"keep"}' $u/review/verdicts)" 200 review-verdict; grep -q '"Kit/Wall":{"verdict":"keep"' "$s/out"
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"burn"}' $u/review/verdicts)" 400 review-bad-verdict
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":""}' $u/review/verdicts)" 200 review-verdict-back; ! grep -q 'Kit/Wall' "$s/out"
 cat > "$s/projects.json" <<'J'
 {"version":1,"projects":[
  {"id":"game","name":"The Game","description":"d","git":"https://example.com/o/game.git","lfs":"game","setup":"tools/setup.sh","branch":"main","folder":"Game","memoryMax":"16G","secret":"x"},
@@ -219,6 +224,7 @@ want "$(code $u/props)" 200 observer-read
 want "$(code "$u/team/playlogs")" 200 playlog-observer-lists
 want "$(code $u/review/notes)" 200 review-observer-reads
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","text":"x"}' $u/review/notes)" 403 review-observer-cannot-write
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"drop"}' $u/review/verdicts)" 403 review-observer-no-verdict
 want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/playlogs/$(cat "$s/bid")")" 403 playlog-others-cannot-delete
 kill $spid; wait $spid 2>/dev/null || true
 start stranger@x

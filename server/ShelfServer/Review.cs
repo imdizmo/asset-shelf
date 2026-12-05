@@ -3,6 +3,8 @@
 // Models are GLB files put in <store>/review/models/<set>/<name>.glb by the owner (rsync, by hand: nothing uploads
 // them). Notes are kept in <store>/review/notes.json. Members read and write; observers only read. A note's author,
 // the owner and admins change its text or delete it; any member answers it or marks it done.
+// A set with a review.json of {"verdicts": true, "about": "..."} is one to pick from: each model gets a verdict
+// (keep, drop or maybe; the last one given counts), kept in <store>/review/verdicts.json.
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -24,6 +26,7 @@ public static partial class Review
     static string Root => Path.Combine(Server.Store, "review");
     static string Models => Path.Combine(Root, "models");
     static string NotesFile => Path.Combine(Root, "notes.json");
+    static string VerdictsFile => Path.Combine(Root, "verdicts.json");
 
     public static async Task Handle(Req req, Res res, string[] rest, Who who, string role)
     {
@@ -43,6 +46,16 @@ public static partial class Review
             case (_, ["models", var set, var file]) when get && NameRule().IsMatch(set) && file.EndsWith(".glb") && NameRule().IsMatch(file):
                 string path = Path.Combine(Models, set, file);
                 await Server.FileOut(req, res, File.Exists(path) ? path : null);
+                break;
+            case (_, ["verdicts"]) when get:
+                res.Headers["Cache-Control"] = "no-store";
+                await Server.JsonOut(res, 200, LoadVerdicts());
+                break;
+            case ("POST", ["verdicts"]) when !write:
+                await Server.ErrorOut(res, 403, "Observers can look, not write.");
+                break;
+            case ("POST", ["verdicts"]) when req.Headers["X-Jatify"] == "1":
+                await Verdict(req, res, who);
                 break;
             case (_, ["notes"]) when get:
                 res.Headers["Cache-Control"] = "no-store";
@@ -91,9 +104,20 @@ public static partial class Review
 
         foreach (var dir in new DirectoryInfo(Models).EnumerateDirectories().Where(d => NameRule().IsMatch(d.Name)).OrderBy(d => d.Name))
         {
+            JsonNode? about = null;
+            try
+            {
+                about = JsonNode.Parse(File.ReadAllText(Path.Combine(dir.FullName, "review.json")));
+            }
+            catch (Exception e) when (e is IOException or JsonException)
+            {
+            }
+
+            bool verdicts = about?["verdicts"]?.GetValueKind() == JsonValueKind.True;
+            string? text = about?["about"]?.GetValueKind() == JsonValueKind.String ? about["about"]!.GetValue<string>() : null;
             foreach (var f in dir.EnumerateFiles("*.glb").Where(f => NameRule().IsMatch(f.Name)).OrderBy(f => f.Name))
             {
-                list.Add(new JsonObject { ["set"] = dir.Name, ["model"] = Path.GetFileNameWithoutExtension(f.Name), ["size"] = f.Length });
+                list.Add(new JsonObject { ["set"] = dir.Name, ["model"] = Path.GetFileNameWithoutExtension(f.Name), ["size"] = f.Length, ["verdicts"] = verdicts, ["about"] = text });
             }
         }
 
@@ -106,6 +130,50 @@ public static partial class Review
         {
             return File.Exists(NotesFile) ? JsonNode.Parse(File.ReadAllText(NotesFile)) as JsonArray ?? [] : [];
         }
+    }
+
+    static JsonObject LoadVerdicts()
+    {
+        lock (Gate)
+        {
+            return File.Exists(VerdictsFile) ? JsonNode.Parse(File.ReadAllText(VerdictsFile)) as JsonObject ?? [] : [];
+        }
+    }
+
+    /// <summary>{set, model, verdict: keep|drop|maybe, or "" to take it back}.</summary>
+    static async Task Verdict(Req req, Res res, Who who)
+    {
+        var body = await Server.ReadJson(req, 4 << 10) as JsonObject;
+        string? Str(string k) => body?[k]?.GetValueKind() == JsonValueKind.String ? body[k]!.GetValue<string>() : null;
+        string? set = Str("set"), model = Str("model"), verdict = Str("verdict");
+        if (set is null || model is null || !NameRule().IsMatch(set) || !NameRule().IsMatch(model + ".glb") || verdict is not ("keep" or "drop" or "maybe" or ""))
+        {
+            await Server.ErrorOut(res, 400, "Send set, model and verdict (keep, drop, maybe, or empty to take it back).");
+            return;
+        }
+
+        JsonNode answer;
+        lock (Gate)
+        {
+            var all = LoadVerdicts();
+            string key = set + "/" + model;
+            if (verdict == "")
+            {
+                all.Remove(key);
+            }
+            else
+            {
+                all[key] = new JsonObject { ["verdict"] = verdict, ["by"] = who.Name, ["at"] = Now };
+            }
+
+            Directory.CreateDirectory(Root);
+            string tmp = VerdictsFile + ".tmp";
+            File.WriteAllText(tmp, all.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(tmp, VerdictsFile, overwrite: true);
+            answer = all.DeepClone();
+        }
+
+        await Server.JsonOut(res, 200, answer);
     }
 
     static void Save(JsonArray notes)
