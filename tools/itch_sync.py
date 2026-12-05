@@ -222,7 +222,7 @@ def unity_materials(paths, mats, metas):
     by_guid = {}
     for guid, text in mats.items():
         roles = {}
-        for prop, tex in re.findall(r'- (_\w+):\s*\n\s*m_Texture: \{fileID: \d+, guid: ([0-9a-f]{32})', text):
+        for prop, tex in re.findall(r'- (_\w+):[ \t]*\r?\n[ \t]*m_Texture: \{fileID: -?\d+, guid: ([0-9a-f]{32})', text):
             if UNITY_ROLES.get(prop) and tex in paths and UNITY_ROLES[prop] not in roles:
                 roles[UNITY_ROLES[prop]] = paths[tex]
         c = re.search(r'- _BaseColor: \{r: ([\d.e-]+), g: ([\d.e-]+), b: ([\d.e-]+), a: ([\d.e-]+)\}', text) or \
@@ -236,7 +236,7 @@ def unity_materials(paths, mats, metas):
         path = paths.get(guid, '')
         if not path.lower().endswith(('.fbx', '.obj', '.blend')):
             continue
-        links = re.findall(r'type: UnityEngine:Material\s*\n\s*assembly: [^\n]*\n\s*name: ([^\n]+)\n\s*second: \{fileID: \d+, guid: ([0-9a-f]{32})', meta)
+        links = re.findall(r'type: UnityEngine:Material[ \t]*\r?\n[ \t]*assembly: [^\n]*\n[ \t]*name: ([^\n]+)\n[ \t]*second: \{fileID: -?\d+, guid: ([0-9a-f]{32})', meta)
         out[path] = {name.strip(): by_guid[g] for name, g in links if g in by_guid}
     out['*'] = by_name  # Unity's "search by name": a model material named like a .mat
     return out
@@ -247,6 +247,7 @@ def from_unitypackage(pkg, dest):
     parked under its guid until its path is known. Paths outside dest are refused. Unity's material links (which
     texture each model uses) go to <dest>/materials.unity.json."""
     park, paths, mats, metas = os.path.join(dest, '.guid'), {}, {}, {}
+    kept, KEEP, MAXN = 0, 64 << 20, 50000  # a package is a stranger's file: what is held in memory has a total cap
     os.makedirs(park, exist_ok=True)
     with tarfile.open(pkg, 'r|gz') as t:
         for m in t:
@@ -258,16 +259,18 @@ def from_unitypackage(pkg, dest):
                 continue
             if kind == 'pathname':
                 paths[guid] = t.extractfile(m).read().decode('utf-8', 'replace').splitlines()[0]
-            elif kind == 'asset.meta' and m.size < (1 << 20):
+            elif kind == 'asset.meta' and m.size < (1 << 20) and kept + m.size <= KEEP and len(metas) < MAXN:
                 metas[guid] = t.extractfile(m).read().decode('utf-8', 'replace')
+                kept += m.size
             elif kind == 'asset':
                 src = t.extractfile(m)
                 with open(os.path.join(park, guid), 'wb') as f:
                     if m.size < (1 << 20):  # small: kept in memory too, in case it is a .mat (YAML; its path comes later)
                         data = src.read()
                         f.write(data)
-                        if b'm_TexEnvs' in data:
+                        if b'm_TexEnvs' in data and kept + len(data) <= KEEP and len(mats) < MAXN:
                             mats[guid] = data.decode('utf-8', 'replace')
+                            kept += len(data)
                     else:
                         shutil.copyfileobj(src, f)
     root = os.path.realpath(dest)
