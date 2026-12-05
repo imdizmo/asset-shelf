@@ -3,6 +3,8 @@ For each model file in the job: import it into an empty scene, wire a loose base
 none, read its size and triangle count, render a preview. Writes the job's `out` json."""
 import bpy, json, math, os, re, sys
 from mathutils import Vector
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'blender'))
+import asset_shelf_bridge as bridge  # noqa: E402
 
 job = json.load(open(sys.argv[sys.argv.index('--') + 1]))
 SIZE = job.get('size', 256)
@@ -101,7 +103,12 @@ for item in job['files']:
         meshes = [o for o in bpy.context.scene.objects if o.type == 'MESH']
         if not meshes:
             raise ValueError('no meshes')
-        r['textured'] = wire_texture(meshes, job.get('images', []))
+        umap = bridge.unity_map([item['abs']])  # a Unity pack: the textures Unity shows, from its own material files
+        if umap:
+            udir = os.path.dirname(item['abs'])
+            while not os.path.isfile(os.path.join(udir, 'materials.unity.json')):
+                udir = os.path.dirname(udir)  # found by unity_map, so it is there
+        r['textured'] = bool(bridge.link_textures(meshes, udir, given=umap)) if umap else wire_texture(meshes, job.get('images', []))
         for m in bpy.data.materials:  # Workbench shows each material's active image node
             bsdf = m.node_tree and next((n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
             link = bsdf and bsdf.inputs['Base Color'].links
