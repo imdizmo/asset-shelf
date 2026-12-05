@@ -211,10 +211,42 @@ def fetch(g, u, dest):
     os.replace(dest + '.part', dest)
 
 
+UNITY_ROLES = {'_BaseMap': 'base', '_MainTex': 'base', '_BaseColorMap': 'base', '_BumpMap': 'normal', '_NormalMap': 'normal',
+               '_EmissionMap': 'emit'}
+
+
+def unity_materials(paths, mats, metas):
+    """Which texture each model's materials use, from Unity's own files: a model's .meta maps its material names to
+    Unity materials (externalObjects), a .mat names its textures by guid. {model path: {material: {role: texture path,
+    "color": [r, g, b, a]}}}, paths as inside the package. Models without such a map are matched by material name."""
+    by_guid = {}
+    for guid, text in mats.items():
+        roles = {}
+        for prop, tex in re.findall(r'- (_\w+):\s*\n\s*m_Texture: \{fileID: \d+, guid: ([0-9a-f]{32})', text):
+            if UNITY_ROLES.get(prop) and tex in paths and UNITY_ROLES[prop] not in roles:
+                roles[UNITY_ROLES[prop]] = paths[tex]
+        c = re.search(r'- _BaseColor: \{r: ([\d.e-]+), g: ([\d.e-]+), b: ([\d.e-]+), a: ([\d.e-]+)\}', text) or \
+            re.search(r'- _Color: \{r: ([\d.e-]+), g: ([\d.e-]+), b: ([\d.e-]+), a: ([\d.e-]+)\}', text)
+        if c:
+            roles['color'] = [round(float(x), 4) for x in c.groups()]
+        by_guid[guid] = roles
+    by_name = {os.path.splitext(os.path.basename(paths[g]))[0]: r for g, r in by_guid.items() if g in paths}
+    out = {}
+    for guid, meta in metas.items():
+        path = paths.get(guid, '')
+        if not path.lower().endswith(('.fbx', '.obj', '.blend')):
+            continue
+        links = re.findall(r'type: UnityEngine:Material\s*\n\s*assembly: [^\n]*\n\s*name: ([^\n]+)\n\s*second: \{fileID: \d+, guid: ([0-9a-f]{32})', meta)
+        out[path] = {name.strip(): by_guid[g] for name, g in links if g in by_guid}
+    out['*'] = by_name  # Unity's "search by name": a model material named like a .mat
+    return out
+
+
 def from_unitypackage(pkg, dest):
     """Models and textures out of a .unitypackage (a tar.gz of <guid>/asset + <guid>/pathname), streamed; each asset
-    parked under its guid until its path is known. Paths outside dest are refused."""
-    park, paths = os.path.join(dest, '.guid'), {}
+    parked under its guid until its path is known. Paths outside dest are refused. Unity's material links (which
+    texture each model uses) go to <dest>/materials.unity.json."""
+    park, paths, mats, metas = os.path.join(dest, '.guid'), {}, {}, {}
     os.makedirs(park, exist_ok=True)
     with tarfile.open(pkg, 'r|gz') as t:
         for m in t:
@@ -226,9 +258,18 @@ def from_unitypackage(pkg, dest):
                 continue
             if kind == 'pathname':
                 paths[guid] = t.extractfile(m).read().decode('utf-8', 'replace').splitlines()[0]
+            elif kind == 'asset.meta' and m.size < (1 << 20):
+                metas[guid] = t.extractfile(m).read().decode('utf-8', 'replace')
             elif kind == 'asset':
+                src = t.extractfile(m)
                 with open(os.path.join(park, guid), 'wb') as f:
-                    shutil.copyfileobj(t.extractfile(m), f)
+                    if m.size < (1 << 20):  # small: kept in memory too, in case it is a .mat (YAML; its path comes later)
+                        data = src.read()
+                        f.write(data)
+                        if b'm_TexEnvs' in data:
+                            mats[guid] = data.decode('utf-8', 'replace')
+                    else:
+                        shutil.copyfileobj(src, f)
     root = os.path.realpath(dest)
     for guid, path in paths.items():
         src = os.path.join(park, guid)
@@ -238,6 +279,8 @@ def from_unitypackage(pkg, dest):
         os.makedirs(os.path.dirname(to), exist_ok=True)
         os.replace(src, to)
     shutil.rmtree(park)
+    with open(os.path.join(dest, 'materials.unity.json'), 'w') as f:
+        json.dump(unity_materials(paths, {g: t for g, t in mats.items() if paths.get(g, '').endswith('.mat')}, metas), f, indent=1)
 
 
 def itch_host(url):
@@ -337,6 +380,13 @@ def main():
             sys.exit('itch.io did not accept that key')
         store_key(k)
         print(f"signed in as {me['user'].get('username')}")
+        return
+    if args[:1] == ['unity-materials'] and len(args) == 3:  # unity-materials <package> <pack>/raw/unity: only the map
+        tmp = args[2] + '.maps'
+        os.makedirs(tmp, exist_ok=True)
+        from_unitypackage(args[1], tmp)
+        os.replace(os.path.join(tmp, 'materials.unity.json'), os.path.join(args[2], 'materials.unity.json'))
+        shutil.rmtree(tmp)
         return
     if not args or args[0] != 'sync' or not opt('--packs') or not opt('--index'):
         sys.exit(__doc__)

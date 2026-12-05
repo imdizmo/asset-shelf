@@ -39,7 +39,7 @@ def convert(job):
         bridge.import_file(f)
     sc = bpy.context.scene
     meshes = [o for o in sc.objects if o.type == 'MESH']
-    bridge.link_textures(meshes, job.get('textures'), unreal=bool(job.get('unreal')))
+    bridge.link_textures(meshes, job.get('textures'), unreal=bool(job.get('unreal')), given=job.get('materials'))
     bpy.context.view_layer.update()
     meshes = [o for o in meshes if o.visible_get()]
     roots = [os.path.dirname(os.path.abspath(f)) for f in job['files']] + [job.get('textures')]

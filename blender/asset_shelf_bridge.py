@@ -146,6 +146,8 @@ def wire(m, files, by_role, single, unreal, explicit=None):
     def pick(role):
         if explicit and role in explicit:
             return explicit[role]
+        if explicit and explicit.get('only'):
+            return None  # the material's own file said which textures it has: no guessing the rest
         if explicit and role in PACKED and any(r in explicit for r in ('rough', 'metal', *PACKED)):
             return None  # the material's graph already said how roughness and metallic come in
         cands = by_role.get(role, [])
@@ -177,7 +179,7 @@ def wire(m, files, by_role, single, unreal, explicit=None):
         return t
 
     done = []
-    if not works('Base Color') and (p := pick('base')):
+    if (not works('Base Color') or (explicit and explicit.get('only') and 'base' in explicit)) and (p := pick('base')):
         t = image(p, y=300)
         nt.links.new(t.outputs['Color'], bsdf.inputs['Base Color'])
         done.append('base')
@@ -192,7 +194,10 @@ def wire(m, files, by_role, single, unreal, explicit=None):
             done.append('alpha')
     if (b := bsdf.inputs['Base Color'].links) and b[0].from_node.type == 'TEX_IMAGE' and b[0].from_node.image:
         near['dir'] = os.path.dirname(bpy.path.abspath(b[0].from_node.image.filepath))
-    if not works('Normal') and (p := pick('normal')):
+    if explicit and 'color' in explicit and not bsdf.inputs['Base Color'].links:
+        bsdf.inputs['Base Color'].default_value = explicit['color']  # a material that is only a colour
+        done.append('color')
+    if (not works('Normal') or (explicit and explicit.get('only') and 'normal' in explicit)) and (p := pick('normal')):
         t = image(p, color=False, x=-900, y=-400)
         nm = nt.nodes.new('ShaderNodeNormalMap')
         nm.location = (bsdf.location.x - 300, bsdf.location.y - 400)
@@ -253,7 +258,13 @@ def drop_outside_images(roots):
     return dropped
 
 
-def link_textures(objects, tex_dir, unreal=False):
+def link_textures(objects, tex_dir, unreal=False, given=None):
+    """given: {material name: {role: texture file, "color": [r, g, b, a]}} known from elsewhere (Unity's own material
+    files): it wins over guessing by name. Names are matched without Blender's .001 suffixes, case ignored."""
+    return _link_textures(objects, tex_dir, unreal, {re.sub(r'\.\d{3}$', '', k).lower(): v for k, v in (given or {}).items()})
+
+
+def _link_textures(objects, tex_dir, unreal, given):
     """Relinks textures whose stored path is from the author's computer, then wires the rest by name: each material
     gets the textures whose names share its words (any, when there is only one material)."""
     if not tex_dir or not os.path.isdir(tex_dir):
@@ -274,6 +285,8 @@ def link_textures(objects, tex_dir, unreal=False):
                       for k, roles in json.load(f).items()}
     except (OSError, ValueError, AttributeError):
         pass
+    for k, roles in given.items():
+        wiring[k] = {**wiring.get(k, {}), **{r: v for r, v in roles.items() if r == 'color' or os.path.isfile(v)}, 'only': True}
     report = {}
     for m in mats:
         for n in m.node_tree.nodes:
