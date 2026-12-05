@@ -8,11 +8,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ShelfServer</AssemblyName>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <Version>0.7.1</Version>
+    <Version>0.7.2</Version>
     <ServerGarbageCollector>false</ServerGarbageCollector>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- the model review page (Review.cs) and Google's model-viewer 4.4.0 (Apache-2.0, review/model-viewer.LICENSE) -->
+    <EmbeddedResource Include="review/review.html" LogicalName="review/review.html" />
+    <EmbeddedResource Include="review/model-viewer.min.js" LogicalName="review/model-viewer.min.js" />
   </ItemGroup>
 </Project>

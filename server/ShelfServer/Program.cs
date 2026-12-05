@@ -236,6 +236,10 @@ public static partial class Server
             {
                 await Inbox.Crashes.Handle(req, res, crashRest, who, role);
             }
+            else if (seg is ["review", .. var reviewRest])
+            {
+                await Review.Handle(req, res, reviewRest, who, role);
+            }
             else if (seg is ["team", "suggestions", .. var suggestRest])
             {
                 await Inbox.Suggestions.Handle(req, res, suggestRest, who, role);
@@ -1109,6 +1113,7 @@ public static partial class Server
             ".jpg" or ".jpeg" => "image/jpeg",
             ".png" => "image/png",
             ".zip" => "application/zip",
+            ".glb" => "model/gltf-binary",
             _ => "application/octet-stream",
         };
         res.ContentLength64 = f.Length;

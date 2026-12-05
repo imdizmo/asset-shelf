@@ -4,6 +4,17 @@ The team's library service (see [README.md](README.md)). Its version is its own,
 From 0.5.0 it ships as part of the Jatify team server (imdizmo/jatify-team-server), not with Asset Shelf's releases.
 Before 0.3.0 it was not released as a package. It ran only on the team's own server while it was being built.
 
+## [0.7.2] - 2026-12-05
+
+### New
+
+- **Model review page** at `/review`: team members turn models around in 3D and leave notes, pinned to a spot or about
+  the whole model, answer them and mark them done; whoever fixes the models reads the notes over `/review/notes`.
+  Models are GLB files the owner puts in `<store>/review/models/<set>/`. Observers only look. Ships Google's
+  model-viewer 4.4.0 (Apache-2.0, `ShelfServer/review/model-viewer.LICENSE`).
+- Pack file lists (`/library/{pack}/files`) are kept on disk for a day, or until the pack changes
+  (`<store>/cache/listings`): a big pack on a network share took minutes at every setup check.
+
 ## [0.7.1] - 2026-11-23
 
 ### Fixed

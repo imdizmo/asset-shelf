@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Model review</title>
+<script type="module" src="/review/model-viewer.min.js"></script>
+<style>
+  :root { --bg:#16181c; --panel:#1f2228; --line:#30343c; --text:#e6e6e6; --mute:#9aa0aa; --accent:#e8a33d; --ok:#5fb36b; --bad:#d9655b; }
+  * { box-sizing:border-box; }
+  body { margin:0; height:100vh; display:grid; grid-template-rows:auto 1fr; grid-template-columns:260px 1fr 360px;
+         background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; }
+  header { grid-column:1/4; display:flex; gap:16px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); background:var(--panel); }
+  header h1 { font-size:16px; margin:0; }
+  header .help { color:var(--mute); flex:1; }
+  aside, section { overflow:auto; border-right:1px solid var(--line); }
+  #list { padding:8px; }
+  #list input { width:100%; padding:6px 8px; margin-bottom:8px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:4px; }
+  .set { margin:10px 0 4px; color:var(--mute); font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
+  .item { display:flex; justify-content:space-between; padding:4px 8px; border-radius:4px; cursor:pointer; }
+  .item:hover { background:#2a2e36; }
+  .item.on { background:#343a45; }
+  .badge { background:var(--accent); color:#000; border-radius:9px; padding:0 7px; font-size:12px; }
+  .badge.done { background:var(--line); color:var(--mute); }
+  main { position:relative; display:grid; grid-template-rows:1fr auto; min-height:0; }
+  model-viewer { width:100%; height:100%; background:radial-gradient(#3a3f48, #1b1d22); --poster-color:transparent; }
+  model-viewer.pinning { cursor:crosshair; }
+  .bar { display:flex; gap:8px; align-items:center; padding:8px 12px; border-top:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  .bar .name { font-weight:600; margin-right:auto; }
+  .bar .dims { color:var(--mute); }
+  button { background:#2f343d; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:5px 10px; cursor:pointer; font:inherit; }
+  button:hover { background:#3a404b; }
+  button.primary { background:var(--accent); color:#000; border-color:var(--accent); }
+  button.on { outline:2px solid var(--accent); }
+  .hot { width:24px; height:24px; border-radius:50%; border:2px solid #fff; background:var(--accent); color:#000; font-weight:700;
+         font-size:12px; padding:0; display:flex; align-items:center; justify-content:center; box-shadow:0 1px 4px #000a; }
+  .hot.done { background:var(--ok); }
+  .hot.sel { transform:scale(1.35); }
+  .hot.new { background:#fff; }
+  #notes { padding:10px; border-right:none; }
+  #notes h2 { font-size:14px; margin:4px 0 10px; display:flex; justify-content:space-between; align-items:center; }
+  #notes label { color:var(--mute); font-weight:400; font-size:12px; }
+  .note { border:1px solid var(--line); border-radius:6px; padding:8px; margin-bottom:8px; background:var(--panel); }
+  .note.sel { border-color:var(--accent); }
+  .note .meta { color:var(--mute); font-size:12px; display:flex; gap:6px; align-items:center; margin-bottom:4px; }
+  .note .num { background:var(--accent); color:#000; border-radius:50%; width:20px; height:20px; display:inline-flex; align-items:center; justify-content:center; font-weight:700; font-size:11px; }
+  .note.done .num { background:var(--ok); }
+  .note .text { white-space:pre-wrap; cursor:pointer; }
+  .status { font-size:11px; padding:0 6px; border-radius:8px; border:1px solid var(--line); }
+  .status.done { color:var(--ok); border-color:var(--ok); }
+  .status.wontfix { color:var(--mute); }
+  .reply { margin:6px 0 0 14px; padding-left:8px; border-left:2px solid var(--line); white-space:pre-wrap; }
+  .reply b { color:var(--mute); font-weight:400; font-size:12px; display:block; }
+  .actions { display:flex; gap:6px; margin-top:6px; flex-wrap:wrap; }
+  .actions button { padding:2px 8px; font-size:12px; }
+  textarea { width:100%; min-height:70px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:4px; padding:6px; font:inherit; }
+  #form { border:1px solid var(--accent); border-radius:6px; padding:8px; margin-bottom:10px; display:none; }
+  #form .hint { color:var(--mute); font-size:12px; margin-bottom:4px; }
+  .empty { color:var(--mute); }
+  #err { color:var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Model review</h1>
+  <span class="help">Pick a model, turn it with the mouse (wheel to zoom, right drag to move). <b>Pin a note</b>, then click the spot on the model, write what is wrong and how it should be. Say it as you would to someone fixing it.</span>
+  <span id="who"></span>
+</header>
+<aside id="list"><input id="filter" placeholder="Find a model"><div id="models"></div></aside>
+<main>
+  <model-viewer id="mv" camera-controls shadow-intensity="1" exposure="1" environment-image="neutral" interaction-prompt="none" disable-tap></model-viewer>
+  <div class="bar">
+    <span class="name" id="name">No model chosen</span>
+    <span class="dims" id="dims"></span>
+    <button id="pin">Pin a note</button>
+    <button id="whole">Note on the whole model</button>
+    <button id="reset">Reset view</button>
+  </div>
+</main>
+<section id="notes">
+  <div id="form"><div class="hint" id="formhint"></div><textarea id="formtext" maxlength="4000"></textarea>
+    <div class="actions"><button class="primary" id="save">Save note</button><button id="cancel">Cancel</button></div></div>
+  <h2><span id="ntitle">Notes</span><label><input type="checkbox" id="showdone"> show done</label></h2>
+  <div id="err"></div>
+  <div id="nlist"></div>
+</section>
+<script type="module">
+const $ = id => document.getElementById(id);
+const mv = $("mv");
+let models = [], notes = [], me = {}, cur = null, pinning = false, draft = null, sel = null;
+const api = (path, opts = {}) => fetch(path, { ...opts, headers: { "X-Jatify": "1", "Content-Type": "application/json", ...(opts.headers || {}) } })
+  .then(async r => { if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText); return r.json(); });
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const short = m => m.replace(/^FB_/, "").replace(/_/g, " ");
+const when = s => new Date(s).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const mine = n => n.login === me.login || me.role === "owner" || me.role === "admin";
+const ofCur = () => notes.filter(n => cur && n.set === cur.set && n.model === cur.model);
+
+function renderList() {
+  const f = $("filter").value.toLowerCase(), box = $("models"); box.replaceChildren();
+  let set = null;
+  for (const m of models) {
+    if (f && !short(m.model).toLowerCase().includes(f)) continue;
+    if (m.set !== set) { set = m.set; box.append(el("div", "set", set)); }
+    const it = el("div", "item" + (cur && cur.set === m.set && cur.model === m.model ? " on" : ""));
+    it.append(el("span", "", short(m.model)));
+    const mn = notes.filter(n => n.set === m.set && n.model === m.model), open = mn.filter(n => n.status === "open").length;
+    if (mn.length) it.append(el("span", "badge" + (open ? "" : " done"), String(open || mn.length)));
+    it.onclick = () => choose(m);
+    box.append(it);
+  }
+}
+
+function choose(m) {
+  cur = m; sel = null; draft = null; setPinning(false); $("form").style.display = "none";
+  mv.src = `/review/models/${encodeURIComponent(m.set)}/${encodeURIComponent(m.model)}.glb`;
+  $("name").textContent = short(m.model); $("dims").textContent = "";
+  history.replaceState(null, "", `#${encodeURIComponent(m.set)}/${encodeURIComponent(m.model)}`);
+  renderList(); renderNotes();
+}
+
+mv.addEventListener("load", () => {
+  const d = mv.getDimensions();
+  $("dims").textContent = `${d.x.toFixed(2)} × ${d.y.toFixed(2)} × ${d.z.toFixed(2)} m`;
+  renderHotspots();
+});
+
+function renderHotspots() {
+  mv.querySelectorAll(".hot").forEach(h => h.remove());
+  const shown = ofCur().filter(n => n.position && ($("showdone").checked || n.status === "open"));
+  shown.forEach(n => mv.append(hot(n.id, n.position, n.normal, String(ofCur().indexOf(n) + 1), n.status !== "open" ? "done" : "")));
+  if (draft && draft.position) mv.append(hot("draft", draft.position, draft.normal, "+", "new"));
+}
+function hot(id, p, nrm, label, cls) {
+  const b = el("button", "hot " + cls + (sel === id ? " sel" : ""), label);
+  b.slot = "hotspot-" + id;
+  b.dataset.position = `${p[0]}m ${p[1]}m ${p[2]}m`;
+  if (nrm) b.dataset.normal = `${nrm[0]}m ${nrm[1]}m ${nrm[2]}m`;
+  b.onclick = e => { e.stopPropagation(); if (id !== "draft") select(id, true); };
+  return b;
+}
+
+function renderNotes() {
+  const box = $("nlist"); box.replaceChildren();
+  if (!cur) { $("ntitle").textContent = "Notes"; box.append(el("p", "empty", "Choose a model on the left.")); return; }
+  const list = ofCur();
+  $("ntitle").textContent = `Notes on ${short(cur.model)}`;
+  const shown = list.filter(n => $("showdone").checked || n.status === "open");
+  if (!shown.length) box.append(el("p", "empty", list.length ? "All notes are done (tick show done to see them)." : "No notes yet."));
+  for (const n of shown) {
+    const c = el("div", "note" + (n.status !== "open" ? " done" : "") + (sel === n.id ? " sel" : ""));
+    const meta = el("div", "meta");
+    meta.append(el("span", "num", String(list.indexOf(n) + 1)), el("span", "", `${n.author} · ${when(n.at)}${n.position ? "" : " · whole model"}`));
+    if (n.status !== "open") meta.append(el("span", "status " + n.status, n.status === "done" ? "done" : "won't fix"));
+    const t = el("div", "text", n.text); t.title = "Show this spot"; t.onclick = () => select(n.id, true);
+    c.append(meta, t);
+    for (const r of n.replies || []) { const rp = el("div", "reply"); rp.append(el("b", "", `${r.author} · ${when(r.at)}`), document.createTextNode(r.text)); c.append(rp); }
+    const a = el("div", "actions");
+    if (me.role !== "observer") {
+      a.append(btn("Answer", () => answer(n, c)));
+      a.append(btn(n.status === "open" ? "Mark done" : "Reopen", () => change(n.id, { status: n.status === "open" ? "done" : "open" })));
+      if (mine(n)) {
+        a.append(btn("Edit", () => edit(n, t)));
+        a.append(btn("Delete", () => confirm("Delete this note?") && api(`/review/notes/${n.id}`, { method: "DELETE" }).then(refresh, fail)));
+      }
+    }
+    c.append(a); box.append(c);
+  }
+}
+const btn = (label, fn) => { const b = el("button", "", label); b.onclick = fn; return b; };
+
+function select(id, look) {
+  sel = id; const n = notes.find(x => x.id === id);
+  if (look && n && n.orbit) { const [orbit, target] = n.orbit.split(";"); mv.cameraOrbit = orbit; if (target) mv.cameraTarget = target; }
+  renderHotspots(); renderNotes();
+}
+
+function answer(n, card) {
+  const ta = el("textarea"); ta.maxLength = 4000; ta.placeholder = "Your answer";
+  const a = el("div", "actions"); a.append(btn("Send", () => ta.value.trim() && change(n.id, { reply: ta.value })), btn("Cancel", renderNotes));
+  card.append(ta, a); ta.focus();
+}
+function edit(n, t) {
+  const ta = el("textarea"); ta.value = n.text; ta.maxLength = 4000;
+  const a = el("div", "actions"); a.append(btn("Save", () => ta.value.trim() && change(n.id, { text: ta.value })), btn("Cancel", renderNotes));
+  t.replaceWith(ta); ta.after(a); ta.focus();
+}
+const change = (id, body) => api(`/review/notes/${id}`, { method: "POST", body: JSON.stringify(body) }).then(refresh, fail);
+const fail = e => { $("err").textContent = e.message; setTimeout(() => $("err").textContent = "", 6000); };
+
+function setPinning(on) { pinning = on; $("pin").classList.toggle("on", on); mv.classList.toggle("pinning", on); }
+$("pin").onclick = () => { if (cur) setPinning(!pinning); };
+$("whole").onclick = () => { if (cur) openForm(null); };
+$("reset").onclick = () => { mv.cameraOrbit = "auto auto auto"; mv.cameraTarget = "auto auto auto"; };
+mv.addEventListener("click", e => {
+  if (!pinning) return;
+  const hit = mv.positionAndNormalFromPoint(e.clientX, e.clientY);
+  if (!hit) { fail("That click missed the model: click on the model itself."); return; }
+  const r = v => Math.round(v * 1000) / 1000;
+  setPinning(false);
+  openForm({ position: [r(hit.position.x), r(hit.position.y), r(hit.position.z)], normal: [r(hit.normal.x), r(hit.normal.y), r(hit.normal.z)] });
+});
+function openForm(spot) {
+  draft = spot || {}; $("form").style.display = "block"; $("formtext").value = "";
+  $("formhint").textContent = spot ? "Note on the spot you clicked (the white marker)" : `Note on the whole of ${short(cur.model)}`;
+  renderHotspots(); $("formtext").focus();
+}
+$("cancel").onclick = () => { draft = null; $("form").style.display = "none"; renderHotspots(); };
+$("save").onclick = () => {
+  const text = $("formtext").value.trim(); if (!text) return;
+  const orbit = `${mv.getCameraOrbit().toString()};${mv.getCameraTarget().toString()}`;
+  api("/review/notes", { method: "POST", body: JSON.stringify({ set: cur.set, model: cur.model, text, ...(draft || {}), orbit }) })
+    .then(n => { draft = null; $("form").style.display = "none"; sel = n.id; return refresh(); }, fail);
+};
+$("filter").oninput = renderList;
+$("showdone").onchange = () => { renderHotspots(); renderNotes(); };
+
+async function refresh() {
+  notes = await api("/review/notes").catch(e => (fail(e), notes));
+  renderList(); renderNotes(); renderHotspots();
+}
+
+(async () => {
+  me = await fetch("/team/whoami").then(r => r.json()).catch(() => ({}));
+  $("who").textContent = me.name ? `${me.name}${me.role === "observer" ? " (look only)" : ""}` : "";
+  models = await api("/review/models").catch(e => (fail(e), []));
+  await refresh();
+  const [s, m] = decodeURIComponent(location.hash.slice(1)).split("/");
+  const start = models.find(x => x.set === s && x.model === m) || models[0];
+  if (start) choose(start); else $("nlist").replaceChildren(el("p", "empty", "No models to review yet."));
+  setInterval(() => { if (!document.hidden && !$("form").style.display.includes("block") && !document.querySelector("#nlist textarea")) refresh(); }, 20000);
+})();
+</script>
+</body>
+</html>

@@ -56,6 +56,12 @@ dropped. An optional field that does not check out is left out.
 | `GET /maps/{id}` | `{ id, versions: [ rows as above, oldest first ] }` |
 | `GET /maps/{id}/picture[?version=n]` | `picture.png` (or `thumbnail`, `preview`, `cover`; `.png` or `.jpg`) from inside the zip, at most one folder deep; 404 when there is none |
 | `DELETE /maps/{id}[?version=n]` | owner and admin only: one version, or all of them |
+| `GET /review` | the model review page: models in 3D (Google's model-viewer, embedded), notes pinned to a spot or about the whole model |
+| `GET /review/models`, `GET /review/models/{set}/{name}.glb` | `[ { set, model, size } ]` from `<store>/review/models/<set>/<name>.glb` (put there by hand; nothing uploads them), and one model |
+| `GET /review/notes` | any member: `[ { id, set, model, text, position, normal, orbit, author, login, at, status, statusBy?, replies: [ { author, text, at } ], changed? } ]` (`position`/`normal` in metres, null for the whole model; `orbit` is the camera, `"<orbit>;<target>"`) |
+| `POST /review/notes` | members (not observers), with `X-Jatify: 1`: `{ set, model, text, position?, normal?, orbit? }`, 201 with the note |
+| `POST /review/notes/{id}` | with `X-Jatify: 1`: `{ status?: open\|done\|wontfix, reply?, text? }`; any member answers or sets the status, only the author, owner or an admin changes the text |
+| `DELETE /review/notes/{id}` | the author, owner or an admin, with `X-Jatify: 1` |
 
 Ids are 1–64 of `A–Z a–z 0–9 - _`. An upload is kept only once all of it has arrived and its zip directory reads;
 the newest 5 versions are kept. Mtimes are Unix milliseconds. Links and hidden files in the library are never served.

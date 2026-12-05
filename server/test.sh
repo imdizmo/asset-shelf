@@ -21,6 +21,19 @@ grep -q "SHELF_LISTENING $port" "$s/log" && echo "ok ready-line"
 want "$(code -H "Host: rebound.example:$port" -X DELETE -H 'X-Jatify: 1' $u/team/projects/game)" 421 other-host-refused
 want "$(code -H "Host: localhost:$port" $u/team/whoami)" 200 localhost-host
 want "$(code $u/team/projects)" 200 projects-none; grep -q '"projects":\[\]' "$s/out"
+mkdir -p "$s/store/review/models/Kit"; echo glb > "$s/store/review/models/Kit/Wall.glb"
+want "$(code $u/review)" 200 review-page; grep -q '<model-viewer' "$s/out"
+want "$(code $u/review/model-viewer.min.js)" 200 review-viewer
+want "$(code $u/review/models)" 200 review-models; grep -q '"model":"Wall"' "$s/out"
+want "$(code $u/review/models/Kit/Wall.glb)" 200 review-glb
+want "$(code $u/review/models/Kit/..%2F..%2Fnotes.json)" 404 review-dotdot
+want "$(code -X POST -d '{"set":"Kit","model":"Wall","text":"x"}' $u/review/notes)" 400 review-needs-header
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","text":"  "}' $u/review/notes)" 400 review-empty-text
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","text":"beam floats","position":[1,2,3],"normal":[0,0,1],"orbit":"0deg 75deg 4m;0m 1m 0m"}' $u/review/notes)" 201 review-add
+nid=$(sed -E 's/.*"id":"([0-9a-f]{12})".*/\1/' "$s/out"); grep -q '"login":"me@x"' "$s/out"
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"reply":"fixed in kit v2","status":"done"}' $u/review/notes/$nid)" 200 review-answer; grep -q '"status":"done"' "$s/out"
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"status":"maybe"}' $u/review/notes/$nid)" 400 review-bad-status
+want "$(code $u/review/notes)" 200 review-list; grep -q 'fixed in kit v2' "$s/out"
 cat > "$s/projects.json" <<'J'
 {"version":1,"projects":[
  {"id":"game","name":"The Game","description":"d","git":"https://example.com/o/game.git","lfs":"game","setup":"tools/setup.sh","branch":"main","folder":"Game","memoryMax":"16G","secret":"x"},
@@ -204,6 +217,8 @@ start obs@x
 want "$(code -X PUT --data-binary @"$s/z.zip" "$u/props/p1")" 403 observer
 want "$(code $u/props)" 200 observer-read
 want "$(code "$u/team/playlogs")" 200 playlog-observer-lists
+want "$(code $u/review/notes)" 200 review-observer-reads
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","text":"x"}' $u/review/notes)" 403 review-observer-cannot-write
 want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/playlogs/$(cat "$s/bid")")" 403 playlog-others-cannot-delete
 kill $spid; wait $spid 2>/dev/null || true
 start stranger@x
