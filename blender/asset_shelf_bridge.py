@@ -272,8 +272,16 @@ def unity_map(files):
             if os.path.isfile(m):
                 umap = json.load(open(m))
                 rel = os.path.relpath(os.path.abspath(f), d)
+                root = os.path.realpath(d) + os.sep
+
+                def inside(v):  # the map is from a stranger's package: only images under its own folder
+                    real = os.path.realpath(os.path.join(d, v))
+                    return real if real.startswith(root) and real.lower().endswith(IMAGES) else None
                 for name, roles in {**umap.get('*', {}), **umap.get(rel, {})}.items():
-                    out[name] = roles if name == '@slots' else {r: (v if r == 'color' else os.path.join(d, v)) for r, v in roles.items()}
+                    if name == '@slots':
+                        out[name] = [n if isinstance(n, str) else None for n in roles][:64] if isinstance(roles, list) else None
+                        continue
+                    out[name] = {r: v for r, v in ((r, v if r == 'color' else inside(v)) for r, v in roles.items()) if v is not None}
                 break
             if os.path.dirname(d) == d:
                 break

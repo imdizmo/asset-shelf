@@ -241,9 +241,10 @@ def unity_materials(paths, mats, metas, prefabs=None):
     # a prefab variant of a model can swap its materials slot by slot (m_Materials.Array.data[i]): what Unity shows.
     # ponytail: only variants overriding one renderer (the model's single mesh); a plain prefab's own MeshRenderer is skipped
     for pg in sorted(prefabs or {}, key=lambda g: paths.get(g, '')):
-        hits = re.findall(r'- target: \{fileID: (-?\d+), guid: ([0-9a-f]{32}),?\s*(?:type: \d+\})?\s*propertyPath: m_Materials\.Array\.data\[(\d+)\]'
-                          r'\s*value:[^\n]*\n\s*objectReference: \{fileID: -?\d+, guid: ([0-9a-f]{32})', prefabs[pg])
-        if not hits or len({(f, m) for f, m, _, _ in hits}) != 1 or paths.get(hits[0][1], '') not in out:
+        hits = re.findall(r'- target: \{fileID: (-?\d+), guid: ([0-9a-f]{32}),?[ \t]*(?:\r?\n[ \t]*)?(?:type: \d+\}[ \t]*\r?\n[ \t]*)?'
+                          r'propertyPath: m_Materials\.Array\.data\[(\d{1,3})\][ \t]*\r?\n[ \t]*value:[^\n]*\n[ \t]*'
+                          r'objectReference: \{fileID: -?\d+, guid: ([0-9a-f]{32})', prefabs[pg])
+        if not hits or max(int(i) for _, _, i, _ in hits) > 64 or len({(f, m) for f, m, _, _ in hits}) != 1 or paths.get(hits[0][1], '') not in out:
             continue
         model = out[paths[hits[0][1]]]
         if '@slots' in model:
