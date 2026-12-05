@@ -104,15 +104,22 @@ public static partial class Review
         await s.CopyToAsync(res.OutputStream);
     }
 
+    /// <summary>Fails closed: a review.json that is there but cannot be read counts as private; only no file means shared.</summary>
     static bool Private(string set)
     {
+        string f = Path.Combine(Models, set, "review.json");
+        if (!File.Exists(f))
+        {
+            return false;
+        }
+
         try
         {
-            return JsonNode.Parse(File.ReadAllText(Path.Combine(Models, set, "review.json")))?["private"]?.GetValueKind() == JsonValueKind.True;
+            return JsonNode.Parse(File.ReadAllText(f))?["private"]?.GetValueKind() == JsonValueKind.True;
         }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
         {
-            return false;
+            return true;
         }
     }
 
@@ -136,7 +143,7 @@ public static partial class Review
             }
 
             bool verdicts = about?["verdicts"]?.GetValueKind() == JsonValueKind.True;
-            bool priv = about?["private"]?.GetValueKind() == JsonValueKind.True;
+            bool priv = Private(dir.Name);
             if (priv && !owner)
             {
                 continue;
@@ -204,7 +211,13 @@ public static partial class Review
             string tmp = VerdictsFile + ".tmp";
             File.WriteAllText(tmp, all.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             File.Move(tmp, VerdictsFile, overwrite: true);
-            answer = all.DeepClone();
+            var mine = (JsonObject)all.DeepClone();
+            foreach (var k in mine.Select(kv => kv.Key).Where(k => !can(k.Split('/')[0])).ToList())
+            {
+                mine.Remove(k);   // the answer lists only what this person may see, as GET /review/verdicts does
+            }
+
+            answer = mine;
         }
 
         await Server.JsonOut(res, 200, answer);

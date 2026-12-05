@@ -46,6 +46,9 @@ want "$(code $u/review/models/Mine/Rock.glb)" 404 review-private-file
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Mine","model":"Rock","verdict":"keep"}' $u/review/verdicts)" 404 review-private-verdict
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Mine","model":"Rock","text":"x"}' $u/review/notes)" 404 review-private-note
 want "$(code $u/review/packs)" 200 review-packs-page
+mkdir -p "$s/store/review/models/Broken"; echo glb > "$s/store/review/models/Broken/X.glb"; echo '{not json' > "$s/store/review/models/Broken/review.json"
+want "$(code $u/review/models)" 200 review-broken-json-private; ! grep -q '"set":"Broken"' "$s/out"
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"keep"}' $u/review/verdicts)" 200 review-verdict-answer-filtered; ! grep -q 'Mine/' "$s/out"
 cat > "$s/projects.json" <<'J'
 {"version":1,"projects":[
  {"id":"game","name":"The Game","description":"d","git":"https://example.com/o/game.git","lfs":"game","setup":"tools/setup.sh","branch":"main","folder":"Game","memoryMax":"16G","secret":"x"},
@@ -240,6 +243,11 @@ start own@x
 want "$(code $u/review/models)" 200 review-private-owner; grep -q '"set":"Mine"' "$s/out"
 want "$(code $u/review/models/Mine/Rock.glb)" 200 review-private-owner-file
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Mine","model":"Rock","verdict":"drop"}' $u/review/verdicts)" 200 review-private-owner-verdict
+kill $spid; wait $spid 2>/dev/null || true
+echo '{"version":1,"members":[{"login":"me@x","name":"Me","role":"admin"}]}' > "$s/team.json"
+start me@x
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"maybe"}' $u/review/verdicts)" 200 review-verdict-answer-hides-private; ! grep -q 'Mine/' "$s/out"
+want "$(code $u/review/verdicts)" 200 review-verdicts-hide-private; ! grep -q 'Mine/' "$s/out"
 kill $spid; wait $spid 2>/dev/null || true
 start stranger@x
 want "$(code $u/team/whoami)" 200 stranger-whoami; grep -q '"role":null' "$s/out"
