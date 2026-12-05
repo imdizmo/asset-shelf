@@ -440,6 +440,8 @@ public static class Viewer3D
     {
         c.Response.ContentType = type;
         c.Response.Headers["Cache-Control"] = "no-store";
+        // nothing from elsewhere: pack files are strangers' and name addresses of their own
+        c.Response.Headers["Content-Security-Policy"] = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' data: blob:; img-src 'self' data: blob:";
         await s.CopyToAsync(c.Response.OutputStream).ConfigureAwait(false);
         c.Response.Close();
     }

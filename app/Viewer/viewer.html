@@ -195,11 +195,15 @@ function manager() {
   const m = new THREE.LoadingManager();
   m.addHandler(/\.tga$/i, new TGALoader(m));
   // a texture path from the author's computer (C:\Users\...\wood.png): the pack's picture of that name
+  // only this page's own server: a model file is a stranger's and may name any address
+  const home = location.pathname.slice(0, location.pathname.lastIndexOf("/") + 1);
   m.setURLModifier(url => {
-    if (url === info.url || /^(data|blob):/.test(url)) return url;
+    if (/^(data|blob):/.test(url)) return url;
     const name = decodeURIComponent(url).split(/[\\/]/).pop().toLowerCase();
     const hit = byName.get(name);
-    return hit ? packUrl(hit) : url;
+    if (hit) return packUrl(hit);
+    let u; try { u = new URL(url, location.href); } catch { return "data:,"; }
+    return u.origin === location.origin && u.pathname.startsWith(home) ? url : "data:,";
   });
   return m;
 }
