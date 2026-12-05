@@ -58,11 +58,22 @@
   #form .hint { color:var(--mute); font-size:12px; margin-bottom:4px; }
   .empty { color:var(--mute); }
   #err { color:var(--bad); }
+  #pick { display:none; }
+  /* phones: the model on top, the notes under it, the piece list as a dropdown */
+  @media (max-width: 800px) {
+    body { display:block; height:auto; }
+    header .help, #list { display:none; }
+    #pick { display:block; flex:1; min-width:0; padding:6px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:4px; font:inherit; }
+    main { height:62vh; }
+    section { border:none; }
+    .bar button { padding:8px 12px; }
+  }
 </style>
 </head>
 <body>
 <header>
   <h1>Model review</h1>
+  <select id="pick"></select>
   <span class="help">Pick a model, turn it with the mouse (wheel to zoom, right drag to move). <b>Pin a note</b>, then click the spot on the model, write what is wrong and how it should be. Say it as you would to someone fixing it.</span>
   <span id="who"></span>
 </header>
@@ -97,6 +108,7 @@ const mine = n => n.login === me.login || me.role === "owner" || me.role === "ad
 const ofCur = () => notes.filter(n => cur && n.set === cur.set && n.model === cur.model);
 
 function renderList() {
+  renderPick();
   const f = $("filter").value.toLowerCase(), box = $("models"); box.replaceChildren();
   let set = null;
   for (const m of models) {
@@ -110,6 +122,18 @@ function renderList() {
     box.append(it);
   }
 }
+
+function renderPick() {
+  const p = $("pick"); p.replaceChildren();
+  let group = null;
+  for (const m of models) {
+    if (!group || group.label !== m.set) { group = el("optgroup"); group.label = m.set; p.append(group); }
+    const open = notes.filter(n => n.set === m.set && n.model === m.model && n.status === "open").length;
+    const o = el("option", "", short(m.model) + (open ? ` (${open})` : "")); o.value = models.indexOf(m);
+    o.selected = cur === m; group.append(o);
+  }
+}
+$("pick").onchange = e => choose(models[+e.target.value]);
 
 function choose(m) {
   cur = m; sel = null; draft = null; setPinning(false); $("form").style.display = "none";
