@@ -93,6 +93,7 @@
     <button id="pin">Pin a note</button>
     <button id="whole">Note on the whole model</button>
     <button id="reset">Reset view</button>
+    <button id="inspect" title="Lighting, texture channels, and the pack's own pictures for each material">Materials</button>
     <span id="vbox"><button class="keep" id="vkeep" title="K">✓ Keep</button><button class="maybe" id="vmaybe" title="M">? Maybe</button><button class="drop" id="vdrop" title="D">✗ Drop</button><button id="vnext" title="N">Next →</button></span>
     <span id="about"></span>
   </div>
@@ -289,6 +290,7 @@ async function refresh() {
 }
 
 (async () => {
+  $("inspect").onclick = () => { if (cur) location.href = "/review/view#" + encodeURIComponent(cur.set + "/" + cur.model); };
   me = await fetch("/team/whoami").then(r => r.json()).catch(() => ({}));
   $("who").textContent = me.name ? `${me.name}${me.role === "observer" ? " (look only)" : ""}` : "";
   const packsPage = location.pathname.replace(/\/$/, "").endsWith("/packs");   // the owner's own pack review

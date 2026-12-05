@@ -7,6 +7,10 @@
 // (keep, drop or maybe; the last one given counts), kept in <store>/review/verdicts.json.
 // "private": true in review.json: only the owner sees the set, its models, notes and verdicts (/review/packs is the
 // page for those; /review shows the rest).
+// /review/view is the material viewer: one model lit like a turntable, its texture channels one by one, and, for a set
+// made from a library pack ("pack": "<pack id>" in review.json), a picker of that pack's own pictures for any material's
+// colour, normal or roughness map. The owner and admins save such a fix in <store>/review/fixes.json; the viewer
+// applies the fixes, and Asset Shelf's own step copies them into the pack (materials.fix.json) for every later import.
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -29,6 +33,10 @@ public static partial class Review
     static string Models => Path.Combine(Root, "models");
     static string NotesFile => Path.Combine(Root, "notes.json");
     static string VerdictsFile => Path.Combine(Root, "verdicts.json");
+    static string FixesFile => Path.Combine(Root, "fixes.json");
+    const int MaxFixes = 20000;
+    static readonly string[] Roles = ["base", "normal", "rough"];
+    static readonly string[] Pictures = [".png", ".jpg", ".jpeg", ".webp"];
 
     public static async Task Handle(Req req, Res res, string[] rest, Who who, string role)
     {
@@ -40,6 +48,22 @@ public static partial class Review
             case (_, []) when get:
             case (_, ["packs"]) when get:
                 await Resource(res, "review.html", "text/html; charset=utf-8");
+                break;
+            case (_, ["view"]) when get:
+                await Resource(res, "view.html", "text/html; charset=utf-8");
+                break;
+            case (_, ["three.min.js"]) when get:
+                await Resource(res, "three.min.js", "text/javascript; charset=utf-8", cache: true);
+                break;
+            case (_, ["fixes"]) when get:
+                res.Headers["Cache-Control"] = "no-store";
+                await Server.JsonOut(res, 200, Mine(LoadFixes(), Can));
+                break;
+            case ("POST", ["fixes"]) when role is not ("owner" or "admin"):
+                await Server.ErrorOut(res, 403, "Only the owner and admins change a pack's textures.");
+                break;
+            case ("POST", ["fixes"]) when req.Headers["X-Jatify"] == "1":
+                await Fix(req, res, who, Can);
                 break;
             case (_, ["model-viewer.min.js"]) when get:
                 await Resource(res, "model-viewer.min.js", "text/javascript; charset=utf-8", cache: true);
@@ -150,9 +174,10 @@ public static partial class Review
             }
 
             string? text = about?["about"]?.GetValueKind() == JsonValueKind.String ? about["about"]!.GetValue<string>() : null;
+            string? pack = PackOf(about);
             foreach (var f in dir.EnumerateFiles("*.glb").Where(f => NameRule().IsMatch(f.Name)).OrderBy(f => f.Name))
             {
-                list.Add(new JsonObject { ["set"] = dir.Name, ["model"] = Path.GetFileNameWithoutExtension(f.Name), ["size"] = f.Length, ["verdicts"] = verdicts, ["about"] = text, ["private"] = priv });
+                list.Add(new JsonObject { ["set"] = dir.Name, ["model"] = Path.GetFileNameWithoutExtension(f.Name), ["size"] = f.Length, ["verdicts"] = verdicts, ["about"] = text, ["private"] = priv, ["pack"] = pack });
             }
         }
 
@@ -165,6 +190,120 @@ public static partial class Review
         {
             return File.Exists(NotesFile) ? JsonNode.Parse(File.ReadAllText(NotesFile)) as JsonArray ?? [] : [];
         }
+    }
+
+    static string? PackOf(JsonNode? about) =>
+        about?["pack"]?.GetValueKind() == JsonValueKind.String && about["pack"]!.GetValue<string>() is { Length: > 0 and <= 200 } p && NameRule().IsMatch(p) ? p : null;
+
+    /// <summary>The set's library pack, and the file in it the model was made from ("sources" in review.json), if known.</summary>
+    static (string? Pack, string? Source) PackOfSet(string set, string model)
+    {
+        try
+        {
+            var about = JsonNode.Parse(File.ReadAllText(Path.Combine(Models, set, "review.json")));
+            var src = about?["sources"]?[model];
+            return (PackOf(about), src?.GetValueKind() == JsonValueKind.String && src.GetValue<string>() is { Length: > 0 and <= 1000 } p ? p : null);
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return (null, null);
+        }
+    }
+
+    /// <summary>Only the entries of sets this person may see ("set/model" keys).</summary>
+    static JsonObject Mine(JsonObject all, Func<string?, bool> can)
+    {
+        var mine = (JsonObject)all.DeepClone();
+        foreach (var k in mine.Select(kv => kv.Key).Where(k => !can(k.Split('/')[0])).ToList())
+        {
+            mine.Remove(k);
+        }
+
+        return mine;
+    }
+
+    static JsonObject LoadFixes()
+    {
+        lock (Gate)
+        {
+            return File.Exists(FixesFile) ? JsonNode.Parse(File.ReadAllText(FixesFile)) as JsonObject ?? [] : [];
+        }
+    }
+
+    /// <summary>{set, model, material, role: base|normal|rough, file: a picture of the set's pack ("raw/..." as the pack's
+    /// file list names it), or "" to take the fix back}. Kept as {"set/model": {"pack", "source": the model's file in the pack
+    /// or null, material: {role: {file, by, at}}}}.</summary>
+    static async Task Fix(Req req, Res res, Who who, Func<string?, bool> can)
+    {
+        var body = await Server.ReadJson(req, 8 << 10) as JsonObject;
+        string? Str(string k) => body?[k]?.GetValueKind() == JsonValueKind.String ? body[k]!.GetValue<string>() : null;
+        string? set = Str("set"), model = Str("model"), material = Str("material"), fixRole = Str("role"), file = Str("file");
+        if (set is null || model is null || material is not { Length: > 0 and <= 200 } || file is null || file.Length > 1000
+            || !NameRule().IsMatch(set) || !NameRule().IsMatch(model + ".glb") || !Roles.Contains(fixRole) || material.Any(char.IsControl) || material is "pack" or "source")
+        {
+            await Server.ErrorOut(res, 400, "Send set, model, material, role (base, normal or rough) and file (empty to take it back).");
+            return;
+        }
+
+        var (pack, source) = PackOfSet(set, model);
+        if (!File.Exists(Path.Combine(Models, set, model + ".glb")) || !can(set) || pack is null)
+        {
+            await Server.ErrorOut(res, 404, "There is no such model from a library pack.");
+            return;
+        }
+
+        if (file != "" && (!Pictures.Contains(Path.GetExtension(file).ToLowerInvariant()) || Server.LibFile("packs", pack, file.Split('/')) is null))
+        {
+            await Server.ErrorOut(res, 404, "That picture is not in the pack (PNG, JPEG or WebP).");
+            return;
+        }
+
+        JsonNode? answer = null;
+        lock (Gate)
+        {
+            var all = LoadFixes();
+            string key = set + "/" + model;
+            var entry = all[key] as JsonObject;
+            if (file == "")
+            {
+                (entry?[material] as JsonObject)?.Remove(fixRole!);
+                if (entry?[material] is JsonObject { Count: 0 })
+                {
+                    entry.Remove(material);
+                }
+
+                if (entry is not null && !entry.Any(kv => kv.Value is JsonObject))
+                {
+                    all.Remove(key);  // no material left, only "pack" and "source"
+                }
+            }
+            else if (entry is null ? all.Count < MaxFixes : entry[material] is JsonObject || entry.Count <= 500)
+            {
+                entry ??= [];
+                entry["pack"] = pack;
+                entry["source"] = source;  // set again on each save: a set made again may name it now
+                all[key] = entry;
+                if (entry[material] is not JsonObject mat)
+                {
+                    entry[material] = mat = new JsonObject();
+                }
+
+                mat[fixRole!] = new JsonObject { ["file"] = file, ["by"] = who.Name, ["at"] = Now };
+            }
+            else
+            {
+                goto done;  // full: nothing written
+            }
+
+            Directory.CreateDirectory(Root);
+            string tmp = FixesFile + ".tmp";
+            File.WriteAllText(tmp, all.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(tmp, FixesFile, overwrite: true);
+            answer = Mine(all, can);
+        done:;
+        }
+
+        await (answer is null ? Server.ErrorOut(res, 413, "Too many texture fixes are kept already.") : Server.JsonOut(res, 200, answer));
     }
 
     static JsonObject LoadVerdicts()

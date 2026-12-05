@@ -4,6 +4,17 @@ The team's library service (see [README.md](README.md)). Its version is its own,
 From 0.5.0 it ships as part of the Jatify team server (imdizmo/jatify-team-server), not with Asset Shelf's releases.
 Before 0.3.0 it was not released as a package. It ran only on the team's own server while it was being built.
 
+## [0.7.3] - 2026-12-05
+
+### New
+
+- **Material viewer** at `/review/view` (the review page's Materials button): one model under studio, sun or overcast
+  light, turning, in wireframe, and its colour, normal, roughness and alpha channels one by one. For a set made from a
+  library pack (`"pack"` in its review.json), each material's colour, normal or roughness map can be swapped for any
+  picture of that pack (PNG, JPEG, WebP). The owner and admins save such a fix (`/review/fixes`, kept in
+  `<store>/review/fixes.json`); the viewer shows saved fixes, and Asset Shelf's `tools/review_fixes.py` writes them into
+  the pack for every later import. Ships three.js 0.187.0 (MIT, `ShelfServer/review/three.LICENSE`).
+
 ## [0.7.2] - 2026-12-05
 
 ### New

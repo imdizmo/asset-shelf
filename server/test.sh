@@ -49,6 +49,12 @@ want "$(code $u/review/packs)" 200 review-packs-page
 mkdir -p "$s/store/review/models/Broken"; echo glb > "$s/store/review/models/Broken/X.glb"; echo '{not json' > "$s/store/review/models/Broken/review.json"
 want "$(code $u/review/models)" 200 review-broken-json-private; ! grep -q '"set":"Broken"' "$s/out"
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"keep"}' $u/review/verdicts)" 200 review-verdict-answer-filtered; ! grep -q 'Mine/' "$s/out"
+mkdir -p "$s/store/review/models/Tex" "$s/lib/packs/P1/raw/t"; echo glb > "$s/store/review/models/Tex/Hut.glb"; echo '{"pack":"P1","sources":{"Hut":"raw/t/Hut.fbx"}}' > "$s/store/review/models/Tex/review.json"; echo PNG > "$s/lib/packs/P1/raw/t/Wood 2.png"
+want "$(code $u/review/view)" 200 viewer-page; grep -q 'three.min.js' "$s/out"
+want "$(code $u/review/three.min.js)" 200 viewer-three
+want "$(code $u/review/models)" 200 review-models-pack; grep -q '"set":"Tex","model":"Hut".*"pack":"P1"' "$s/out"
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Tex","model":"Hut","material":"Wood","role":"base","file":"raw/t/Wood 2.png"}' $u/review/fixes)" 403 fix-member-refused
+want "$(code $u/review/fixes)" 200 fixes-list
 cat > "$s/projects.json" <<'J'
 {"version":1,"projects":[
  {"id":"game","name":"The Game","description":"d","git":"https://example.com/o/game.git","lfs":"game","setup":"tools/setup.sh","branch":"main","folder":"Game","memoryMax":"16G","secret":"x"},
@@ -187,6 +193,17 @@ kill $spid; wait $spid 2>/dev/null || true
 echo '{"version":1,"members":[{"login":"boss@x","name":"Boss","role":"admin"}]}' > "$s/team2.json"; cp "$s/team.json" "$s/team1.json"; cp "$s/team2.json" "$s/team.json"
 start boss@x
 want "$(code $u/review/models)" 200 review-private-hidden-from-admin; ! grep -q '"set":"Mine"' "$s/out"
+fx() { code -X POST -H 'X-Jatify: 1' -d "$1" $u/review/fixes; }
+want "$(fx '{"set":"Tex","model":"Hut","material":"Wood","role":"base","file":"raw/t/Wood 2.png"}')" 200 fix-admin; grep -q '"Tex/Hut":{"pack":"P1","source":"raw/t/Hut.fbx","Wood":{"base":{"file":"raw/t/Wood 2.png","by":"boss@x"' "$s/out"
+want "$(fx '{"set":"Tex","model":"Hut","material":"Wood","role":"shine","file":"raw/t/Wood 2.png"}')" 400 fix-bad-role
+want "$(fx '{"set":"Tex","model":"Hut","material":"source","role":"base","file":"raw/t/Wood 2.png"}')" 400 fix-reserved-name
+want "$(fx '{"set":"Tex","model":"Hut","material":"Wood","role":"base","file":"raw/t/Nope.png"}')" 404 fix-picture-not-in-pack
+want "$(fx '{"set":"Tex","model":"Hut","material":"Wood","role":"base","file":"unreal/Content/A.uasset"}')" 404 fix-not-a-picture
+want "$(fx '{"set":"Tex","model":"Hut","material":"Wood","role":"base","file":"../../index/P1/thumbs/a.png"}')" 404 fix-dotdot
+want "$(fx '{"set":"Tex","model":"Nope","material":"Wood","role":"base","file":"raw/t/Wood 2.png"}')" 404 fix-no-model
+want "$(fx '{"set":"Kit","model":"Wall","material":"Wood","role":"base","file":"raw/t/Wood 2.png"}')" 404 fix-set-without-pack
+want "$(fx '{"set":"Mine","model":"Rock","material":"Wood","role":"base","file":"raw/t/Wood 2.png"}')" 404 fix-private-set
+want "$(fx '{"set":"Tex","model":"Hut","material":"Wood","role":"base","file":""}')" 200 fix-undo; ! grep -q 'Tex/Hut' "$s/out"
 want "$(code $u/team/crashes)" 200 crash-list-admin; grep -q 'game-tool/' "$s/out"
 cid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["id"])' "$s/out")
 want "$(code "$u/team/crashes/$cid")" 200 crash-download; cmp -s "$s/out" "$s/z.zip"

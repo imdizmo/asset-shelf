@@ -289,11 +289,34 @@ def unity_map(files):
     return out or None
 
 
+def known_materials(files):
+    """What is known of the files' materials, beyond their names: the Unity map, then the fixes chosen by eye in the
+    review server's material viewer, which a pack keeps in materials.fix.json ({model path: {material: {role: picture}}},
+    paths relative to the pack folder; asset-shelf tools/review_fixes.py writes it). A fix wins, role by role."""
+    out = unity_map(files) or {}
+    for f in files or []:
+        d = os.path.dirname(os.path.abspath(f))
+        for _ in range(12):  # ponytail: same depth bound as unity_map
+            m = os.path.join(d, 'materials.fix.json')
+            if os.path.isfile(m):
+                root = os.path.realpath(d) + os.sep
+                for name, roles in json.load(open(m)).get(os.path.relpath(os.path.abspath(f), d), {}).items():
+                    for r, v in roles.items():
+                        real = os.path.realpath(os.path.join(d, v)) if isinstance(v, str) else ''
+                        if r in ('base', 'normal', 'rough') and real.startswith(root) and real.lower().endswith(IMAGES):
+                            out.setdefault(name, {})[r] = real
+                break
+            if os.path.dirname(d) == d:
+                break
+            d = os.path.dirname(d)
+    return out or None
+
+
 def link_textures(objects, tex_dir, unreal=False, given=None, files=None):
     """given: {material name: {role: texture file, "color": [r, g, b, a]}} known from elsewhere (Unity's own material
-    files): it wins over guessing by name. Without it, the imported files' Unity map is used when there is one.
+    files): it wins over guessing by name. Without it, what known_materials finds for the imported files is used.
     Names are matched without Blender's .001 suffixes, case ignored."""
-    given = dict(given or unity_map(files) or {})
+    given = dict(given or known_materials(files) or {})
     slots = given.pop('@slots', None)
     if slots:  # Unity's prefab gives the mesh with this many slots other materials, slot by slot
         for o in objects:

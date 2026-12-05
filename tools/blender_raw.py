@@ -103,11 +103,13 @@ for item in job['files']:
         meshes = [o for o in bpy.context.scene.objects if o.type == 'MESH']
         if not meshes:
             raise ValueError('no meshes')
-        umap = bridge.unity_map([item['abs']])  # a Unity pack: the textures Unity shows, from its own material files
+        umap = bridge.known_materials([item['abs']])  # Unity's own materials and fixes chosen by eye, when there are
         if umap:
             udir = os.path.dirname(item['abs'])
-            while not os.path.isfile(os.path.join(udir, 'materials.unity.json')):
-                udir = os.path.dirname(udir)  # found by unity_map, so it is there
+            for _ in range(12):  # the folder of the map (the pack's unity folder, or the pack for a fix)
+                if any(os.path.isfile(os.path.join(udir, n)) for n in ('materials.unity.json', 'materials.fix.json')) or os.path.dirname(udir) == udir:
+                    break
+                udir = os.path.dirname(udir)
         r['textured'] = bool(bridge.link_textures(meshes, udir, given=umap)) if umap else wire_texture(meshes, job.get('images', []))
         for m in bpy.data.materials:  # Workbench shows each material's active image node
             bsdf = m.node_tree and next((n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)

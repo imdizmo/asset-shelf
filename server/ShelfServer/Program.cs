@@ -1042,7 +1042,7 @@ public static partial class Server
     static string? LibDir(string top, string pack) =>
         _library.Length > 0 && Safe(Path.Combine(_library, top), [pack]) is { } d && Directory.Exists(d) ? d : null;
 
-    static string? LibFile(string top, string pack, string[] rel) =>
+    internal static string? LibFile(string top, string pack, string[] rel) =>
         _library.Length > 0 && Safe(Path.Combine(_library, top), [pack, .. rel]) is { } f && File.Exists(f) ? f : null;
 
     /// <summary><paramref name="root"/>/a/b/c, or null when a part is empty, ".", "..", hidden, holds a separator, or

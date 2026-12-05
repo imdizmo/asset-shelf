@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ShelfServer</AssemblyName>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <Version>0.7.2</Version>
+    <Version>0.7.3</Version>
     <ServerGarbageCollector>false</ServerGarbageCollector>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
@@ -19,5 +19,9 @@
     <!-- the model review page (Review.cs) and Google's model-viewer 4.4.0 (Apache-2.0, review/model-viewer.LICENSE) -->
     <EmbeddedResource Include="review/review.html" LogicalName="review/review.html" />
     <EmbeddedResource Include="review/model-viewer.min.js" LogicalName="review/model-viewer.min.js" />
+    <!-- the material viewer (/review/view) and three.js 0.187.0 with its GLTFLoader, OrbitControls and RoomEnvironment
+         bundled into one file (MIT, review/three.LICENSE) -->
+    <EmbeddedResource Include="review/view.html" LogicalName="review/view.html" />
+    <EmbeddedResource Include="review/three.min.js" LogicalName="review/three.min.js" />
   </ItemGroup>
 </Project>

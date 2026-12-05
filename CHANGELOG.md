@@ -7,6 +7,10 @@ Entries before 0.2.0 were written afterwards, from the git history.
 
 ## [Unreleased]
 
+### New
+
+- Texture fixes chosen by eye in the team server's material viewer go into the pack (`tools/review_fixes.py` writes `materials.fix.json`), and every Blender step follows them before anything else.
+
 ### Fixed
 
 - Models from Unity-only packs get the textures Unity shows: Asset Shelf now keeps each Unity package's material links (the models' own material files and the slot-by-slot swaps of their prefab variants) and every Blender step follows them (pull, previews, Mesh Prep, Unity Prep, GLB). Packs synced before this need their package fetched once more to gain them (`itch_sync.py unity-materials <package> <pack>/raw/unity`).
