@@ -95,7 +95,7 @@ public static class ViewerData
             }
         }
 
-        string json = JsonSerializer.Serialize(list);
+        string json = new JsonArray([.. list.Select(p => (JsonNode?)JsonValue.Create(p))]).ToJsonString();  // no reflection: the server is trimmed
         _pictures = (pack, json);
         return json;
     }

@@ -6,6 +6,9 @@ ARG TARGETARCH
 WORKDIR /src
 COPY global.json ./
 COPY server/ShelfServer/ server/ShelfServer/
+# the phone page shares the desktop app's 3D viewer and its pack helpers
+COPY app/ViewerData.cs app/
+COPY app/Viewer/viewer.html app/Viewer/three.min.js app/Viewer/
 RUN rid=$([ "$TARGETARCH" = "arm64" ] && echo linux-arm64 || echo linux-x64) \
  && dotnet publish server/ShelfServer -c Release -r "$rid" --self-contained -p:PublishSingleFile=true -p:PublishTrimmed=true -p:DebugType=none -o /out
 
