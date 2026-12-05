@@ -1895,6 +1895,7 @@ public sealed class MainWindow : Window
         using var step = Log.Time("details", item is null ? "cleared" : $"{item.Name} ({item.Class}, {item.Pack.Id})");
         _details.Children.Clear();
         _extras = [];
+        Viewer3D.Park();
         bool asset = item is { Published: null };
         _toUnreal.IsEnabled = asset && item is { Raw: false };
         _toBlender.IsEnabled = asset && (item!.Raw || item.Kind is "Mesh" or "Character" or "Animation");
@@ -1945,6 +1946,14 @@ public sealed class MainWindow : Window
 
         var pictureBox = new Border { Margin = new Thickness(10, 10, 10, 6), Height = 300, CornerRadius = new CornerRadius(Look.Theme.Radius3), ClipToBounds = true, Background = Look.Theme.SurfaceSunken, Child = big };
         _details.Children.Add(pictureBox);
+        // models of unpacked packs turn in the pane at once (the page reads the file itself); Unreal assets on asking
+        bool live = Viewer3D.Available && Viewer3D.Takes(item) && File.Exists(RawFile(item).File);
+        if (live)
+        {
+            pictureBox.Height = 360;
+            pictureBox.Child = Viewer3D.Pane(Viewer3D.ForRaw(item));
+        }
+
         if (item.Published is { } published)
         {
             PublishedDetails(item, published);
@@ -1959,9 +1968,11 @@ public sealed class MainWindow : Window
             _details.Children.Add(play);
         }
 
-        if (item.Raw || item.Kind is "Mesh" or "Character")
+        if (!live && (item.Raw || item.Kind is "Mesh" or "Character"))
         {
-            Button spin = Chrome.IconTextButton("rotate-ccw", "Spin in 3D", "Turn the model round: rendered once by Blender (an Unreal asset is exported first), then drag to turn it.");
+            Button spin = Viewer3D.Available && !item.Raw
+                ? Chrome.IconTextButton("rotate-ccw", "Show in 3D", "Export the asset from Unreal (about 20 seconds), then turn it, look at its textures one by one and try others.")
+                : Chrome.IconTextButton("rotate-ccw", "Spin in 3D", "Turn the model round: rendered once by Blender (an Unreal asset is exported first), then drag to turn it.");
             spin.HorizontalAlignment = HorizontalAlignment.Stretch;
             spin.Margin = new Thickness(10, 0, 10, 6);
             spin.Click += async (_, _) => await SpinAsync(item, pictureBox, spin);
@@ -2542,6 +2553,19 @@ public sealed class MainWindow : Window
             else
             {
                 var (dir, fbx) = await Sender.ExportAsync(item, _settings, UnrealEngine);
+                if (Viewer3D.Available && fbx.Count > 0)
+                {
+                    if (_picked == item)
+                    {
+                        box.Height = 360;
+                        box.Child = Viewer3D.Pane(Viewer3D.ForFile(item, fbx[0]));
+                    }
+
+                    _status.Text = $"{item.Name}: drag to turn it";
+                    button.IsVisible = false;
+                    return;
+                }
+
                 frames = await Turntable.FramesAsync(item, fbx, dir, unreal: true, blenderDir, _settings);
             }
 

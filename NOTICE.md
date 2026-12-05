@@ -31,6 +31,14 @@ https://github.com/AHS12/easy-props
     SOFTWARE.
 
 
+## three.js and AssetCat
+
+The details pane's 3D view (`app/Viewer`) bundles three.js 0.187.0 with its loaders and controls
+(https://github.com/mrdoob/three.js, MIT, `app/Viewer/three.LICENSE`). Its model loading follows AssetCat's
+`model3d.js` (https://github.com/digitalhobbit/assetcat, MIT License, Copyright (c) 2026 Mirko Froehlich). The bundle
+is three's own exports plus GLTFLoader, OBJLoader, MTLLoader, FBXLoader, TGALoader, OrbitControls and RoomEnvironment,
+made with `bun build --minify --format=esm`.
+
 ## CUE4Parse
 
 `tools/ShelfIndex` uses CUE4Parse (https://github.com/FabianFG/CUE4Parse), under the Apache License 2.0

@@ -6,7 +6,8 @@ runs where the library is writable.
 
     python3 tools/review_fixes.py --server http://<team server>:8781 --packs <library>/packs
 
-A pack whose fixes were all taken back loses its file. Prints what changed; models made before (review GLBs, the
+Only the models the server has fixes for, or had last time (kept in ~/.cache/asset-shelf/review_fixes.json), are
+written: choices made in the desktop app's 3D view (same file) stay. A pack left without fixes loses its file. Prints what changed; models made before (review GLBs, the
 library index) are made again only when asked (shelf_to_review.py after deleting the GLB, index_library.py --redo).
 """
 import json, os, sys, urllib.request
@@ -32,14 +33,17 @@ def main():
         for name, roles in entry.items():
             if isinstance(roles, dict):
                 mats[name] = {r: v['file'] for r, v in roles.items() if r in ROLES and isinstance(v, dict) and isinstance(v.get('file'), str)}
-    for pack in sorted(set(want) | {p for p in os.listdir(packs) if os.path.isfile(os.path.join(packs, p, 'materials.fix.json'))}):
+    record = os.path.expanduser('~/.cache/asset-shelf/review_fixes.json')
+    before = json.load(open(record)) if os.path.isfile(record) else {}
+    for pack in sorted(set(want) | set(before)):
         root = os.path.realpath(os.path.join(packs, pack))
         if not root.startswith(os.path.realpath(packs) + os.sep) or not os.path.isdir(root):
             print('no such pack:', pack)
             continue
         path = os.path.join(root, 'materials.fix.json')
         old = json.load(open(path)) if os.path.isfile(path) else {}
-        new = want.get(pack, {})
+        new = {m: v for m, v in old.items() if m not in before.get(pack, [])}  # the app's own choices stay
+        new.update(want.get(pack, {}))
         if new == old:
             continue
         if new:
@@ -50,6 +54,10 @@ def main():
             os.remove(path)
         changed = sorted({m for m in set(old) | set(new) if old.get(m) != new.get(m)})
         print(f'{pack}: {len(changed)} models changed', *[f'  {m}' for m in changed], sep='\n')
+    os.makedirs(os.path.dirname(record), exist_ok=True)
+    with open(record + '.tmp', 'w') as f:
+        json.dump({p: sorted(m) for p, m in want.items()}, f)
+    os.replace(record + '.tmp', record)
     for k in skipped:
         print('not written (the set does not name its pack and model file):', k)
 

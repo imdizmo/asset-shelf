@@ -13,11 +13,15 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="12.1.4" />
+    <PackageReference Include="Avalonia.Controls.WebView" Version="12.1.2" />
     <PackageReference Include="Avalonia.Desktop" Version="12.1.4" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.4" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="icon.png" CopyToOutputDirectory="PreserveNewest" />
     <AvaloniaResource Include="Assets\Fonts\*.ttf" />
+    <!-- the details pane's 3D view (Viewer3D.cs); three.js 0.187.0 with its loaders bundled into one file (MIT, Viewer/three.LICENSE) -->
+    <EmbeddedResource Include="Viewer/viewer.html" LogicalName="Viewer/viewer.html" />
+    <EmbeddedResource Include="Viewer/three.min.js" LogicalName="Viewer/three.min.js" />
   </ItemGroup>
 </Project>

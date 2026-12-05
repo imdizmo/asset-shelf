@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Asset Shelf viewer</title>
+<!-- The live 3D view of Asset Shelf's details pane (and its larger window), served by the app on 127.0.0.1 only
+     (Viewer3D.cs). Models load in the page itself, as AssetCat does (github.com/digitalhobbit/assetcat, MIT): glTF/GLB,
+     OBJ with its MTL, FBX; channel views and the texture picker come from the review server's material viewer. -->
+<style>
+  :root { color-scheme:dark; --bg:#16181c; --panel:#1f2228; --line:#30343c; --text:#e6e6e6; --mute:#9aa0aa; --accent:#e8a33d; --bad:#d9655b; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; }
+  body { display:grid; grid-template-rows:auto 1fr; grid-template-columns:1fr 360px; background:var(--bg); color:var(--text); font:13px/1.4 system-ui, sans-serif; }
+  header { grid-column:1/3; display:flex; gap:6px; align-items:center; padding:6px 8px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  header h1 { font-size:14px; margin:0 auto 0 0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:30vw; }
+  #stage { position:relative; min-height:0; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; }
+  #info { position:absolute; left:8px; bottom:6px; right:8px; color:var(--mute); font-size:11px; pointer-events:none; }
+  #msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--mute); text-align:center; padding:12px; pointer-events:none; }
+  aside { overflow:auto; border-left:1px solid var(--line); padding:8px; }
+  button, select { background:#2f343d; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:4px 8px; cursor:pointer; font:inherit; }
+  button:hover { background:#3a404b; }
+  button.on { outline:2px solid var(--accent); }
+  .group { display:flex; gap:3px; flex-wrap:wrap; }
+  .mat { border:1px solid var(--line); border-radius:6px; padding:8px; margin-bottom:8px; background:var(--panel); }
+  .mat h3 { font-size:13px; margin:0 0 6px; word-break:break-all; }
+  .slot { display:grid; grid-template-columns:56px 1fr; gap:8px; align-items:center; margin:4px 0; }
+  .slot img, .slot .none { width:56px; height:56px; border-radius:4px; object-fit:cover; background:#000; border:1px solid var(--line); }
+  .slot .none { display:flex; align-items:center; justify-content:center; color:var(--mute); font-size:11px; }
+  .slot .what { font-size:12px; color:var(--mute); word-break:break-all; }
+  .slot .what b { color:var(--text); font-weight:600; }
+  .slot .fixed { color:var(--accent); }
+  .slot button { padding:2px 8px; font-size:12px; margin:3px 4px 0 0; }
+  #picker { position:fixed; inset:3vh 3vw; background:var(--panel); border:1px solid var(--accent); border-radius:8px; display:none; grid-template-rows:auto 1fr; z-index:5; box-shadow:0 8px 40px #000c; }
+  #picker .top { display:flex; gap:8px; align-items:center; padding:8px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  #picker input { flex:1; min-width:120px; padding:5px 8px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:4px; }
+  #grid { overflow:auto; padding:8px; display:grid; grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); gap:8px; align-content:start; }
+  .pic { cursor:pointer; border:1px solid var(--line); border-radius:4px; padding:4px; font-size:11px; color:var(--mute); word-break:break-all; }
+  .pic:hover { border-color:var(--accent); }
+  .pic img, .pic .tga { width:100%; aspect-ratio:1; object-fit:cover; background:#000; display:flex; align-items:center; justify-content:center; margin-bottom:3px; }
+  .muted { color:var(--mute); font-size:12px; }
+  #err { color:var(--bad); }
+  #matsBtn, #large { display:none; }
+  /* the details pane: the model fills it, the tools float on top, the materials open over it */
+  @media (max-width: 700px) {
+    body { grid-template-columns:1fr; grid-template-rows:1fr; }
+    header { position:absolute; top:0; left:0; right:0; z-index:2; background:#1f2228cc; border:none; padding:4px; gap:3px; }
+    header h1, #light, #spin { display:none; }
+    button { padding:2px 6px; font-size:12px; }
+    #matsBtn, #large { display:inline-block; }
+    #stage { grid-row:1; }
+    aside { display:none; position:absolute; inset:34px 0 0 0; z-index:3; background:var(--bg); border:none; }
+    body.mats aside { display:block; }
+    #picker { inset:0; border-radius:0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="name"></h1>
+  <span class="group" id="views">
+    <button data-v="lit" class="on" title="Lit">Lit</button><button data-v="color" title="Colour only">Col</button><button data-v="normal" title="Normal map">Nrm</button>
+    <button data-v="rough" title="Roughness">Rgh</button><button data-v="alpha" title="Alpha">A</button>
+  </span>
+  <button id="wire" title="Wireframe">Wire</button>
+  <select id="light" title="Lighting"><option value="studio">Studio</option><option value="sun">Sun</option><option value="overcast">Overcast</option></select>
+  <button id="spin" title="Turn the model">Turn</button>
+  <select id="clips" title="Animation" style="display:none"></select>
+  <button id="matsBtn" title="The model's materials and their textures">Materials</button>
+  <button id="large" title="Open in a large window">⤢</button>
+</header>
+<div id="stage"><canvas id="c"></canvas><div id="msg"></div><div id="info"></div></div>
+<aside>
+  <div id="err"></div>
+  <div class="muted" id="who"></div>
+  <div id="mats"></div>
+</aside>
+<div id="picker">
+  <div class="top"><b id="ptitle"></b><input id="pfilter" placeholder="Filter the pack's pictures"><span class="muted" id="pcount"></span><button id="pclose">Close</button></div>
+  <div id="grid"></div>
+</div>
+<script type="module">
+import * as THREE from "./three.min.js";
+const { GLTFLoader, OBJLoader, MTLLoader, FBXLoader, TGALoader, OrbitControls, RoomEnvironment } = THREE;
+
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const api = (path, opts = {}) => fetch(path, { ...opts, headers: { "Content-Type": "application/json" } })
+  .then(async r => { if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText); return r.json(); });
+const fail = e => { $("err").textContent = e.message || String(e); };
+const enc = p => p.split("/").map(encodeURIComponent).join("/");
+const ROLES = { base: "Colour", normal: "Normal", rough: "Roughness" };
+const PICS = /\.(png|jpe?g|webp|tga)$/i;
+// texture roles by file name, as Asset Shelf's Blender bridge reads them (ORM: three.js reads roughness from G too)
+const ROLE_RX = { base: /(base_?colou?r|albedo|diffu|_d\b|_b\b|_a\b|_bc\b|_col\b|_tx\b)/i, normal: /(normal|_n\b|_nrm\b|_nor\b|_nm\b)/i, rough: /(rough|_r\b|_orm|_arm)/i };
+const roleOf = p => { const n = p.split("/").pop().replace(/\.[^.]+$/, ""); return Object.keys(ROLE_RX).find(r => ROLE_RX[r].test(n)) || null; };
+const words = s => new Set(s.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2 && !/^(mat|material|tex|texture|png|tga|jpg)$/.test(w)));
+
+// --- scene ---
+const canvas = $("c");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2a2e35);
+const camera = new THREE.PerspectiveCamera(35, 1, 0.01, 1000);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+const studio = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const sun = new THREE.DirectionalLight(0xfff2dd, 3); sun.position.set(3, 5, 2);
+const hemi = new THREE.HemisphereLight(0xcfe3ff, 0x4a4035, 1.2);
+scene.add(sun, hemi);
+function light(kind) {
+  scene.environment = studio;
+  scene.environmentIntensity = { studio: 1, sun: 0.25, overcast: 0.7 }[kind];
+  sun.visible = kind === "sun";
+  hemi.visible = kind !== "studio";
+  hemi.intensity = kind === "overcast" ? 1.6 : 0.6;
+}
+light("studio");
+function resize() {
+  const r = canvas.parentElement.getBoundingClientRect();
+  renderer.setSize(r.width, r.height, false);
+  camera.aspect = r.width / Math.max(r.height, 1); camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(canvas.parentElement);
+let spinning = false, mixer = null;
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = clock.getDelta();
+  if (spinning && root) root.rotation.y += 0.006;
+  if (mixer) mixer.update(dt);
+  controls.update(); renderer.render(scene, camera);
+});
+
+// --- state ---
+let info = null, root = null, clips = [], mats = [], pictures = null, byName = new Map(), view = "lit", wire = false, opening = 0;
+
+// a texture as a small picture for the panel
+function thumb(tex) {
+  const img = tex && tex.image;
+  if (!img || !img.width) return null;
+  const c = document.createElement("canvas"); c.width = c.height = 64;
+  try {
+    if (img.data) { const d = new ImageData(new Uint8ClampedArray(img.data.buffer ?? img.data), img.width, img.height); const t = document.createElement("canvas"); t.width = img.width; t.height = img.height; t.getContext("2d").putImageData(d, 0, 0); c.getContext("2d").drawImage(t, 0, 0, 64, 64); }
+    else c.getContext("2d").drawImage(img, 0, 0, 64, 64);
+    return c.toDataURL();
+  } catch { return null; }
+}
+
+// derived materials for the channel views; the originals stay in mats[i].m
+const ALPHA = new THREE.ShaderMaterial({
+  uniforms: { map: { value: null }, has: { value: 0 }, opacity: { value: 1 } },
+  vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
+  fragmentShader: "uniform sampler2D map; uniform float has; uniform float opacity; varying vec2 vUv;" +
+    "void main(){ float a = has > 0.5 ? texture2D(map, vUv).a * opacity : opacity; gl_FragColor = vec4(vec3(a), 1.0); }",
+});
+function shown(m) {
+  if (view === "lit") return m;
+  const side = m.side;
+  if (view === "color") return new THREE.MeshBasicMaterial({ map: m.map, color: m.color, side, alphaTest: m.alphaTest, transparent: m.transparent });
+  if (view === "normal") return m.normalMap ? new THREE.MeshBasicMaterial({ map: m.normalMap, side }) : new THREE.MeshBasicMaterial({ color: 0x8080ff, side });
+  if (view === "rough") return m.roughnessMap ? new THREE.MeshBasicMaterial({ map: m.roughnessMap, side })
+    : new THREE.MeshBasicMaterial({ color: new THREE.Color().setScalar(m.roughness ?? 1), side });
+  const a = ALPHA.clone(); a.side = side;
+  a.uniforms.map.value = m.map; a.uniforms.has.value = m.map ? 1 : 0; a.uniforms.opacity.value = m.opacity ?? 1;
+  return a;
+}
+function applyView() {
+  if (!root) return;
+  const derived = new Map();
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    const orig = o.userData.orig;
+    const one = m => { if (!derived.has(m)) { const d = shown(m); d.wireframe = wire; if (d !== m) d.toneMapped = false; derived.set(m, d); } return derived.get(m); };
+    o.material = Array.isArray(orig) ? orig.map(one) : one(orig);
+  });
+  for (const m of mats) m.m.wireframe = wire;
+}
+
+// FBX and OBJ bring Phong/Lambert materials, which ignore the studio light: the same textures on a PBR material
+function standard(m) {
+  if (m.isMeshStandardMaterial) return m;
+  return new THREE.MeshStandardMaterial({
+    name: m.name, map: m.map || null, normalMap: m.normalMap || null, alphaMap: m.alphaMap || null, emissiveMap: m.emissiveMap || null,
+    color: m.color ? m.color.clone() : new THREE.Color(1, 1, 1), emissive: m.emissive ? m.emissive.clone() : new THREE.Color(0, 0, 0),
+    transparent: m.transparent, opacity: m.opacity ?? 1, alphaTest: m.alphaTest || 0, side: m.side, vertexColors: m.vertexColors, roughness: 0.8, metalness: 0,
+  });
+}
+
+// --- loading (after AssetCat's model3d.js) ---
+const packUrl = p => `pack/${encodeURIComponent(info.pack)}/${enc(p)}`;
+function manager() {
+  const m = new THREE.LoadingManager();
+  m.addHandler(/\.tga$/i, new TGALoader(m));
+  // a texture path from the author's computer (C:\Users\...\wood.png): the pack's picture of that name
+  m.setURLModifier(url => {
+    if (url === info.url || /^(data|blob):/.test(url)) return url;
+    const name = decodeURIComponent(url).split(/[\\/]/).pop().toLowerCase();
+    const hit = byName.get(name);
+    return hit ? packUrl(hit) : url;
+  });
+  return m;
+}
+async function loadModel(url, ext) {
+  const m = manager();
+  if (ext === "glb" || ext === "gltf") {
+    const g = await new GLTFLoader(m).loadAsync(url);
+    const need = (g.parser.json.extensionsRequired || []).filter(e => ["KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_texture_basisu"].includes(e));
+    if (need.length) throw new Error(`uses ${need.join(", ")}, which the viewer can't read yet`);
+    return { root: g.scene, clips: g.animations || [] };
+  }
+  if (ext === "obj") {
+    const text = await (await fetch(url)).text();
+    const loader = new OBJLoader(m), dir = url.slice(0, url.lastIndexOf("/") + 1);
+    for (const lib of [...text.matchAll(/^mtllib\s+(.+?)\s*$/gm)].map(x => x[1].replace(/\\/g, "/"))) {
+      try { const mtl = new MTLLoader(m); const u = dir + enc(lib); mtl.setResourcePath(u.slice(0, u.lastIndexOf("/") + 1)); const ms = await mtl.loadAsync(u); ms.preload(); loader.setMaterials(ms); break; } catch { /* no .mtl */ }
+    }
+    return { root: loader.parse(text), clips: [] };
+  }
+  if (ext === "fbx") { const o = await new FBXLoader(m).loadAsync(url); return { root: o, clips: o.animations || [] }; }
+  throw new Error(`no 3D view for .${ext} files`);
+}
+async function texturesReady(r, ms = 6000) {
+  const texs = [];
+  r.traverse(o => { for (const m of [].concat(o.material || [])) for (const v of Object.values(m)) if (v && v.isTexture) texs.push(v); });
+  const end = performance.now() + ms;
+  while (texs.some(t => !t.image) && performance.now() < end) await new Promise(res => setTimeout(res, 50));
+}
+function dispose(r) {
+  r.traverse(o => { o.geometry?.dispose(); for (const m of [].concat(o.material || [])) { for (const v of Object.values(m)) if (v && v.isTexture) v.dispose(); m.dispose?.(); } });
+}
+function bounds(r) {
+  const box = new THREE.Box3().setFromObject(r, true);
+  if (box.isEmpty()) { r.updateMatrixWorld(true); const p = new THREE.Vector3(); r.traverse(o => { if (o.isBone) box.expandByPoint(o.getWorldPosition(p)); }); }
+  return box;
+}
+
+async function open(tok) {
+  const mine = ++opening;
+  $("err").textContent = ""; $("msg").textContent = "Loading…"; $("info").textContent = "";
+  if (root) { scene.remove(root); dispose(root); root = null; }
+  mixer = null; mats = [];
+  info = await api(`api/model/${encodeURIComponent(tok)}`);
+  $("name").textContent = info.name;
+  $("who").textContent = info.pack ? (info.canFix ? "Your texture choices are saved into the pack." : "The library is read-only here: texture choices are shown, not saved.") : "";
+  if (info.pack && pictures?.pack !== info.pack) {
+    const list = await api(`api/pictures/${encodeURIComponent(info.pack)}`).catch(() => []);
+    pictures = list; pictures.pack = info.pack;
+    byName = new Map(list.map(p => [p.split("/").pop().toLowerCase(), p]));
+  } else if (!info.pack) { pictures = []; byName = new Map(); }
+  const got = await loadModel(info.url, info.ext);
+  if (mine !== opening) { dispose(got.root); return; }
+  root = got.root; clips = got.clips;
+  await texturesReady(root);
+  // Unity's prefab swaps (materials.unity.json "@slots"): the mesh with that many slots gets those materials
+  const slots = (info.known || {})["@slots"], swapped = new Map();
+  if (Array.isArray(slots)) root.traverse(o => {
+    if (!o.isMesh || [].concat(o.material).length !== slots.length) return;
+    const arr = [].concat(o.material).map((m, i) => slots[i] ? (swapped.get(slots[i]) ?? swapped.set(slots[i], new THREE.MeshStandardMaterial({ name: slots[i], roughness: 0.8 })).get(slots[i])) : m);
+    o.material = Array.isArray(o.material) ? arr : arr[0];
+  });
+  const seen = new Map();
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    const one = m => { if (!seen.has(m)) seen.set(m, { m: standard(m), name: m.name || `material ${seen.size + 1}`, was: {}, guessed: {} }); return seen.get(m).m; };
+    o.material = Array.isArray(o.material) ? o.material.map(one) : one(o.material);
+    o.userData.orig = o.material;
+  });
+  mats = [...seen.values()];
+  for (const x of mats) await wireTextures(x).catch(fail);
+  scene.add(root);
+  const box = bounds(root), size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
+  const r = Math.max(size.length() / 2, 1e-4), dist = r / Math.sin(THREE.MathUtils.degToRad(camera.fov / 2)) * 1.05;
+  controls.target.copy(mid);
+  camera.position.copy(mid).addScaledVector(new THREE.Vector3(1, 0.75, 1.25).normalize(), dist);
+  camera.near = dist / 100; camera.far = dist * 100; camera.updateProjectionMatrix();
+  let tris = 0; root.traverse(o => { if (o.isMesh) tris += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position?.count || 0) / 3; });
+  $("info").textContent = `${size.x.toFixed(2)} × ${size.y.toFixed(2)} × ${size.z.toFixed(2)} · ${Math.round(tris).toLocaleString()} triangles · ${mats.length} materials`;
+  $("clips").replaceChildren(el("option", null, "Pose"), ...clips.map((c, i) => { const o = el("option", null, c.name || `clip ${i + 1}`); o.value = i; return o; }));
+  $("clips").style.display = clips.length ? "" : "none";
+  $("msg").textContent = "";
+  applyView(); renderMats();
+}
+
+// what is known (the Unity map, a fix chosen here) wins; an empty slot gets the pack's picture whose name shares the
+// material's words and says its role (any picture of that role when the model has one material)
+async function wireTextures(x) {
+  const known = (info.known || {})[x.name] || (info.known || {})[x.name.toLowerCase()] || {};
+  if (known.color && !x.m.map) x.m.color.setRGB(known.color[0], known.color[1], known.color[2]);
+  for (const role of Object.keys(ROLES)) {
+    const has = { base: x.m.map, normal: x.m.normalMap, rough: x.m.roughnessMap }[role];
+    if (known[role]) await setTex(x, role, known[role]);
+    else if ((!has || !has.image) && pictures?.length) {
+      const w = words(x.name), cands = pictures.filter(p => roleOf(p) === role || (role === "base" && !roleOf(p)));
+      const hit = cands.find(p => [...words(p.split("/").pop())].some(v => w.has(v))) || (mats.length === 1 && cands.length === 1 ? cands[0] : null);
+      if (hit) { await setTex(x, role, hit); x.guessed[role] = hit; }
+    }
+    x.was[role] = { base: x.m.map, normal: x.m.normalMap, rough: x.m.roughnessMap }[role];
+  }
+  for (const [role, file] of Object.entries((info.fixes || {})[x.name] || {})) if (ROLES[role]) await setTex(x, role, file);
+}
+
+const texLoader = new THREE.TextureLoader(), tgaLoader = new TGALoader();
+async function setTex(x, role, file) {
+  let tex = x.was[role] || null;
+  if (file) {
+    tex = await (/\.tga$/i.test(file) ? tgaLoader : texLoader).loadAsync(packUrl(file));
+    tex.flipY = !(info.ext === "glb" || info.ext === "gltf");
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = role === "base" ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.name = file.split("/").pop();
+  }
+  const m = x.m;
+  if (role === "base") m.map = tex;
+  if (role === "normal") m.normalMap = tex;
+  if (role === "rough") { m.roughnessMap = tex; if (file) m.roughness = 1; }
+  m.needsUpdate = true;
+}
+async function choose(x, role, file) {
+  try {
+    await setTex(x, role, file || (x.guessed[role] ?? ""));
+    if (info.canFix) info.fixes = await api("api/fix", { method: "POST", body: JSON.stringify({ tok: info.tok, material: x.name, role, file: file || "" }) });
+    else { info.fixes = info.fixes || {}; (info.fixes[x.name] = info.fixes[x.name] || {})[role] = file || undefined; }
+    applyView(); renderMats();
+  } catch (e) { fail(e); }
+}
+
+function renderMats() {
+  const box = $("mats"); box.replaceChildren();
+  if (!info.pack) box.append(el("p", "muted", "Not from a library pack folder: its textures can be looked at, not changed here."));
+  for (const x of mats) {
+    const card = el("div", "mat"); card.append(el("h3", null, x.name));
+    const fixed = (info.fixes || {})[x.name] || {};
+    for (const [role, label] of Object.entries(ROLES)) {
+      const tex = { base: x.m.map, normal: x.m.normalMap, rough: x.m.roughnessMap }[role];
+      const row = el("div", "slot"), t = thumb(tex);
+      if (t) { const i = el("img"); i.src = t; row.append(i); } else row.append(el("div", "none", "none"));
+      const what = el("div", "what"); what.append(el("b", null, label + " "));
+      if (fixed[role]) what.append(el("span", "fixed", `chosen: ${fixed[role].split("/").pop()}`));
+      else what.append(document.createTextNode(tex ? (tex.name || "from the model") + (x.guessed[role] ? " (matched by name)" : "") : "no map"));
+      if (info.pack) {
+        const pick = el("button", null, "Choose…"); pick.onclick = () => openPicker(x, role); what.append(el("br"), pick);
+        if (fixed[role]) { const undo = el("button", null, "Undo"); undo.onclick = () => choose(x, role, ""); what.append(undo); }
+      }
+      row.append(what); card.append(row);
+    }
+    box.append(card);
+  }
+}
+
+// --- the pack's pictures ---
+let picking = null;
+function openPicker(x, role) {
+  picking = { x, role };
+  $("ptitle").textContent = `${ROLES[role]} for ${x.name}`;
+  $("picker").style.display = "grid";
+  $("pfilter").value = ""; renderPics(); $("pfilter").focus();
+}
+function renderPics() {
+  const { x, role } = picking, f = $("pfilter").value.toLowerCase(), w = words(x.name);
+  const score = p => [...words(p.split("/").pop())].filter(v => w.has(v)).length * 2 + (roleOf(p) === role ? 1 : 0);
+  const hits = pictures.filter(p => !f || p.toLowerCase().includes(f)).sort((a, b) => score(b) - score(a) || a.localeCompare(b));
+  $("pcount").textContent = `${hits.length} pictures` + (hits.length > 300 ? " · first 300 shown" : "");
+  const grid = $("grid"); grid.replaceChildren();
+  for (const p of hits.slice(0, 300)) {
+    const c = el("div", "pic");
+    if (/\.tga$/i.test(p)) c.append(el("div", "tga", "TGA"));
+    else { const i = el("img"); i.loading = "lazy"; i.src = packUrl(p); c.append(i); }
+    c.append(document.createTextNode(p.split("/").pop())); c.title = p;
+    c.onclick = () => { $("picker").style.display = "none"; choose(x, role, p); };
+    grid.append(c);
+  }
+}
+$("pfilter").oninput = renderPics;
+$("pclose").onclick = () => { $("picker").style.display = "none"; };
+
+// --- header ---
+for (const b of $("views").children) b.onclick = () => { view = b.dataset.v; for (const o of $("views").children) o.classList.toggle("on", o === b); applyView(); };
+$("wire").onclick = () => { wire = !wire; $("wire").classList.toggle("on", wire); applyView(); };
+$("light").onchange = () => light($("light").value);
+$("spin").onclick = () => { spinning = !spinning; $("spin").classList.toggle("on", spinning); };
+$("clips").onchange = () => {
+  mixer?.stopAllAction(); mixer = null;
+  const c = clips[+$("clips").value];
+  if (c) { mixer = new THREE.AnimationMixer(root); mixer.clipAction(c).play(); }
+};
+$("matsBtn").onclick = () => { document.body.classList.toggle("mats"); $("matsBtn").classList.toggle("on"); };
+$("large").onclick = () => { if (info) fetch(`api/large/${encodeURIComponent(info.tok)}`, { method: "POST" }); };
+addEventListener("keydown", e => { if (e.key === "Escape") $("pclose").click(); });
+
+const go = () => { const t = decodeURIComponent(location.hash.slice(1)); if (t) open(t).catch(e => { $("msg").textContent = "No 3D view: " + (e.message || e); }); };
+addEventListener("hashchange", go);
+go();
+</script>
+</body>
+</html>

@@ -32,7 +32,13 @@ Status: 0.1, used daily on Linux; Windows and macOS are untested.
 - **Prepare a model (with Blender).** Check it for holes, inside-out faces and stray specks; repair, lighten, add
   LODs and a collision shape; export for Unreal, Godot, Groundwork or Blender, with a report. The asset is never
   changed.
-- **Spin in 3D.** A turntable rendered once by headless Blender, turned by dragging.
+- **Live 3D view.** A model of an unpacked pack (glTF/GLB, OBJ, FBX) turns in the details pane as soon as it is
+  picked, read by the page itself (no Blender): studio, sun or overcast light, wireframe, colour, normal, roughness and
+  alpha views one at a time, animation clips, a large window (⤢). Its textures are matched by name across the pack;
+  under **Materials**, *Choose…* puts any of the pack's pictures on a material, and the choice is saved into the pack
+  (`materials.fix.json`), which every Blender step then follows. An Unreal asset is shown the same way after an export
+  (**Show in 3D**, about 20 s). Uses the system's web view (WebView2 on Windows, WebKitGTK 4.1 on Linux); without
+  one, **Spin in 3D** renders a turntable with headless Blender.
 - **Free sources.** Poly Haven (models and textures; powered by Poly Haven) and ambientCG (materials), all CC0: pick
   from their catalogs, and the assets come in with their provenance filled in. Kenney's packs come through itch.io:
   claim the free ones on kenney.itch.io, and the itch.io sync brings them in.
