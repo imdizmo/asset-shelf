@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -54,6 +56,9 @@ public static partial class Server
                 case "--max-upload": _maxUpload = long.Parse(args[i + 1]); break;
                 case "--tailscale-socket": _socket = args[i + 1]; break;
                 case "--hosts": hosts = args[i + 1]; break;
+                case "--tls-port": _tlsPort = int.Parse(args[i + 1]); break;
+                case "--tls-cert": _tlsCert = args[i + 1]; break;
+                case "--tls-key": _tlsKey = args[i + 1]; break;
                 default: return Usage($"unknown option {args[i]}");
             }
         }
@@ -118,15 +123,30 @@ public static partial class Server
         // (an NFS mount of tens of thousands of folders) before it listened.
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
         builder.Logging.ClearProviders();
+        if (_tlsPort > 0)
+        {
+            if (_tlsCert.Length == 0 || _tlsKey.Length == 0 || TlsCert() is null)
+            {
+                return Usage("--tls-port needs --tls-cert and --tls-key (PEM files) that can be read");
+            }
+
+            builder.WebHost.UseKestrelHttpsConfiguration();
+        }
+
         builder.WebHost.ConfigureKestrel(k =>
         {
             k.Listen(at);
+            if (_tlsPort > 0)
+            {
+                // a second, encrypted port for phones (a browser installs a web app only from https); same handler
+                k.Listen(new IPEndPoint(at.Address, _tlsPort), o => o.UseHttps(h => h.ServerCertificateSelector = (_, _) => TlsCert()));
+            }
             k.Limits.MaxRequestBodySize = null;  // each route caps its own uploads (zips, LFS objects, crash reports)
             k.Limits.MaxConcurrentConnections = 64;
         });
         var app = builder.Build();
         app.Run(ctx => Handle(new Req(ctx), new Res(ctx)));
-        app.Lifetime.ApplicationStarted.Register(() => Console.WriteLine($"SHELF_LISTENING {at.Port}"));
+        app.Lifetime.ApplicationStarted.Register(() => { Console.WriteLine($"SHELF_LISTENING {at.Port}"); Phone.Warm(_library, _store); });
         Console.WriteLine($"{DateTime.UtcNow:O} ShelfServer {Version} on http://{at}/ library={(_library.Length > 0 ? _library : "(none)")} store={_store} team={_teamFile} hosts={string.Join(",", Hosts.Order())}");
         await app.RunAsync();
         return 0;
@@ -134,7 +154,7 @@ public static partial class Server
 
     static int Usage(string why)
     {
-        Console.Error.WriteLine($"ShelfServer: {why}\nusage: ShelfServer --listen <tailscale-ip>:8781 --store <dir> --team <team.json> [--library <dir with index/ and packs/>] [--max-upload <bytes>] [--tailscale-socket <path>] [--hosts <name[:port],...>] [--projects <projects.json>]");
+        Console.Error.WriteLine($"ShelfServer: {why}\nusage: ShelfServer --listen <tailscale-ip>:8781 --store <dir> --team <team.json> [--library <dir with index/ and packs/>] [--max-upload <bytes>] [--tailscale-socket <path>] [--hosts <name[:port],...>] [--projects <projects.json>] [--tls-port <port> --tls-cert <pem> --tls-key <pem>]");
         return 2;
     }
 
@@ -235,6 +255,10 @@ public static partial class Server
             else if (seg is ["team", "crashes", .. var crashRest])
             {
                 await Inbox.Crashes.Handle(req, res, crashRest, who, role);
+            }
+            else if (seg is ["m", .. var phoneRest])
+            {
+                await Phone.Handle(req, res, phoneRest, _library, _store);
             }
             else if (seg is ["review", .. var reviewRest])
             {
@@ -518,6 +542,32 @@ public static partial class Server
         Uri.TryCreate(req.Headers["Origin"], UriKind.Absolute, out Uri? o) && o.Scheme == "http" && o.AbsolutePath == "/" && o.Port == 8780
         && (o.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6 || o.IdnHost.Contains('.'))
         && Hosts.Any(h => string.Equals(h[..h.LastIndexOf(':')], o.IdnHost, StringComparison.OrdinalIgnoreCase)) ? $"http://{o.Authority}" : null;
+
+    static int _tlsPort;
+    static string _tlsCert = "", _tlsKey = "";
+    static (DateTime Stamp, X509Certificate2 Cert)? _tls;
+
+    /// <summary>The certificate, read again when its file changes (renewed every couple of months).</summary>
+    static X509Certificate2? TlsCert()
+    {
+        lock (Hosts)
+        {
+            try
+            {
+                var stamp = File.GetLastWriteTimeUtc(_tlsCert);
+                if (_tls is not { } t || t.Stamp != stamp)
+                {
+                    _tls = (stamp, X509Certificate2.CreateFromPemFile(_tlsCert, _tlsKey));
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+            {
+                Console.Error.WriteLine($"{DateTime.UtcNow:O} tls: {e.Message}");  // keeps the last good one
+            }
+
+            return _tls?.Cert;
+        }
+    }
 
     static async Task KnowHosts(IPEndPoint at, string extra)
     {
@@ -1041,6 +1091,8 @@ public static partial class Server
 
     static string? LibDir(string top, string pack) =>
         _library.Length > 0 && Safe(Path.Combine(_library, top), [pack]) is { } d && Directory.Exists(d) ? d : null;
+
+    internal static string? PackDir(string pack) => LibDir("packs", pack);
 
     internal static string? LibFile(string top, string pack, string[] rel) =>
         _library.Length > 0 && Safe(Path.Combine(_library, top), [pack, .. rel]) is { } f && File.Exists(f) ? f : null;

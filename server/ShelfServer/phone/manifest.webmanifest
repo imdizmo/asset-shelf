@@ -1,0 +1,10 @@
+{
+  "name": "Asset Shelf",
+  "short_name": "Asset Shelf",
+  "start_url": "/m/",
+  "scope": "/m/",
+  "display": "standalone",
+  "background_color": "#141416",
+  "theme_color": "#141416",
+  "icons": [{ "src": "/m/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }]
+}

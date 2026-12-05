@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ShelfServer</AssemblyName>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <Version>0.7.3</Version>
+    <Version>0.7.4</Version>
     <ServerGarbageCollector>false</ServerGarbageCollector>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
@@ -23,5 +23,12 @@
          bundled into one file (MIT, review/three.LICENSE) -->
     <EmbeddedResource Include="review/view.html" LogicalName="review/view.html" />
     <EmbeddedResource Include="review/three.min.js" LogicalName="review/three.min.js" />
+    <!-- the phone page (/m, Phone.cs): the desktop app's own 3D viewer, its three.js bundle (MIT) and data helpers -->
+    <EmbeddedResource Include="phone/phone.html" LogicalName="phone/phone.html" />
+    <EmbeddedResource Include="phone/manifest.webmanifest" LogicalName="phone/manifest.webmanifest" />
+    <EmbeddedResource Include="phone/icon.png" LogicalName="phone/icon.png" />
+    <EmbeddedResource Include="../../app/Viewer/viewer.html" LogicalName="phone/viewer.html" />
+    <EmbeddedResource Include="../../app/Viewer/three.min.js" LogicalName="phone/three.min.js" />
+    <Compile Include="../../app/ViewerData.cs" Link="ViewerData.cs" />
   </ItemGroup>
 </Project>

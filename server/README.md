@@ -103,4 +103,9 @@ server for the copy (or snapshot the volume) when that matters.
 
 On the server, write `<folder>/shelf.env` once (`SHELF_LISTEN`, `SHELF_LIBRARY`, `SHELF_TEAM_FILE`; see `start.sh`),
 then `./start.sh` and `./stop.sh`. `--listen tailscale:8781` uses this machine's own Tailscale address. Options: `--max-upload <bytes>` (4 GiB), `--tailscale-socket <path>`, `--hosts <name[:port],...>` (more names it
-answers to; its address and Tailscale names are known already).
+answers to; its address and Tailscale names are known already), `--tls-port <port> --tls-cert <pem> --tls-key <pem>` (a
+second, encrypted port, read again when the certificate file changes; `tailscale cert` makes one; name its address in
+`--hosts`).
+
+**On a phone:** `/m/` lists the library's packs and assets, and turns the models of unpacked packs in the desktop app's
+3D viewer (read only). Over the encrypted port, a phone's browser can install it as an app.

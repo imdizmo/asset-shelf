@@ -247,6 +247,7 @@ async function open(tok) {
   if (root) { scene.remove(root); dispose(root); root = null; }
   mixer = null; mats = [];
   info = await api(`api/model/${encodeURIComponent(tok)}`);
+  $("large").hidden = info.large === false;
   $("name").textContent = info.name;
   $("who").textContent = info.pack ? (info.canFix ? "Your texture choices are saved into the pack." : "The library is read-only here: texture choices are shown, not saved.") : "";
   if (info.pack && pictures?.pack !== info.pack) {
@@ -292,7 +293,8 @@ async function open(tok) {
 // material's words and says its role (any picture of that role when the model has one material)
 async function wireTextures(x) {
   const known = (info.known || {})[x.name] || (info.known || {})[x.name.toLowerCase()] || {};
-  if (known.color && !x.m.map) x.m.color.setRGB(known.color[0], known.color[1], known.color[2]);
+  // Unity's _BaseColor tints its texture (stored as sRGB); it replaces the model file's own diffuse colour
+  if (known.color) x.m.color.setRGB(known.color[0], known.color[1], known.color[2], THREE.SRGBColorSpace);
   for (const role of Object.keys(ROLES)) {
     const has = { base: x.m.map, normal: x.m.normalMap, rough: x.m.roughnessMap }[role];
     if (known[role]) await setTex(x, role, known[role]);

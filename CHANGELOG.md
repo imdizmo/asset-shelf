@@ -14,6 +14,8 @@ Entries before 0.2.0 were written afterwards, from the git history.
 
 ### Fixed
 
+- The 3D view gives a Unity pack's materials Unity's own colour, also when the model file brings a texture of its own: woods that came out nearly black now look as in Unity.
+
 - Models from Unity-only packs get the textures Unity shows: Asset Shelf now keeps each Unity package's material links (the models' own material files and the slot-by-slot swaps of their prefab variants) and every Blender step follows them (pull, previews, Mesh Prep, Unity Prep, GLB). Packs synced before this need their package fetched once more to gain them (`itch_sync.py unity-materials <package> <pack>/raw/unity`).
 
 ## [0.6.0] - 2026-12-02

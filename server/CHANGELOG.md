@@ -4,6 +4,16 @@ The team's library service (see [README.md](README.md)). Its version is its own,
 From 0.5.0 it ships as part of the Jatify team server (imdizmo/jatify-team-server), not with Asset Shelf's releases.
 Before 0.3.0 it was not released as a package. It ran only on the team's own server while it was being built.
 
+## [0.7.4] - 2026-12-06
+
+### New
+
+- **The library on a phone** at `/m/`: packs with their covers, a pack's assets with their pictures, search in both,
+  and the models of unpacked packs turning in Asset Shelf's own 3D viewer (Unity's materials, the pack's saved texture
+  fixes; read only). It can be installed as an app from the encrypted port.
+- **An encrypted port** beside the plain one: `--tls-port`, `--tls-cert`, `--tls-key` (PEM files, from `tailscale
+  cert`). The certificate is read again when its file changes.
+
 ## [0.7.3] - 2026-12-05
 
 ### New

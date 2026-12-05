@@ -19,15 +19,12 @@ public static class Viewer3D
     public sealed record Model(string Tok, string Name, string Root, string File, string? Pack, string? PackDir, string? Source);
 
     private static readonly string[] Formats = [".glb", ".gltf", ".obj", ".fbx"];
-    private static readonly string[] Pictures = [".png", ".jpg", ".jpeg", ".webp", ".tga"];
-    private static readonly string[] Roles = ["base", "normal", "rough"];
     private static readonly ConcurrentDictionary<string, Model> Models = new();
     private static readonly object Gate = new();
     private static HttpListener? _http;
     private static string _key = "";
     private static int _port;
     private static NativeWebView? _pane;
-    private static (string Pack, string Json)? _pictures;  // ponytail: the last pack's picture list only
 
     /// <summary>The system has a web view to show the page in (WebKitGTK on Linux; WebView2 comes with Windows 10/11).</summary>
     public static bool Available { get; } = !OperatingSystem.IsLinux()
@@ -188,7 +185,7 @@ public static class Viewer3D
                 await Send(c, 200, "application/json", Describe(m).ToJsonString()).ConfigureAwait(false);
                 return;
             case ["api", "pictures", var pack] when PackDir(pack) is { } dir:
-                await Send(c, 200, "application/json", PictureList(pack, dir)).ConfigureAwait(false);
+                await Send(c, 200, "application/json", ViewerData.PictureList(pack, dir)).ConfigureAwait(false);
                 return;
             case ["api", "fix"] when post:
                 await Fix(c).ConfigureAwait(false);
@@ -224,8 +221,8 @@ public static class Viewer3D
             ["ext"] = Path.GetExtension(m.File).TrimStart('.').ToLowerInvariant(),
             ["pack"] = m.Pack ?? "x-" + m.Tok,
             ["canFix"] = m.Source is not null && Writable(m.PackDir!),
-            ["known"] = m.PackDir is null ? new JsonObject() : UnityMap(full, m.PackDir),
-            ["fixes"] = m.Source is null ? new JsonObject() : (ReadFixes(m.PackDir!)[m.Source]?.DeepClone() ?? new JsonObject()),
+            ["known"] = m.PackDir is null ? new JsonObject() : ViewerData.UnityMap(full, m.PackDir),
+            ["fixes"] = m.Source is null ? new JsonObject() : (ViewerData.ReadFixes(m.PackDir!)[m.Source]?.DeepClone() ?? new JsonObject()),
         };
         return o;
     }
@@ -245,108 +242,6 @@ public static class Viewer3D
         }
     }
 
-    /// <summary>Unity's own materials for a model unpacked from a .unitypackage (materials.unity.json, as
-    /// asset_shelf_bridge.unity_map reads it), with picture paths made relative to the pack folder.</summary>
-    private static JsonObject UnityMap(string file, string packDir)
-    {
-        var o = new JsonObject();
-        string root = Path.GetFullPath(packDir) + Path.DirectorySeparatorChar;
-        string? d = Path.GetDirectoryName(Path.GetFullPath(file));
-        for (int i = 0; i < 12 && d is not null && (d + Path.DirectorySeparatorChar).StartsWith(root, StringComparison.Ordinal); i++, d = Path.GetDirectoryName(d))
-        {
-            string map = Path.Combine(d, "materials.unity.json");
-            if (!File.Exists(map))
-            {
-                continue;
-            }
-
-            JsonObject? u = JsonNode.Parse(File.ReadAllText(map)) as JsonObject;
-            string rel = Path.GetRelativePath(d, file).Replace('\\', '/');
-            foreach (JsonObject? part in new[] { u?["*"] as JsonObject, u?[rel] as JsonObject })
-            {
-                foreach (var (name, roles) in part ?? [])
-                {
-                    if (name == "@slots" && roles is JsonArray slots)
-                    {
-                        // Unity's prefab gives the mesh with this many slots other materials, slot by slot
-                        o[name] = new JsonArray([.. slots.Take(64).Select(n => n?.GetValueKind() == JsonValueKind.String ? JsonValue.Create(n.GetValue<string>()) : null)]);
-                        continue;
-                    }
-
-                    if (roles is not JsonObject r)
-                    {
-                        continue;
-                    }
-
-                    var mat = new JsonObject();
-                    foreach (var (role, v) in r)
-                    {
-                        if (role == "color" && v is JsonArray)
-                        {
-                            mat[role] = v.DeepClone();
-                        }
-                        else if (Roles.Contains(role) && v?.GetValueKind() == JsonValueKind.String && Inside(Path.Combine(d, v.GetValue<string>()), d) is { } real)
-                        {
-                            mat[role] = Path.GetRelativePath(packDir, real).Replace('\\', '/');
-                        }
-                    }
-
-                    o[name] = mat;
-                }
-            }
-
-            break;
-        }
-
-        return o;
-    }
-
-    // a picture under dir, or null (the map and the page's requests come from strangers' packs)
-    private static string? Inside(string path, string dir)
-    {
-        string full = Path.GetFullPath(path);
-        return full.StartsWith(Path.GetFullPath(dir) + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-            && Pictures.Contains(Path.GetExtension(full).ToLowerInvariant()) && File.Exists(full) ? full : null;
-    }
-
-    private static string PictureList(string pack, string dir)
-    {
-        if (_pictures is { } cached && cached.Pack == pack)
-        {
-            return cached.Json;
-        }
-
-        var list = new List<string>();
-        foreach (string f in Directory.EnumerateFiles(dir, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }))
-        {
-            if (Pictures.Contains(Path.GetExtension(f).ToLowerInvariant()))
-            {
-                list.Add(Path.GetRelativePath(dir, f).Replace('\\', '/'));
-                if (list.Count >= 20000)
-                {
-                    break;  // ponytail: no pack holds more pictures than this that anyone would scroll through
-                }
-            }
-        }
-
-        string json = JsonSerializer.Serialize(list);
-        _pictures = (pack, json);
-        return json;
-    }
-
-    private static JsonObject ReadFixes(string packDir)
-    {
-        string f = Path.Combine(packDir, "materials.fix.json");
-        try
-        {
-            return File.Exists(f) && JsonNode.Parse(File.ReadAllText(f)) is JsonObject o ? o : [];
-        }
-        catch (JsonException)
-        {
-            return [];
-        }
-    }
-
     /// <summary>A texture chosen in the page, into the pack's materials.fix.json ({model: {material: {role: picture}}},
     /// paths relative to the pack folder); an empty file takes it back.</summary>
     private static async Task Fix(HttpListenerContext c)
@@ -354,8 +249,8 @@ public static class Viewer3D
         JsonObject? b = await JsonNode.ParseAsync(c.Request.InputStream).ConfigureAwait(false) as JsonObject;
         string tok = (string?)b?["tok"] ?? "", material = (string?)b?["material"] ?? "", role = (string?)b?["role"] ?? "", file = (string?)b?["file"] ?? "";
         if (!Models.TryGetValue(tok, out Model? m) || m.Source is null || m.PackDir is null
-            || material.Length is 0 or > 200 || material.Any(char.IsControl) || !Roles.Contains(role)
-            || (file.Length > 0 && Inside(Path.Combine(m.PackDir, file), m.PackDir) is null))
+            || material.Length is 0 or > 200 || material.Any(char.IsControl) || !ViewerData.Roles.Contains(role)
+            || (file.Length > 0 && ViewerData.Inside(Path.Combine(m.PackDir, file), m.PackDir) is null))
         {
             await Send(c, 400, "application/json", JsonSerializer.Serialize(new { error = "not a picture of this pack" })).ConfigureAwait(false);
             return;
@@ -364,7 +259,7 @@ public static class Viewer3D
         JsonObject model;
         lock (Gate)
         {
-            JsonObject all = ReadFixes(m.PackDir);
+            JsonObject all = ViewerData.ReadFixes(m.PackDir);
             if (all[m.Source] is not JsonObject mo)
             {
                 mo = [];
