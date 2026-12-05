@@ -291,7 +291,9 @@ async function refresh() {
 (async () => {
   me = await fetch("/team/whoami").then(r => r.json()).catch(() => ({}));
   $("who").textContent = me.name ? `${me.name}${me.role === "observer" ? " (look only)" : ""}` : "";
-  models = await api("/review/models").catch(e => (fail(e), []));
+  const packsPage = location.pathname.replace(/\/$/, "").endsWith("/packs");   // the owner's own pack review
+  if (packsPage) { document.title = "Pack review"; document.querySelector("header h1").textContent = "Pack review"; }
+  models = (await api("/review/models").catch(e => (fail(e), []))).filter(m => !!m.private === packsPage);
   await refresh();
   const [s, m] = decodeURIComponent(location.hash.slice(1)).split("/");
   const start = models.find(x => x.set === s && x.model === m) || models[0];

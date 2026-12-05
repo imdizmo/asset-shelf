@@ -5,6 +5,8 @@
 // the owner and admins change its text or delete it; any member answers it or marks it done.
 // A set with a review.json of {"verdicts": true, "about": "..."} is one to pick from: each model gets a verdict
 // (keep, drop or maybe; the last one given counts), kept in <store>/review/verdicts.json.
+// "private": true in review.json: only the owner sees the set, its models, notes and verdicts (/review/packs is the
+// page for those; /review shows the rest).
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -32,34 +34,42 @@ public static partial class Review
     {
         bool get = req.HttpMethod is "GET" or "HEAD";
         bool write = role != "observer";
+        bool Can(string? set) => set is not null && (role == "owner" || !Private(set));
         switch (req.HttpMethod, rest)
         {
             case (_, []) when get:
+            case (_, ["packs"]) when get:
                 await Resource(res, "review.html", "text/html; charset=utf-8");
                 break;
             case (_, ["model-viewer.min.js"]) when get:
                 await Resource(res, "model-viewer.min.js", "text/javascript; charset=utf-8", cache: true);
                 break;
             case (_, ["models"]) when get:
-                await Server.JsonOut(res, 200, ListModels());
+                await Server.JsonOut(res, 200, ListModels(role == "owner"));
                 break;
             case (_, ["models", var set, var file]) when get && NameRule().IsMatch(set) && file.EndsWith(".glb") && NameRule().IsMatch(file):
                 string path = Path.Combine(Models, set, file);
-                await Server.FileOut(req, res, File.Exists(path) ? path : null);
+                await Server.FileOut(req, res, File.Exists(path) && Can(set) ? path : null);
                 break;
             case (_, ["verdicts"]) when get:
                 res.Headers["Cache-Control"] = "no-store";
-                await Server.JsonOut(res, 200, LoadVerdicts());
+                var seen = LoadVerdicts();
+                foreach (var k in seen.Select(kv => kv.Key).Where(k => !Can(k.Split('/')[0])).ToList())
+                {
+                    seen.Remove(k);
+                }
+
+                await Server.JsonOut(res, 200, seen);
                 break;
             case ("POST", ["verdicts"]) when !write:
                 await Server.ErrorOut(res, 403, "Observers can look, not write.");
                 break;
             case ("POST", ["verdicts"]) when req.Headers["X-Jatify"] == "1":
-                await Verdict(req, res, who);
+                await Verdict(req, res, who, Can);
                 break;
             case (_, ["notes"]) when get:
                 res.Headers["Cache-Control"] = "no-store";
-                await Server.JsonOut(res, 200, Load());
+                await Server.JsonOut(res, 200, new JsonArray(Load().Where(n => Can(n?["set"]?.GetValue<string>())).Select(n => n!.DeepClone()).ToArray()));
                 break;
             case ("POST", ["notes"]) when !write:
             case ("POST", ["notes", _]) when !write:
@@ -70,13 +80,13 @@ public static partial class Review
                 await Server.ErrorOut(res, 400, "Changes need the header X-Jatify: 1.");
                 break;
             case ("POST", ["notes"]):
-                await Add(req, res, who);
+                await Add(req, res, who, Can);
                 break;
             case ("POST", ["notes", var id]) when IdRule().IsMatch(id):
-                await Change(req, res, id, who, role);
+                await Change(req, res, id, who, role, Can);
                 break;
             case ("DELETE", ["notes", var id2]) when IdRule().IsMatch(id2):
-                await Delete(res, id2, who, role);
+                await Delete(res, id2, who, role, Can);
                 break;
             default:
                 await Server.ErrorOut(res, 404, "There is nothing at this address.");
@@ -94,7 +104,19 @@ public static partial class Review
         await s.CopyToAsync(res.OutputStream);
     }
 
-    static JsonArray ListModels()
+    static bool Private(string set)
+    {
+        try
+        {
+            return JsonNode.Parse(File.ReadAllText(Path.Combine(Models, set, "review.json")))?["private"]?.GetValueKind() == JsonValueKind.True;
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    static JsonArray ListModels(bool owner)
     {
         var list = new JsonArray();
         if (!Directory.Exists(Models))
@@ -114,10 +136,16 @@ public static partial class Review
             }
 
             bool verdicts = about?["verdicts"]?.GetValueKind() == JsonValueKind.True;
+            bool priv = about?["private"]?.GetValueKind() == JsonValueKind.True;
+            if (priv && !owner)
+            {
+                continue;
+            }
+
             string? text = about?["about"]?.GetValueKind() == JsonValueKind.String ? about["about"]!.GetValue<string>() : null;
             foreach (var f in dir.EnumerateFiles("*.glb").Where(f => NameRule().IsMatch(f.Name)).OrderBy(f => f.Name))
             {
-                list.Add(new JsonObject { ["set"] = dir.Name, ["model"] = Path.GetFileNameWithoutExtension(f.Name), ["size"] = f.Length, ["verdicts"] = verdicts, ["about"] = text });
+                list.Add(new JsonObject { ["set"] = dir.Name, ["model"] = Path.GetFileNameWithoutExtension(f.Name), ["size"] = f.Length, ["verdicts"] = verdicts, ["about"] = text, ["private"] = priv });
             }
         }
 
@@ -141,7 +169,7 @@ public static partial class Review
     }
 
     /// <summary>{set, model, verdict: keep|drop|maybe, or "" to take it back}.</summary>
-    static async Task Verdict(Req req, Res res, Who who)
+    static async Task Verdict(Req req, Res res, Who who, Func<string?, bool> can)
     {
         var body = await Server.ReadJson(req, 4 << 10) as JsonObject;
         string? Str(string k) => body?[k]?.GetValueKind() == JsonValueKind.String ? body[k]!.GetValue<string>() : null;
@@ -152,7 +180,7 @@ public static partial class Review
             return;
         }
 
-        if (!File.Exists(Path.Combine(Models, set, model + ".glb")))
+        if (!File.Exists(Path.Combine(Models, set, model + ".glb")) || !can(set))
         {
             await Server.ErrorOut(res, 404, "There is no such model to judge.");  // so the verdicts stay as many as the models
             return;
@@ -197,7 +225,7 @@ public static partial class Review
 
     static string Now => DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
-    static async Task Add(Req req, Res res, Who who)
+    static async Task Add(Req req, Res res, Who who, Func<string?, bool> can)
     {
         var body = await Server.ReadJson(req, 64 << 10) as JsonObject;
         string? set = body?["set"]?.GetValueKind() == JsonValueKind.String ? body["set"]!.GetValue<string>() : null;
@@ -206,6 +234,12 @@ public static partial class Review
         if (set is null || model is null || !NameRule().IsMatch(set) || !NameRule().IsMatch(model + ".glb") || text is null)
         {
             await Server.ErrorOut(res, 400, $"A note needs set, model and text (1 to {MaxText} characters).");
+            return;
+        }
+
+        if (!can(set))
+        {
+            await Server.ErrorOut(res, 404, "There is no such model.");
             return;
         }
 
@@ -241,7 +275,7 @@ public static partial class Review
     }
 
     /// <summary>{text?} by its author, the owner or an admin; {status?: open|done|wontfix, reply?} by any member.</summary>
-    static async Task Change(Req req, Res res, string id, Who who, string role)
+    static async Task Change(Req req, Res res, string id, Who who, string role, Func<string?, bool> can)
     {
         var body = await Server.ReadJson(req, 64 << 10) as JsonObject;
         string? status = body?["status"]?.GetValueKind() == JsonValueKind.String ? body["status"]!.GetValue<string>() : null;
@@ -258,7 +292,7 @@ public static partial class Review
         lock (Gate)
         {
             var notes = Load();
-            if (notes.FirstOrDefault(n => n?["id"]?.GetValue<string>() == id) is JsonObject note)
+            if (notes.FirstOrDefault(n => n?["id"]?.GetValue<string>() == id) is JsonObject note && can(note["set"]?.GetValue<string>()))
             {
                 bool mine = note["login"]?.GetValue<string>() == who.Login || role is "owner" or "admin";
                 if (text is not null && !mine)
@@ -297,13 +331,13 @@ public static partial class Review
         await (done is null ? Server.ErrorOut(res, code, msg) : Server.JsonOut(res, 200, done));
     }
 
-    static async Task Delete(Res res, string id, Who who, string role)
+    static async Task Delete(Res res, string id, Who who, string role, Func<string?, bool> can)
     {
         (int code, string msg) = (404, "No such note.");
         lock (Gate)
         {
             var notes = Load();
-            if (notes.FirstOrDefault(n => n?["id"]?.GetValue<string>() == id) is JsonObject note)
+            if (notes.FirstOrDefault(n => n?["id"]?.GetValue<string>() == id) is JsonObject note && can(note["set"]?.GetValue<string>()))
             {
                 if (note["login"]?.GetValue<string>() != who.Login && role is not ("owner" or "admin"))
                 {

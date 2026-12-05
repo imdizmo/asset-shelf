@@ -40,6 +40,12 @@ want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"burn"}' $u/review/verdicts)" 400 review-bad-verdict
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Nope","verdict":"keep"}' $u/review/verdicts)" 404 review-verdict-no-model
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":""}' $u/review/verdicts)" 200 review-verdict-back; ! grep -q 'Kit/Wall' "$s/out"
+mkdir -p "$s/store/review/models/Mine"; echo glb > "$s/store/review/models/Mine/Rock.glb"; echo '{"verdicts":true,"private":true}' > "$s/store/review/models/Mine/review.json"
+want "$(code $u/review/models)" 200 review-private-hidden; ! grep -q '"set":"Mine"' "$s/out"
+want "$(code $u/review/models/Mine/Rock.glb)" 404 review-private-file
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Mine","model":"Rock","verdict":"keep"}' $u/review/verdicts)" 404 review-private-verdict
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Mine","model":"Rock","text":"x"}' $u/review/notes)" 404 review-private-note
+want "$(code $u/review/packs)" 200 review-packs-page
 cat > "$s/projects.json" <<'J'
 {"version":1,"projects":[
  {"id":"game","name":"The Game","description":"d","git":"https://example.com/o/game.git","lfs":"game","setup":"tools/setup.sh","branch":"main","folder":"Game","memoryMax":"16G","secret":"x"},
@@ -177,6 +183,7 @@ want "$(code -X DELETE $u/maps/abc)" 403 member-cannot-delete
 kill $spid; wait $spid 2>/dev/null || true
 echo '{"version":1,"members":[{"login":"boss@x","name":"Boss","role":"admin"}]}' > "$s/team2.json"; cp "$s/team.json" "$s/team1.json"; cp "$s/team2.json" "$s/team.json"
 start boss@x
+want "$(code $u/review/models)" 200 review-private-hidden-from-admin; ! grep -q '"set":"Mine"' "$s/out"
 want "$(code $u/team/crashes)" 200 crash-list-admin; grep -q 'game-tool/' "$s/out"
 cid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["id"])' "$s/out")
 want "$(code "$u/team/crashes/$cid")" 200 crash-download; cmp -s "$s/out" "$s/z.zip"
@@ -227,6 +234,12 @@ want "$(code $u/review/notes)" 200 review-observer-reads
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","text":"x"}' $u/review/notes)" 403 review-observer-cannot-write
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"drop"}' $u/review/verdicts)" 403 review-observer-no-verdict
 want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/playlogs/$(cat "$s/bid")")" 403 playlog-others-cannot-delete
+kill $spid; wait $spid 2>/dev/null || true
+echo '{"version":1,"members":[{"login":"own@x","name":"Own","role":"owner"}]}' > "$s/team.json"
+start own@x
+want "$(code $u/review/models)" 200 review-private-owner; grep -q '"set":"Mine"' "$s/out"
+want "$(code $u/review/models/Mine/Rock.glb)" 200 review-private-owner-file
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Mine","model":"Rock","verdict":"drop"}' $u/review/verdicts)" 200 review-private-owner-verdict
 kill $spid; wait $spid 2>/dev/null || true
 start stranger@x
 want "$(code $u/team/whoami)" 200 stranger-whoami; grep -q '"role":null' "$s/out"
