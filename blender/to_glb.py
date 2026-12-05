@@ -59,6 +59,19 @@ def convert(job):
     keep = set(meshes) | {o.parent for o in meshes if o.parent and o.parent.type == 'ARMATURE'}
     for o in sc.objects:
         o.select_set(o in keep)
+    # the FBX importer turns a model's specular into twice the usual strength: everything came out pale and glossy
+    for m in bpy.data.materials:
+        for n in (m.node_tree.nodes if m.node_tree else []):
+            if n.type == 'BSDF_PRINCIPLED' and not n.inputs['Specular IOR Level'].links:
+                n.inputs['Specular IOR Level'].default_value = 0.5
+                if not n.inputs['Specular Tint'].links:
+                    n.inputs['Specular Tint'].default_value = (1, 1, 1, 1)
+    # a texture node whose file was never found would go out as a texture without an image, which viewers fail on:
+    # drop it, the material keeps its plain colour
+    for m in bpy.data.materials:
+        for n in list(m.node_tree.nodes if m.node_tree else []):
+            if n.type == 'TEX_IMAGE' and (n.image is None or n.image.size[0] == 0):
+                m.node_tree.nodes.remove(n)
     # ponytail: textures capped at 2048 px (a pack's 4K maps made a 1 m prop 41 MB); raise MAX if a map needs more
     MAX = 2048
     for img in bpy.data.images:

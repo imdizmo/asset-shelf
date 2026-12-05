@@ -109,6 +109,23 @@ def words(s):
     return set(WORD.findall(s.lower())) - NOISE
 
 
+def has_holes(img):
+    """True when the image's alpha is transparent in more than 1% of its pixels (torn cloth, leaves, fences)."""
+    try:
+        import numpy as np
+        if img is None or img.channels < 4 or img.size[0] == 0:
+            return False
+        px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        return float((px[3::4] < 0.5).mean()) > 0.01
+    except Exception:  # noqa: BLE001 - an image Blender cannot read is not a cut-out
+        return False
+
+
+def numbers(s):
+    return {int(x) for x in re.findall(r'\d+', s)}
+
+
 def wire(m, files, by_role, single, unreal, explicit=None):
     """Plugs the textures that belong to material m into its Principled BSDF: base colour, normal (DirectX for
     Unreal), roughness, metallic, packed ORM/MRA/RMA, emission, opacity. Inputs that already work are left alone."""
@@ -116,7 +133,15 @@ def wire(m, files, by_role, single, unreal, explicit=None):
     bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
     if bsdf is None:
         return []
-    mw = words(m.name)
+    mw, mn = words(m.name), numbers(m.name)
+    near = {'dir': None}  # the base colour's folder: a pack's variants (with or without ornament) sit in folders side by side
+
+    def score(p):
+        name = os.path.basename(p)
+        fn = numbers(name)
+        # MI_Banners_01 wants T_Banners_01_*, not T_Banners_02_*: a number of the material's counts, another one counts against
+        num = 0 if not mn else (1 if mn & fn else (-1 if fn - {0} else 0))
+        return (len(mw & words(name)), num, near['dir'] is not None and os.path.dirname(p) == near['dir'])
 
     def pick(role):
         if explicit and role in explicit:
@@ -124,8 +149,8 @@ def wire(m, files, by_role, single, unreal, explicit=None):
         if explicit and role in PACKED and any(r in explicit for r in ('rough', 'metal', *PACKED)):
             return None  # the material's graph already said how roughness and metallic come in
         cands = by_role.get(role, [])
-        scored = sorted(((len(mw & words(os.path.basename(p))), p) for p in cands), key=lambda x: -x[0])
-        if scored and (scored[0][0] > 0 or single):
+        scored = sorted(((score(p), p) for p in cands), key=lambda x: x[0], reverse=True)
+        if scored and (scored[0][0][0] > 0 or single):
             return scored[0][1]
         return None
 
@@ -154,9 +179,17 @@ def wire(m, files, by_role, single, unreal, explicit=None):
         t = image(p, y=300)
         nt.links.new(t.outputs['Color'], bsdf.inputs['Base Color'])
         done.append('base')
-        if any(k in m.name.lower() for k in ('leaf', 'leaves', 'foliage', 'grass', 'plant', 'hair', 'fur', 'fern', 'branch')) and not bsdf.inputs['Alpha'].links:
-            nt.links.new(t.outputs['Alpha'], bsdf.inputs['Alpha'])  # cut-out foliage keeps its mask in the alpha
+        if not bsdf.inputs['Alpha'].links and (has_holes(t.image) or any(k in m.name.lower() for k in ('leaf', 'leaves', 'foliage', 'grass', 'plant', 'hair', 'fur', 'fern', 'branch'))):
+            # a cut-out (foliage, torn cloth) keeps its mask in the alpha; through Round it is a clean cut, which
+            # glTF writes as alphaMode MASK instead of blended glass
+            r = nt.nodes.new('ShaderNodeMath')
+            r.operation = 'ROUND'
+            r.location = (bsdf.location.x - 250, bsdf.location.y - 300)
+            nt.links.new(t.outputs['Alpha'], r.inputs[0])
+            nt.links.new(r.outputs[0], bsdf.inputs['Alpha'])
             done.append('alpha')
+    if (b := bsdf.inputs['Base Color'].links) and b[0].from_node.type == 'TEX_IMAGE' and b[0].from_node.image:
+        near['dir'] = os.path.dirname(bpy.path.abspath(b[0].from_node.image.filepath))
     if not works('Normal') and (p := pick('normal')):
         t = image(p, color=False, x=-900, y=-400)
         nm = nt.nodes.new('ShaderNodeNormalMap')
