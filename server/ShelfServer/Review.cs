@@ -152,6 +152,12 @@ public static partial class Review
             return;
         }
 
+        if (!File.Exists(Path.Combine(Models, set, model + ".glb")))
+        {
+            await Server.ErrorOut(res, 404, "There is no such model to judge.");  // so the verdicts stay as many as the models
+            return;
+        }
+
         JsonNode answer;
         lock (Gate)
         {

@@ -38,6 +38,7 @@ echo '{"verdicts":true,"about":"Pack · CC0"}' > "$s/store/review/models/Kit/rev
 want "$(code $u/review/models)" 200 review-models-verdicts; grep -q '"verdicts":true' "$s/out"; grep -q '"about":"Pack' "$s/out"
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"keep"}' $u/review/verdicts)" 200 review-verdict; grep -q '"Kit/Wall":{"verdict":"keep"' "$s/out"
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":"burn"}' $u/review/verdicts)" 400 review-bad-verdict
+want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Nope","verdict":"keep"}' $u/review/verdicts)" 404 review-verdict-no-model
 want "$(code -X POST -H 'X-Jatify: 1' -d '{"set":"Kit","model":"Wall","verdict":""}' $u/review/verdicts)" 200 review-verdict-back; ! grep -q 'Kit/Wall' "$s/out"
 cat > "$s/projects.json" <<'J'
 {"version":1,"projects":[
