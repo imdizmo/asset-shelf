@@ -5,6 +5,7 @@
                                           system keyring (secret-tool service asset-shelf, account itch)
     itch_sync.py sync --packs <dir> --index <dir> [--plan <out.json>] [--download] [--changed <out.txt>]
                                           [--only <text in the pack's folder name, such as a creator>]
+                                          [--skip <text in the pack's folder name>]... (any number: those packs are left alone)
                                           [--free <file of game page URLs>: free games you do not own, instead of your library]
 
 Per game, one model format is kept (FBX, else Blend, glTF, OBJ, else a zip of unknown content; engine copies skipped),
@@ -418,6 +419,8 @@ def main():
     games = free(opt('--free')) if opt('--free') else library()
     if opt('--only'):  # only the packs whose folder name holds this text (itch_<creator>_<title>_<id>)
         games = [g for g in games if opt('--only').lower() in g['slug'].lower()]
+    skip = [a.lower() for i, a in enumerate(args) if i and args[i - 1] == '--skip']  # --skip <text>, any number of times
+    games = [g for g in games if not any(t in g['slug'].lower() for t in skip)]
     p = plan(games, packs)
     log(f"{len(p['new'])} new, {len(p['updated'])} updated, {len(p['same'])} up to date")
     for r in p['new'][:20]:
