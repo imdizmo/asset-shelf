@@ -1007,8 +1007,8 @@ public static partial class Server
             return;
         }
 
-        // Kept on disk for a day: walking a big pack on a network share takes minutes (Project Titan: 32 MB of listing,
-        // 130 s over NFS), and setup checks ask for the same packs every time. A pack rewritten in the library (its folder
+        // Kept on disk for a day: walking a big pack on a network share takes minutes,
+        // and setup checks ask for the same packs every time. A pack rewritten in the library (its folder
         // newer than the copy) is walked again.
         string cached = Path.Combine(_store, "cache", "listings", pack + ".json");
         var made = File.GetLastWriteTimeUtc(cached);
