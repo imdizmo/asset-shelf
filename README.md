@@ -166,6 +166,7 @@ finds and pulls assets the same way, and never copies from the library by hand.
 | `tools/export_fbx.py` | exports one Unreal asset to FBX and its textures, in a small throwaway project |
 | `tools/fab_sync.py` | Epic sign-in and the Fab library sync |
 | `tools/itch_sync.py` | itch.io sign-in and library sync |
+| `tools/check_updates.py` | asks Fab and itch.io what is new or updated, downloads nothing; `scripts/install-nightly-check.sh` runs it each night (Linux) and the File menu shows the counts |
 | `tools/kitbash_sync.py` | the KitBash3D kits you bought, downloaded with your browser session (command line only) |
 | `tools/verify_pack.py` | checks a downloaded Fab pack against its manifest |
 | `tools/picture_report.py` | which assets have a picture, and from where |

@@ -9,6 +9,7 @@ Entries before 0.2.0 were written afterwards, from the git history.
 
 ### New
 
+- A nightly check for new and updated packs on Fab and itch.io (Linux: run `install-nightly-check.sh` once; it downloads nothing). The File menu's Sync entries show what waits, for example "Sync Fab library… (2 new, 1 updated on 10 Dec)", also after a comparison you cancelled.
 - A live 3D view in the details pane: a model from an unpacked pack turns as soon as it is picked, no Blender wait (glTF/GLB, OBJ and FBX are read by the page itself, with the pack's pictures matched by name and Unity's own materials). Light presets, wireframe, colour/normal/roughness/alpha views, animation clips, and a large window. Under Materials, any of the pack's pictures can be put on a material; the choice is saved into the pack and every Blender step follows it. Unreal assets: **Show in 3D** exports them first (about 20 s), then the same view.
 - Texture fixes chosen by eye in the team server's material viewer go into the pack (`tools/review_fixes.py` writes `materials.fix.json`), and every Blender step follows them before anything else.
 

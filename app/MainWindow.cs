@@ -357,6 +357,7 @@ public sealed class MainWindow : Window
                 _status.Text = _settings.UnityMirrorPack ? $"Unity: assets go into the pack's own folders under {_settings.UnityFolder}" : $"Unity: assets go into {_settings.UnityFolder}/<pack>/<asset>";
             }),
             ("Quit", "Ctrl+Q", Close));
+        ((MenuFlyout)file.Flyout!).Opening += (_, _) => ShowWaiting();
         Button view = Menu("View", "Picture size, the debug log.",
             ("Small pictures", null, () => SetPicture(96)),
             ("Medium pictures", null, () => SetPicture(128)),
@@ -2840,6 +2841,35 @@ public sealed class MainWindow : Window
         }
     }
 
+    /// <summary>" (2 new, 1 updated on 10 Dec)" from the last comparison's plan, the app's own or the nightly check's
+    /// (tools/check_updates.py); empty when there is none or nothing waits.</summary>
+    private static string Waiting(bool itch)
+    {
+        try
+        {
+            string plan = Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, itch ? "sync-itch" : "sync", "plan.json");
+            using var d = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(plan));
+            int n = d.RootElement.GetProperty("new").GetArrayLength(), u = d.RootElement.GetProperty("updated").GetArrayLength();
+            return n + u == 0 ? "" : $" ({n} new, {u} updated on {File.GetLastWriteTime(plan):d MMM})";
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            return "";
+        }
+    }
+
+    /// <summary>The File menu's two Sync entries carry what waits; read each time the menu opens.</summary>
+    private void ShowWaiting()
+    {
+        foreach (MenuItem mi in ((MenuFlyout)_fileMenu.Flyout!).Items.OfType<MenuItem>())
+        {
+            if (mi.Header is string h && h.StartsWith("Sync ", StringComparison.Ordinal))
+            {
+                mi.Header = h[..(h.IndexOf('…') + 1)] + Waiting(h.Contains("itch.io", StringComparison.Ordinal));
+            }
+        }
+    }
+
     private async Task SyncAsync(bool itch = false)
     {
         if (_syncing)
@@ -2886,6 +2916,8 @@ public sealed class MainWindow : Window
             {
                 await FabSync.RunAsync(_settings, script, ["sync", "--packs", _settings.Packs, "--index", _settings.Index, "--download", "--changed", changed], Status);
             }
+
+            File.Delete(planFile);  // what it listed is downloaded: the File menu stops counting it
 
             string[] slugs = File.Exists(changed) ? File.ReadAllLines(changed).Where(l => l.Length > 0).ToArray() : [];
             if (slugs.Length > 0)
