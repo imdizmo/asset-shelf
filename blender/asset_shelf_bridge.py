@@ -28,7 +28,7 @@ ROLES = [
     ('orm', re.compile(r'(_orm|_arm|occlusion_?roughness_?metal)', re.I)),
     ('mra', re.compile(r'(_mra|metal_?rough_?(ao|occlusion))', re.I)),
     ('rma', re.compile(r'(_rma\b|rough_?metal_?(ao|occlusion))', re.I)),
-    ('base', re.compile(r'(base_?colou?r|albedo|diffu|_d\b|_b\b|_a\b|_bc\b|_col\b|_basecolor|_tx\b)', re.I)),
+    ('base', re.compile(r'(base_?colou?r|albedo|diffu|_d\b|_b\b|_a\b|_bc\b|_col\b|_colou?r\b|_basecolor|_tx\b)', re.I)),
     ('normal', re.compile(r'(normal|_n\b|_nrm\b|_nor\b|_nm\b)', re.I)),
     ('rough', re.compile(r'(rough|_r\b)', re.I)),
     ('metal', re.compile(r'(metal|_m\b)', re.I)),
@@ -196,6 +196,8 @@ def wire(m, files, by_role, single, unreal, explicit=None):
             done.append('alpha')
     if (b := bsdf.inputs['Base Color'].links) and b[0].from_node.type == 'TEX_IMAGE' and b[0].from_node.image:
         near['dir'] = os.path.dirname(bpy.path.abspath(b[0].from_node.image.filepath))
+    if explicit and explicit.get('only') and 'color' in explicit and 'base' not in explicit and (old := bsdf.inputs['Base Color'].links):
+        nt.links.remove(old[0])  # the material's own file says a plain colour: the importer's texture (often not found) goes
     if explicit and 'color' in explicit and not bsdf.inputs['Base Color'].links:
         bsdf.inputs['Base Color'].default_value = explicit['color']  # a material that is only a colour
         done.append('color')
@@ -326,7 +328,12 @@ def link_textures(objects, tex_dir, unreal=False, given=None, files=None):
                         m = bpy.data.materials.get(n) or bpy.data.materials.new(n)
                         m.use_nodes = True
                         o.material_slots[i].material = m
-    return _link_textures(objects, tex_dir, unreal, {re.sub(r'\.\d{3}$', '', k).lower(): v for k, v in (given or {}).items()})
+    # a material's exact name first: "Wood3" and "Wood3.002" can be two materials of one model; then the name without
+    # Blender's suffix, for a record that knows the material under its plain name
+    named = {k.lower(): v for k, v in given.items()}
+    for k, v in given.items():
+        named.setdefault(re.sub(r'\.\d{3}$', '', k).lower(), v)
+    return _link_textures(objects, tex_dir, unreal, named)
 
 
 def _link_textures(objects, tex_dir, unreal, given):
@@ -371,7 +378,7 @@ def _link_textures(objects, tex_dir, unreal, given):
             if unreal and n.type == 'NORMAL_MAP':
                 n.convention = 'DIRECTX'  # the FBX importer wires Unreal's normal maps as OpenGL
         base_name = re.sub(r'\.\d{3}$', '', m.name).lower()
-        report[m.name] = wire(m, files, by_role, single=len(mats) == 1, unreal=unreal, explicit=wiring.get(base_name))
+        report[m.name] = wire(m, files, by_role, single=len(mats) == 1, unreal=unreal, explicit=wiring.get(m.name.lower()) or wiring.get(base_name))
     return report
 
 

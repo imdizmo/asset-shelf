@@ -84,7 +84,7 @@
   <span class="help">Pick a model, turn it with the mouse (wheel to zoom, right drag to move). <b>Pin a note</b>, then click the spot on the model, write what is wrong and how it should be. Say it as you would to someone fixing it. For packs: <b>Keep</b>, <b>Maybe</b> or <b>Drop</b> (keys K, M, D; N skips) moves on to the next model.</span>
   <span id="who"></span>
 </header>
-<aside id="list"><input id="filter" placeholder="Find a model"><label><input type="checkbox" id="undecided"> only models without a verdict</label><div id="models"></div></aside>
+<aside id="list"><input id="filter" placeholder="Find a model"><label title="Models that already have a verdict are hidden: tick the ones to look at again">Show again: <input type="checkbox" id="showkeep"> <span class="keep">✓ Keep</span> <input type="checkbox" id="showmaybe"> <span class="maybe">? Maybe</span> <input type="checkbox" id="showdrop"> <span class="drop">✗ Drop</span></label><div id="models"></div></aside>
 <main>
   <model-viewer id="mv" camera-controls shadow-intensity="1" exposure="1" environment-image="neutral" interaction-prompt="none" disable-tap></model-viewer>
   <div class="bar">
@@ -117,7 +117,8 @@ const when = s => new Date(s).toLocaleString([], { day: "numeric", month: "short
 const mine = n => n.login === me.login || me.role === "owner" || me.role === "admin";
 const vOf = m => (verdicts[m.set + "/" + m.model] || {}).verdict;
 const MARK = { keep: "✓", drop: "✗", maybe: "?" };
-const hidden = m => $("undecided").checked && m.verdicts && vOf(m) && !(cur && cur === m);
+// a model with a verdict is hidden until its kind is ticked under "Show again"; the one on screen stays
+const hidden = m => m.verdicts && vOf(m) && !$("show" + vOf(m)).checked && cur !== m;
 const ofCur = () => notes.filter(n => cur && n.set === cur.set && n.model === cur.model);
 
 function renderList() {
@@ -145,6 +146,7 @@ function renderPick() {
   const p = $("pick"); p.replaceChildren();
   let group = null;
   for (const m of models) {
+    if (hidden(m)) continue;
     if (!group || group.label !== m.set) { group = el("optgroup"); group.label = m.set; p.append(group); }
     const open = notes.filter(n => n.set === m.set && n.model === m.model && n.status === "open").length;
     const o = el("option", "", (m.verdicts ? (MARK[vOf(m)] || "·") + " " : "") + short(m.model) + (open ? ` (${open})` : "")); o.value = models.indexOf(m);
@@ -275,7 +277,7 @@ async function give(v) {
 }
 for (const v of ["keep", "maybe", "drop"]) $("v" + v).onclick = () => give(v);
 $("vnext").onclick = nextUndecided;
-$("undecided").onchange = renderList;
+for (const v of ["keep", "maybe", "drop"]) $("show" + v).onchange = renderList;
 document.addEventListener("keydown", e => {
   if (e.target.closest("textarea, input, select") || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = { k: "keep", m: "maybe", d: "drop" }[e.key.toLowerCase()];
@@ -298,7 +300,7 @@ async function refresh() {
   models = (await api("/review/models").catch(e => (fail(e), []))).filter(m => !!m.private === packsPage);
   await refresh();
   const [s, m] = decodeURIComponent(location.hash.slice(1)).split("/");
-  const start = models.find(x => x.set === s && x.model === m) || models[0];
+  const start = models.find(x => x.set === s && x.model === m) || models.find(x => !hidden(x)) || models[0];
   if (start) choose(start); else $("nlist").replaceChildren(el("p", "empty", "No models to review yet."));
   window.addEventListener("hashchange", () => {   // a link to another model on this page
     const [hs, hm] = decodeURIComponent(location.hash.slice(1)).split("/");

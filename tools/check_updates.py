@@ -37,6 +37,9 @@ def main():
     if not os.path.isdir(packs) or not os.listdir(packs):
         sys.exit(f'the packs folder is not there or empty (a share that is not mounted?): {packs}')
     done = [check('fab_sync.py', 'sync', packs, index), check('itch_sync.py', 'sync-itch', packs, index)]
+    # the free-assets catalog the app browses (File > Browse free assets…): three requests-light sources, nothing downloaded
+    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'free_catalog.py'), '--out',
+                    os.path.join(HOME, '.cache', 'asset-shelf', 'free', 'catalog.json'), '--packs', packs], timeout=900)
     sys.exit(0 if any(done) else 1)
 
 

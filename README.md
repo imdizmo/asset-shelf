@@ -42,6 +42,11 @@ Status: 0.1, used daily on Linux; Windows and macOS are untested.
 - **Free sources.** Poly Haven (models and textures; powered by Poly Haven) and ambientCG (materials), all CC0: pick
   from their catalogs, and the assets come in with their provenance filled in. Kenney's packs come through itch.io:
   claim the free ones on kenney.itch.io, and the itch.io sync brings them in.
+- **Browse free assets.** File > Browse free assets… shows what the free sources offer as tiles with pictures:
+  publishers and packs from the [Free Game Dev Assets](https://github.com/TMHSDigital/Free-Game-Dev-Assets) catalog
+  (its data is CC0; every licence read at its source and dated), and all of Poly Haven and ambientCG. Each entry has
+  its description, licence, whether credit is needed, and a button to its page; Poly Haven and ambientCG entries can
+  be added to the library there. With a team or shared library, members browse and the owner adds.
 - **Library sync.** Fab (sign in with your Epic account) and itch.io (an API key): what is new or updated, downloaded
   and checked file by file, then indexed. A preview first; nothing is downloaded until you say so.
 - **Debug log** (View > Debug log, Ctrl+Shift+L): every step with its timing.
@@ -166,6 +171,7 @@ finds and pulls assets the same way, and never copies from the library by hand.
 | `tools/export_fbx.py` | exports one Unreal asset to FBX and its textures, in a small throwaway project |
 | `tools/fab_sync.py` | Epic sign-in and the Fab library sync |
 | `tools/itch_sync.py` | itch.io sign-in and library sync |
+| `tools/free_catalog.py` | builds the catalog behind File > Browse free assets… (the Free Game Dev Assets catalog, Poly Haven, ambientCG); downloads no assets |
 | `tools/check_updates.py` | asks Fab and itch.io what is new or updated, downloads nothing; `scripts/install-nightly-check.sh` runs it each night (Linux) and the File menu shows the counts |
 | `tools/kitbash_sync.py` | the KitBash3D kits you bought, downloaded with your browser session (command line only) |
 | `tools/verify_pack.py` | checks a downloaded Fab pack against its manifest |

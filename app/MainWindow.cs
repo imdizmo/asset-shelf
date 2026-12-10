@@ -346,6 +346,7 @@ public sealed class MainWindow : Window
             ("Sync Fab library…", null, () => _ = SyncAsync()),
             ("Sign in to itch.io…", null, () => _ = ItchSignInAsync()),
             ("Sync itch.io library…", null, () => _ = SyncAsync(itch: true)),
+            ("Browse free assets…", null, () => _ = BrowseFreeAsync()),
             ("Get free assets from Poly Haven…", null, () => _ = FreeAsync("polyhaven")),
             ("Get free assets from ambientCG…", null, () => _ = FreeAsync("ambientcg")),
             ("Unity project…", null, () => _ = PickUnityAsync()),
@@ -2801,7 +2802,7 @@ public sealed class MainWindow : Window
         string name = FreePicker.Sources.First(s => s.Key == source).Name;
         string work = Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, "sync-free");
         Directory.CreateDirectory(work);
-        string catalog = Path.Combine(work, $"{source}.json"), ids = Path.Combine(work, "ids.txt"), changed = Path.Combine(work, "changed.txt");
+        string catalog = Path.Combine(work, $"{source}.json");
         void Status(string l) => Dispatcher.UIThread.Post(() => _status.Text = $"{name}: " + (l.Length > 9 && l[2] == ':' ? l[9..] : l));
         try
         {
@@ -2820,19 +2821,90 @@ public sealed class MainWindow : Window
                 return;
             }
 
-            await File.WriteAllLinesAsync(ids, picked);
-            Busy(null);
-            File.Delete(changed);
-            await FabSync.RunAsync(_settings, "free_sync.py", ["download", "--source", source, "--packs", _settings.Packs, "--index", _settings.Index, "--ids", ids, "--res", res, "--changed", changed], Status);
-            string[] slugs = File.Exists(changed) ? File.ReadAllLines(changed).Where(l => l.Length > 0).ToArray() : [];
-            if (slugs.Length > 0)
-            {
-                await FabSync.RunAsync(_settings, "index_library.py", ["--kind", "raw", "--redo", changed, "--order", changed, "--limit", $"{slugs.Length}",
-                    "--packs", _settings.Packs, "--index", _settings.Index], Status, "6G");
-                await ReloadAsync();
-            }
+            int done = await FreeDownloadAsync(source, picked, res, Status);
+            _status.Text = $"{name}: {done} of {picked.Count} downloaded and indexed";
+        }
+        finally
+        {
+            _syncing = false;
+            Idle();
+        }
+    }
 
-            _status.Text = $"{name}: {slugs.Length} of {picked.Count} downloaded and indexed";
+    /// <summary>Downloads the picked ids of a free source into the library and indexes them; how many arrived.</summary>
+    private async Task<int> FreeDownloadAsync(string source, IReadOnlyCollection<string> picked, string res, Action<string> status)
+    {
+        string work = Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, "sync-free");
+        Directory.CreateDirectory(work);
+        string ids = Path.Combine(work, "ids.txt"), changed = Path.Combine(work, "changed.txt");
+        await File.WriteAllLinesAsync(ids, picked);
+        Busy(null);
+        File.Delete(changed);
+        await FabSync.RunAsync(_settings, "free_sync.py", ["download", "--source", source, "--packs", _settings.Packs, "--index", _settings.Index, "--ids", ids, "--res", res, "--changed", changed], status);
+        string[] slugs = File.Exists(changed) ? File.ReadAllLines(changed).Where(l => l.Length > 0).ToArray() : [];
+        if (slugs.Length > 0)
+        {
+            await FabSync.RunAsync(_settings, "index_library.py", ["--kind", "raw", "--redo", changed, "--order", changed, "--limit", $"{slugs.Length}",
+                "--packs", _settings.Packs, "--index", _settings.Index], status, "6G");
+            await ReloadAsync();
+        }
+
+        return slugs.Length;
+    }
+
+    private FreeBrowser? _freeBrowser;
+
+    private void FreeStatus(string l) => Dispatcher.UIThread.Post(() => _status.Text = "Free assets: " + (l.Length > 9 && l[2] == ':' ? l[9..] : l));
+
+    /// <summary>Builds the free-assets catalog from its sources (tools/free_catalog.py); false when none answered.</summary>
+    private async Task<bool> FreeCatalogAsync()
+    {
+        Directory.CreateDirectory(FreeBrowser.Folder);
+        string[] args = _member ? ["--out", FreeBrowser.CatalogFile] : ["--out", FreeBrowser.CatalogFile, "--packs", _settings.Packs];
+        return await FabSync.RunAsync(_settings, "free_catalog.py", args, FreeStatus) == 0;
+    }
+
+    /// <summary>File > Browse free assets…: the catalog as tiles with what each source says; read from the sources when
+    /// there is none yet or it is over a week old (the nightly check keeps it fresher).</summary>
+    private async Task BrowseFreeAsync()
+    {
+        if (_freeBrowser is { } open)
+        {
+            open.Activate();
+            return;
+        }
+
+        var file = new FileInfo(FreeBrowser.CatalogFile);
+        if (!file.Exists || DateTime.UtcNow - file.LastWriteTimeUtc > TimeSpan.FromDays(7))
+        {
+            Busy(null);
+            _status.Text = "Free assets: reading the sources…";
+            try
+            {
+                await FreeCatalogAsync();
+            }
+            finally
+            {
+                Idle();
+            }
+        }
+
+        _freeBrowser = new FreeBrowser(_member ? null : AddFreeAsync, FreeCatalogAsync);
+        _freeBrowser.Closed += (_, _) => _freeBrowser = null;
+        _freeBrowser.Show(this);
+    }
+
+    private async Task<string> AddFreeAsync(FreeBrowser.Row r, string res)
+    {
+        if (_syncing)
+        {
+            return "A sync is already running.";
+        }
+
+        _syncing = true;
+        try
+        {
+            return await FreeDownloadAsync(r.Get, [r.GetId], res, FreeStatus) > 0 ? "Added: it is in the library now." : "It could not be added (see the debug log).";
         }
         finally
         {
