@@ -25,7 +25,13 @@ public sealed class FreeBrowser : Window
         string Tags, string Formats, string Thumb, string Url, string LicenceUrl, string Verified, string Get, string GetId, bool Have, string Search);
 
     /// <summary>The only hosts a picture is fetched from (the same list as in free_catalog.py).</summary>
-    private static readonly string[] Hosts = ["tmhsdigital.github.io", "cdn.polyhaven.com", "acg-media.struffelproductions.com"];
+    private static readonly string[] Hosts = ["tmhsdigital.github.io", "cdn.polyhaven.com", "acg-media.struffelproductions.com", "quaternius.com", "media.sketchfab.com"];
+
+    /// <summary>Sketchfab is too large to keep as a list: picking it as the source searches it live (its public search,
+    /// models that may be downloaded, CC0 and CC Attribution only). Results are shown, never added from here.</summary>
+    private const string Sketchfab = "Sketchfab (live search)";
+    private static readonly HttpClient Api = new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(20), MaxResponseContentBufferSize = 2 << 20 };
+    private int _searchNo;
 
     public static string Folder => Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, "free");
 
@@ -156,7 +162,7 @@ public sealed class FreeBrowser : Window
         _all = rows;
         _filling = true;
         (object? src, object? cat) = (_source.SelectedItem, _category.SelectedItem);
-        _source.ItemsSource = new[] { "Every source" }.Concat(rows.Select(r => r.Source).Distinct().Order()).ToArray();
+        _source.ItemsSource = new[] { "Every source" }.Concat(rows.Select(r => r.Source).Distinct().Order()).Append(Sketchfab).ToArray();
         _category.ItemsSource = new[] { "Every kind" }.Concat(rows.Select(r => r.Category).Where(c => c.Length > 0).Distinct().Order()).ToArray();
         _source.SelectedIndex = Math.Max(0, Array.IndexOf((string[])_source.ItemsSource, src));
         _category.SelectedIndex = Math.Max(0, Array.IndexOf((string[])_category.ItemsSource, cat));
@@ -171,6 +177,14 @@ public sealed class FreeBrowser : Window
             return;
         }
 
+        _searchNo++;  // a live search still on its way is no longer wanted
+        _category.IsEnabled = (string?)_source.SelectedItem != Sketchfab;
+        if (!_category.IsEnabled)
+        {
+            _ = SketchfabAsync(_searchNo);
+            return;
+        }
+
         string[] words = (_search.Text ?? "").ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string? src = _source.SelectedIndex > 0 ? (string?)_source.SelectedItem : null, cat = _category.SelectedIndex > 0 ? (string?)_category.SelectedItem : null;
         _shown = [.. _all.Where(r => (src is null || r.Source == src) && (cat is null || r.Category == cat)
@@ -181,6 +195,60 @@ public sealed class FreeBrowser : Window
         {
             Pick(null);
         }
+    }
+
+    private async Task SketchfabAsync(int mine)
+    {
+        await Task.Delay(600);  // while typing, only the last search is sent
+        if (mine != _searchNo)
+        {
+            return;
+        }
+
+        string q = Uri.EscapeDataString((_search.Text ?? "").Trim());
+        _count.Text = "Searching Sketchfab…";
+        var rows = new List<Row>();
+        try
+        {
+            foreach (string licence in _licence.SelectedIndex switch { 1 => new[] { "cc0" }, 2 => ["by"], _ => ["cc0", "by"] })
+            {
+                string json = await Api.GetStringAsync($"https://api.sketchfab.com/v3/search?type=models&downloadable=true&license={licence}&count=24&q={q}{(q.Length == 0 ? "&sort_by=-likeCount" : "")}");
+                if (mine != _searchNo)
+                {
+                    return;
+                }
+
+                using JsonDocument d = JsonDocument.Parse(json);
+                static string S(JsonElement e, string k, int max = 200) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out JsonElement v) && v.ValueKind == JsonValueKind.String ? Untrusted.Text(v.GetString() ?? "", max) : "";
+                static JsonElement O(JsonElement e, string k) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out JsonElement v) ? v : default;
+                foreach (JsonElement e in d.RootElement.GetProperty("results").EnumerateArray())
+                {
+                    if (O(e, "isAgeRestricted").ValueKind == JsonValueKind.True)
+                    {
+                        continue;
+                    }
+
+                    JsonElement images = O(O(e, "thumbnails"), "images");
+                    string thumb = images.ValueKind == JsonValueKind.Array
+                        ? S(images.EnumerateArray().OrderBy(i => Math.Abs((O(i, "width").ValueKind == JsonValueKind.Number ? O(i, "width").GetInt32() : 0) - 720)).FirstOrDefault(), "url", 400) : "";
+                    string tags = O(e, "tags").ValueKind == JsonValueKind.Array ? Untrusted.Text(string.Join(", ", O(e, "tags").EnumerateArray().Select(t => S(t, "name", 40)).Take(12)), 300) : "";
+                    string faces = O(e, "faceCount").ValueKind == JsonValueKind.Number ? $"{O(e, "faceCount").GetInt64():N0} faces. " : "";
+                    rows.Add(new Row("sketchfab:" + S(e, "uid"), "Sketchfab", S(e, "name"), S(O(e, "user"), "displayName"), "3d", licence == "cc0" ? "CC0" : "CC-BY-4.0", licence != "cc0",
+                        faces + S(e, "description", 900), tags, "", thumb, S(e, "viewerUrl", 400), "", "", "", "", false, ""));
+                }
+            }
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            Log.Write("free", $"Sketchfab search: {e.Message}");
+            _count.Text = "Sketchfab did not answer.";
+            return;
+        }
+
+        _shown = rows;
+        _count.Text = $"{rows.Count} from Sketchfab (the first results only: narrow the search for others) · models that may be downloaded, CC0 and CC Attribution";
+        FillGrid();
+        Pick(null);
     }
 
     private void FillGrid()
@@ -285,7 +353,7 @@ public sealed class FreeBrowser : Window
         {
             _details.Children.Add(new TextBlock
             {
-                Text = "Pick an entry to see what its source says of it. Publishers and packs come from the Free Game Dev Assets catalog (its data is CC0, each licence read at its source and dated); single assets from Poly Haven and ambientCG (CC0; powered by Poly Haven). Check a source's own terms before you ship.",
+                Text = "Pick an entry to see what its source says of it. Publishers and packs come from the Free Game Dev Assets catalog (its data is CC0, each licence read at its source and dated); single assets from Poly Haven and ambientCG (CC0; powered by Poly Haven); packs from Quaternius (CC0); Sketchfab is searched live when picked as the source. Check a source's own terms before you ship.",
                 FontSize = Look.Theme.Label,
                 Foreground = Look.Theme.TextSecondary,
                 TextWrapping = TextWrapping.Wrap,
@@ -348,6 +416,10 @@ public sealed class FreeBrowser : Window
             };
             _details.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { add, res } });
             _details.Children.Add(said);
+        }
+        else if (r.Source == "Sketchfab")
+        {
+            _details.Children.Add(Line("Anyone can upload to Sketchfab: check that the uploader made the model before you use it. Download it from its page (a Sketchfab account is needed); it can then be added to the library as a loose pack.", Look.Theme.Warning));
         }
         else if (r.Get.Length == 0)
         {

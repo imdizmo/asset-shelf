@@ -9,7 +9,10 @@ Sources:
       publishers and packs (Kenney, Quaternius, KayKit and several hundred more), each licence read at its source and
       dated. Its data.json is read as it is; its pictures stay on its site.
   Poly Haven and ambientCG: their own public APIs (the same calls as free_sync.py), CC0; these can be added to the
-      library from the app.
+      library from the app. Poly Haven's HDRIs and ambientCG's HDRIs, decals, atlases and models are listed to browse.
+  Quaternius: the packs on its front page (one page read, as a visitor's browser does), CC0; each links to its page.
+Kenney's own site is not read: its robots.txt asks automated readers to stay out, so only the Kenney packs the
+Free Game Dev Assets catalog lists are shown.
 A source that does not answer keeps its rows from the catalog already at --out.
 """
 import importlib.util
@@ -22,7 +25,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 FGDA = 'https://tmhsdigital.github.io/Free-Game-Dev-Assets/'
 # pictures are only ever fetched from these hosts (the app checks the same list)
-HOSTS = {'tmhsdigital.github.io', 'cdn.polyhaven.com', 'acg-media.struffelproductions.com'}
+HOSTS = {'tmhsdigital.github.io', 'cdn.polyhaven.com', 'acg-media.struffelproductions.com', 'quaternius.com'}
 MAX_ROWS = 20000
 
 
@@ -79,6 +82,39 @@ def polyhaven_hdris(fs):
     return [dict(r, category='hdri', get='', get_id='') for r in from_api(fs, 'polyhaven', 'Poly Haven', rows)]
 
 
+def ambientcg_others(fs):
+    """What ambientCG has besides materials (HDRIs, decals, atlases, models), to browse: its newer API, which says each
+    asset's type. Materials come from free_sync.py's list, which can download them."""
+    rows, url = [], 'https://ambientcg.com/api/v3/assets?limit=250&offset=0&include=title,type,thumbnails,tags'
+    for _ in range(40):  # a page is 250; the whole library is a dozen pages
+        page = fs.get(url)
+        rows += [{'id': a['id'], 'title': a.get('title') or a['id'], 'kind': a.get('type') or '', 'categories': [], 'tags': a.get('tags', []),
+                  'author': 'ambientCG', 'thumb': (a.get('thumbnails') or {}).get('256-PNG', ''),
+                  'url': f"https://ambientcg.com/view?id={urllib.parse.quote(a['id'])}"} for a in page.get('assets', []) if a.get('type') != 'material']
+        url = https(page.get('nextPageHttp'), {'ambientcg.com'})
+        if not url or not page.get('assets'):
+            break
+    return [dict(r, category='3d' if k['kind'] == '3d-model' else text(k['kind'], 30) or 'other', get='', get_id='') for r, k in zip(from_api(fs, 'ambientcg', 'ambientCG', rows), rows)]
+
+
+def quaternius(fs, listed):
+    """The packs on quaternius.com's front page (name, picture, tags), but those already in listed (page links)."""
+    import html, re
+    page = fs.get('https://quaternius.com/', binary=True).decode('utf-8', 'replace')
+    out = []
+    for m in re.finditer(r'<a href="/packs/([a-z0-9]+)\.html"\s*>\s*<img[^>]*src="(/assets/images/thumbnails/[A-Za-z0-9_.-]+)"[^>]*>\s*</a>\s*'
+                         r'<div class="PackText">([^<]{1,120})((?:(?!<a href="/packs/).){0,1500})', page, re.S):
+        slug, thumb, title, rest = m.groups()
+        url = f'https://quaternius.com/packs/{slug}.html'
+        if url in listed:
+            continue
+        tags = [html.unescape(t).strip() for t in re.findall(r'<div class="viewtag tags">([^<]{1,40})</div>', rest)]
+        out.append({'id': 'quaternius:' + slug, 'source': 'Quaternius', 'title': text(html.unescape(title), 120), 'publisher': 'Quaternius', 'category': '3d',
+                    'licence': 'CC0', 'credit': False, 'commercial': True, 'summary': '', 'tags': words(tags), 'formats': [],
+                    'thumb': https('https://quaternius.com' + thumb, HOSTS), 'url': url, 'licence_url': '', 'verified': '', 'get': '', 'get_id': ''})
+    return out
+
+
 def main():
     args = sys.argv[1:]
 
@@ -97,7 +133,8 @@ def main():
     rows = []
     for name, read in (('Free Game Dev Assets', lambda: free_game_dev_assets(fs)),
                        ('Poly Haven', lambda: from_api(fs, 'polyhaven', 'Poly Haven', fs.catalog_polyhaven()) + polyhaven_hdris(fs)),
-                       ('ambientCG', lambda: from_api(fs, 'ambientcg', 'ambientCG', fs.catalog_ambientcg()))):
+                       ('ambientCG', lambda: from_api(fs, 'ambientcg', 'ambientCG', fs.catalog_ambientcg()) + ambientcg_others(fs)),
+                       ('Quaternius', lambda: quaternius(fs, {r['url'] for r in rows}))):
         try:
             got = read()
             log(f'{name}: {len(got)}')

@@ -44,7 +44,8 @@ Status: 0.1, used daily on Linux; Windows and macOS are untested.
   claim the free ones on kenney.itch.io, and the itch.io sync brings them in.
 - **Browse free assets.** File > Browse free assets… shows what the free sources offer as tiles with pictures:
   publishers and packs from the [Free Game Dev Assets](https://github.com/TMHSDigital/Free-Game-Dev-Assets) catalog
-  (its data is CC0; every licence read at its source and dated), and all of Poly Haven and ambientCG. Each entry has
+  (its data is CC0; every licence read at its source and dated), all of Poly Haven and ambientCG, Quaternius's packs,
+  and a live search of Sketchfab (downloadable CC0 and CC Attribution models). Each entry has
   its description, licence, whether credit is needed, and a button to its page; Poly Haven and ambientCG entries, and
   free packs whose page is on itch.io, can be added to the library there. With a team or shared library, members browse and the owner adds.
 - **Library sync.** Fab (sign in with your Epic account) and itch.io (an API key): what is new or updated, downloaded
