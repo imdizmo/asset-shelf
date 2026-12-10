@@ -49,12 +49,16 @@ def free_game_dev_assets(fs):
     for e in fs.get(FGDA + 'data.json')['entries']:
         if e.get('status') not in (None, 'active') or not https(e.get('url')):
             continue
+        # a free pack on itch.io can be added by the itch.io sync (itch_sync.py --free <its page>)
+        u = urllib.parse.urlparse(e['url'])  # a pack's page has a path; a publisher's front page has none
+        itch = (u.hostname or '').endswith('.itch.io') and u.path.strip('/') != '' and e.get('category') != 'tools'
         out.append({'id': 'fgda:' + text(e.get('id'), 100), 'source': 'Free Game Dev Assets', 'title': text(e.get('name'), 120),
                     'publisher': text(e.get('publisher'), 80), 'category': text(e.get('category'), 30), 'licence': text(e.get('license'), 40),
                     'credit': bool(e.get('attribution_required')), 'commercial': e.get('commercial') is True,
                     'summary': text(e.get('summary'), 900), 'tags': words((e.get('subcategories') or []) + (e.get('tags') or [])),
                     'formats': words(e.get('formats')), 'thumb': https(FGDA + str((e.get('thumb') or {}).get('path') or ''), HOSTS) if e.get('thumb') else '',
-                    'url': https(e.get('url')), 'licence_url': https(e.get('license_url')), 'verified': text(e.get('verified'), 10), 'get': ''})
+                    'url': https(e.get('url')), 'licence_url': https(e.get('license_url')), 'verified': text(e.get('verified'), 10),
+                    'get': 'itch' if itch else '', 'get_id': e['url'] if itch else ''})
     return out
 
 
@@ -64,6 +68,15 @@ def from_api(fs, source, name, rows):
              'summary': text(', '.join(r.get('categories') or []), 300), 'tags': words(r.get('tags')), 'formats': [],
              'thumb': https(r.get('thumb'), HOSTS), 'url': https(r.get('url')), 'licence_url': '', 'verified': '',
              'get': source, 'get_id': r['id']} for r in rows]
+
+
+def polyhaven_hdris(fs):
+    """Poly Haven's HDRIs, to browse: free_sync.py downloads its models and textures only."""
+    rows = [{'id': aid, 'title': a.get('name') or aid, 'kind': 'hdri', 'categories': a.get('categories', []), 'tags': a.get('tags', []),
+             'author': ', '.join(a.get('authors', {})), 'url': f'https://polyhaven.com/a/{urllib.parse.quote(aid)}',
+             'thumb': f'https://cdn.polyhaven.com/asset_img/thumbs/{urllib.parse.quote(aid)}.png?width=256&height=256'}
+            for aid, a in fs.get('https://api.polyhaven.com/assets?t=hdris').items()]
+    return [dict(r, category='hdri', get='', get_id='') for r in from_api(fs, 'polyhaven', 'Poly Haven', rows)]
 
 
 def main():
@@ -83,7 +96,7 @@ def main():
         old = []
     rows = []
     for name, read in (('Free Game Dev Assets', lambda: free_game_dev_assets(fs)),
-                       ('Poly Haven', lambda: from_api(fs, 'polyhaven', 'Poly Haven', fs.catalog_polyhaven())),
+                       ('Poly Haven', lambda: from_api(fs, 'polyhaven', 'Poly Haven', fs.catalog_polyhaven()) + polyhaven_hdris(fs)),
                        ('ambientCG', lambda: from_api(fs, 'ambientcg', 'ambientCG', fs.catalog_ambientcg()))):
         try:
             got = read()
@@ -95,7 +108,7 @@ def main():
     rows = rows[:MAX_ROWS]
     if opt('--packs'):
         for r in rows:
-            if r['get']:
+            if r['get'] in ('polyhaven', 'ambientcg'):
                 r['have'] = fs.have(opt('--packs'), r['get'], {'id': r['get_id'], 'version': None}) is not None
     if not rows:
         sys.exit('no source answered')

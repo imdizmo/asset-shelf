@@ -333,9 +333,11 @@ public sealed class FreeBrowser : Window
         }
         else if (r.Get.Length > 0 && _add is not null)
         {
-            var res = new ComboBox { ItemsSource = new[] { "1k", "2k", "4k" }, SelectedIndex = 1 };
+            bool itch = r.Get == "itch";  // a pack's own files: no resolution to choose
+            var res = new ComboBox { ItemsSource = new[] { "1k", "2k", "4k" }, SelectedIndex = 1, IsVisible = !itch };
             ToolTip.SetTip(res, "Texture resolution to download (2k: a good start; 4k files are four times larger).");
-            Button add = Chrome.PrimaryButton("download", "Add to library", "Download it into the library with its CC0 record, then index it.");
+            Button add = Chrome.PrimaryButton("download", "Add to library", itch ? "Download this free pack from itch.io into the library (needs File > Sign in to itch.io… once), then index it."
+                : "Download it into the library with its CC0 record, then index it.");
             TextBlock said = Line("");
             add.Click += async (_, _) =>
             {

@@ -45,8 +45,8 @@ Status: 0.1, used daily on Linux; Windows and macOS are untested.
 - **Browse free assets.** File > Browse free assets… shows what the free sources offer as tiles with pictures:
   publishers and packs from the [Free Game Dev Assets](https://github.com/TMHSDigital/Free-Game-Dev-Assets) catalog
   (its data is CC0; every licence read at its source and dated), and all of Poly Haven and ambientCG. Each entry has
-  its description, licence, whether credit is needed, and a button to its page; Poly Haven and ambientCG entries can
-  be added to the library there. With a team or shared library, members browse and the owner adds.
+  its description, licence, whether credit is needed, and a button to its page; Poly Haven and ambientCG entries, and
+  free packs whose page is on itch.io, can be added to the library there. With a team or shared library, members browse and the owner adds.
 - **Library sync.** Fab (sign in with your Epic account) and itch.io (an API key): what is new or updated, downloaded
   and checked file by file, then indexed. A preview first; nothing is downloaded until you say so.
 - **Debug log** (View > Debug log, Ctrl+Shift+L): every step with its timing.

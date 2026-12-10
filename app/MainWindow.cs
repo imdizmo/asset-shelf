@@ -2852,6 +2852,32 @@ public sealed class MainWindow : Window
         return slugs.Length;
     }
 
+    /// <summary>A free pack on itch.io, by its page: the itch.io sync fetches it as it does a list of free pages.</summary>
+    private async Task<int> FreeItchAsync(string page)
+    {
+        if (!Uri.TryCreate(page, UriKind.Absolute, out Uri? u) || u.Scheme != Uri.UriSchemeHttps || !u.Host.EndsWith(".itch.io", StringComparison.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+
+        string work = Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, "sync-free");
+        Directory.CreateDirectory(work);
+        string pages = Path.Combine(work, "itch-pages.txt"), changed = Path.Combine(work, "changed.txt");
+        await File.WriteAllTextAsync(pages, u.GetLeftPart(UriPartial.Path) + "\n");
+        Busy(null);
+        File.Delete(changed);
+        await FabSync.RunAsync(_settings, "itch_sync.py", ["sync", "--packs", _settings.Packs, "--index", _settings.Index, "--free", pages, "--download", "--changed", changed], FreeStatus);
+        string[] slugs = File.Exists(changed) ? File.ReadAllLines(changed).Where(l => l.Length > 0).ToArray() : [];
+        if (slugs.Length > 0)
+        {
+            await FabSync.RunAsync(_settings, "index_library.py", ["--kind", "raw", "--redo", changed, "--order", changed, "--limit", $"{slugs.Length}",
+                "--packs", _settings.Packs, "--index", _settings.Index], FreeStatus, "6G");
+            await ReloadAsync();
+        }
+
+        return slugs.Length;
+    }
+
     private FreeBrowser? _freeBrowser;
 
     private void FreeStatus(string l) => Dispatcher.UIThread.Post(() => _status.Text = "Free assets: " + (l.Length > 9 && l[2] == ':' ? l[9..] : l));
@@ -2904,7 +2930,9 @@ public sealed class MainWindow : Window
         _syncing = true;
         try
         {
-            return await FreeDownloadAsync(r.Get, [r.GetId], res, FreeStatus) > 0 ? "Added: it is in the library now." : "It could not be added (see the debug log).";
+            int done = r.Get == "itch" ? await FreeItchAsync(r.GetId) : await FreeDownloadAsync(r.Get, [r.GetId], res, FreeStatus);
+            return done > 0 ? "Added: it is in the library now." : r.Get == "itch" ? "It could not be added: sign in to itch.io first (File menu), or the pack is not free there (see the debug log)."
+                : "It could not be added (see the debug log).";
         }
         finally
         {
