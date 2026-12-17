@@ -25,6 +25,14 @@
   main { position:relative; display:grid; grid-template-rows:1fr auto; min-height:0; }
   model-viewer { width:100%; height:100%; background:radial-gradient(#3a3f48, #1b1d22); --poster-color:transparent; }
   model-viewer.pinning { cursor:crosshair; }
+  #stage { position:relative; min-height:0; --cut:50%; }
+  #stage model-viewer { position:absolute; inset:0; }
+  #mvb { pointer-events:none; clip-path:inset(0 calc(100% - var(--cut)) 0 0); }
+  #cutline { position:absolute; top:0; bottom:0; left:var(--cut); width:2px; margin-left:-1px; background:var(--accent); pointer-events:none; }
+  #cut { position:absolute; left:0; right:0; bottom:10px; width:100%; margin:0; accent-color:var(--accent); }
+  .side { position:absolute; top:8px; padding:2px 8px; border-radius:4px; background:#000a; font-size:12px; pointer-events:none; }
+  #sideb { left:8px; } #sidea { right:8px; }
+  #stage:not(.cmp) :is(#mvb, #cutline, #cut, .side), #cmp { display:none; }
   .bar { display:flex; gap:8px; align-items:center; padding:8px 12px; border-top:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
   .bar .name { font-weight:600; margin-right:auto; }
   .bar .dims { color:var(--mute); }
@@ -84,15 +92,22 @@
   <span class="help">Pick a model, turn it with the mouse (wheel to zoom, right drag to move). <b>Pin a note</b>, then click the spot on the model, write what is wrong and how it should be. Say it as you would to someone fixing it. For packs: <b>Keep</b>, <b>Maybe</b> or <b>Drop</b> (keys K, M, D; N skips) moves on to the next model.</span>
   <span id="who"></span>
 </header>
-<aside id="list"><input id="filter" placeholder="Find a model"><label title="Models that already have a verdict are hidden: tick the ones to look at again">Show again: <input type="checkbox" id="showkeep"> <span class="keep">✓ Keep</span> <input type="checkbox" id="showmaybe"> <span class="maybe">? Maybe</span> <input type="checkbox" id="showdrop"> <span class="drop">✗ Drop</span></label><div id="models"></div></aside>
+<aside id="list"><input id="filter" placeholder="Find a model"><label id="again" style="display:none" title="Models that already have a verdict are hidden: tick the ones to look at again">Show again: <input type="checkbox" id="showkeep"> <span class="keep">✓ Keep</span> <input type="checkbox" id="showmaybe"> <span class="maybe">? Maybe</span> <input type="checkbox" id="showdrop"> <span class="drop">✗ Drop</span></label><div id="models"></div></aside>
 <main>
-  <model-viewer id="mv" camera-controls shadow-intensity="1" exposure="1" environment-image="neutral" interaction-prompt="none" disable-tap></model-viewer>
+  <div id="stage">
+    <model-viewer id="mv" camera-controls shadow-intensity="1" exposure="1" environment-image="neutral" interaction-prompt="none" disable-tap></model-viewer>
+    <!-- before and after: the earlier version of the same piece drawn over the left part, cut at the slider, turning with the main view -->
+    <model-viewer id="mvb" shadow-intensity="1" exposure="1" environment-image="neutral" interaction-prompt="none" min-camera-orbit="auto auto 0m" max-camera-orbit="auto auto 1000m"></model-viewer>
+    <div id="cutline"></div><span class="side" id="sideb">Before</span><span class="side" id="sidea">After</span>
+    <input type="range" id="cut" min="0" max="100" value="50" step="0.5" aria-label="Before and after">
+  </div>
   <div class="bar">
     <span class="name" id="name">No model chosen</span>
     <span class="dims" id="dims"></span>
     <button id="pin">Pin a note</button>
     <button id="whole">Note on the whole model</button>
     <button id="reset">Reset view</button>
+    <button id="cmp" title="Shows the version from before the fix beside this one; drag the slider">Before / after</button>
     <button id="inspect" title="Lighting, texture channels, and the pack's own pictures for each material">Materials</button>
     <span id="vbox"><button class="keep" id="vkeep" title="K">✓ Keep</button><button class="maybe" id="vmaybe" title="M">? Maybe</button><button class="drop" id="vdrop" title="D">✗ Drop</button><button id="vnext" title="N">Next →</button></span>
     <span id="about"></span>
@@ -118,7 +133,9 @@ const mine = n => n.login === me.login || me.role === "owner" || me.role === "ad
 const vOf = m => (verdicts[m.set + "/" + m.model] || {}).verdict;
 const MARK = { keep: "✓", drop: "✗", maybe: "?" };
 // a model with a verdict is hidden until its kind is ticked under "Show again"; the one on screen stays
-const hidden = m => m.verdicts && vOf(m) && !$("show" + vOf(m)).checked && cur !== m;
+// the "<name>_before" copy of a piece is not listed: it shows through the piece's before/after slider
+const isBefore = m => m.model.endsWith("_before") && models.some(x => x.set === m.set && x.model === m.model.slice(0, -7));
+const hidden = m => isBefore(m) || (m.verdicts && vOf(m) && !$("show" + vOf(m)).checked && cur !== m);
 const ofCur = () => notes.filter(n => cur && n.set === cur.set && n.model === cur.model);
 
 function renderList() {
@@ -155,9 +172,29 @@ function renderPick() {
 }
 $("pick").onchange = e => choose(models[+e.target.value]);
 
+// a piece and its "<name>_before" in the same set are a pair, whichever of the two is chosen
+const urlOf = m => `/review/models/${encodeURIComponent(m.set)}/${encodeURIComponent(m.model)}.glb`;
+function pairOf(m) {
+  const isB = m.model.endsWith("_before"), other = isB ? m.model.slice(0, -7) : m.model + "_before";
+  const o = models.find(x => x.set === m.set && x.model === other);
+  return o ? (isB ? { before: m, after: o } : { before: o, after: m }) : null;
+}
+const mvb = $("mvb"); let comparing = true;
+function syncBefore() {   // the "before" view follows the main one: same orbit, target and field of view
+  if (!$("stage").classList.contains("cmp") || !mv.loaded) return;
+  const o = mv.getCameraOrbit(), t = mv.getCameraTarget();
+  mvb.cameraOrbit = `${o.theta}rad ${o.phi}rad ${o.radius}m`; mvb.cameraTarget = `${t.x}m ${t.y}m ${t.z}m`;
+  mvb.fieldOfView = `${mv.getFieldOfView()}deg`; mvb.jumpCameraToGoal();
+}
+for (const [el, ev] of [[mv, "camera-change"], [mv, "load"], [mvb, "load"]]) el.addEventListener(ev, syncBefore);
+$("cut").oninput = e => $("stage").style.setProperty("--cut", e.target.value + "%");
+$("cmp").onclick = () => { comparing = !comparing; if (cur) choose(cur); };
 function choose(m) {
   cur = m; sel = null; draft = null; setPinning(false); $("form").style.display = "none";
-  mv.src = `/review/models/${encodeURIComponent(m.set)}/${encodeURIComponent(m.model)}.glb`;
+  const pair = pairOf(m), cmp = !!pair && comparing;
+  $("cmp").style.display = pair ? "inline-block" : ""; $("cmp").classList.toggle("on", cmp); $("stage").classList.toggle("cmp", cmp);
+  mv.src = urlOf(cmp ? pair.after : m);
+  if (cmp) mvb.src = urlOf(pair.before); else mvb.removeAttribute("src");
   $("name").textContent = short(m.model); $("dims").textContent = "";
   $("vbox").style.display = m.verdicts ? "inline-flex" : "none"; $("about").textContent = m.about || "";
   showVerdict();
@@ -296,7 +333,7 @@ async function refresh() {
   me = await fetch("/team/whoami").then(r => r.json()).catch(() => ({}));
   $("who").textContent = me.name ? `${me.name}${me.role === "observer" ? " (look only)" : ""}` : "";
   const packsPage = location.pathname.replace(/\/$/, "").endsWith("/packs");   // the owner's own pack review
-  if (packsPage) { document.title = "Pack review"; document.querySelector("header h1").textContent = "Pack review"; }
+  if (packsPage) { document.title = "Pack review"; document.querySelector("header h1").textContent = "Pack review"; $("again").style.display = ""; }   // verdicts are only given there
   models = (await api("/review/models").catch(e => (fail(e), []))).filter(m => !!m.private === packsPage);
   await refresh();
   const [s, m] = decodeURIComponent(location.hash.slice(1)).split("/");

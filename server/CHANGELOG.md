@@ -4,12 +4,15 @@ The team's library service (see [README.md](README.md)). Its version is its own,
 From 0.5.0 it ships as part of the Jatify team server (imdizmo/jatify-team-server), not with Asset Shelf's releases.
 Before 0.3.0 it was not released as a package. It ran only on the team's own server while it was being built.
 
-## Not released yet (on the team's server as 0.7.5-local since 2026-12-10)
+## Not released yet (on the team's server as 0.7.7-local since 2026-12-10)
 
 ### Changed
 
 - **Review page: judged models are hidden.** A model with a verdict no longer shows in the list; "Show again" has a
-  box each for Keep, Maybe and Drop to bring them back. It replaces "only models without a verdict".
+  box each for Keep, Maybe and Drop to bring them back. It replaces "only models without a verdict". The row shows on the
+  packs page only.
+- **Review page: before and after.** A model that has a `<name>_before` beside it in its set opens with the earlier
+  version drawn over the left part, cut at a slider and turning with the main view. "Before / after" switches it off.
 
 ## [0.7.4] - 2026-12-06
 
