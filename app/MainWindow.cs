@@ -346,6 +346,7 @@ public sealed class MainWindow : Window
             ("Sync Fab library…", null, () => _ = SyncAsync()),
             ("Sign in to itch.io…", null, () => _ = ItchSignInAsync()),
             ("Sync itch.io library…", null, () => _ = SyncAsync(itch: true)),
+            ("Index new packs", null, () => _ = IndexAsync()),
             ("Browse free assets…", null, () => _ = BrowseFreeAsync()),
             ("Get free assets from Poly Haven…", null, () => _ = FreeAsync("polyhaven")),
             ("Get free assets from ambientCG…", null, () => _ = FreeAsync("ambientcg")),
@@ -596,6 +597,10 @@ public sealed class MainWindow : Window
         {
             mi.IsVisible = !member;
         }
+
+        // indexing writes into the library in the settings: for whoever can change it, on a team only its owner or an admin
+        _canIndex = Shared.Writable(_settings.Index) && (Team.Base is null || Team.CanDelete);
+        ((MenuFlyout)_fileMenu.Flyout!).Items.OfType<MenuItem>().First(m => m.Header is "Index new packs").IsVisible = _canIndex;
 
         _suggest.IsVisible = Team.Who?.Role is not null;
         _status.Text = Team.Who is { } who ? $"Ready · team library as {who.Name} ({who.Role})"
@@ -2742,6 +2747,7 @@ public sealed class MainWindow : Window
     // ---- Fab library sync (tools/fab_sync.py) ----
 
     private bool _syncing;
+    private bool _canIndex;
 
     private async Task SignInAsync()
     {
@@ -3032,6 +3038,55 @@ public sealed class MainWindow : Window
             }
 
             _status.Text = $"{source} sync: {slugs.Length} packs downloaded and indexed";
+        }
+        finally
+        {
+            _syncing = false;
+            Idle();
+        }
+    }
+
+    /// <summary>File > Index new packs: indexes every pack that has no index yet (tools/index_library.py skips the ones
+    /// that have one, so it can be stopped and started again), then reloads the library.</summary>
+    private async Task IndexAsync()
+    {
+        if (_syncing || !_canIndex)
+        {
+            _status.Text = _canIndex ? "A sync or an index run is already going." : "A shared library is indexed by its owner.";
+            return;
+        }
+
+        _syncing = true;
+        string last = "";
+        try
+        {
+            Busy(null);
+            _status.Text = "Indexing: looking for packs without an index…";
+            int exit;
+            using (Log.Time("index", "index new packs"))
+            {
+                exit = await FabSync.RunAsync(_settings, "index_library.py", ["--packs", _settings.Packs, "--index", _settings.Index], l =>
+                {
+                    last = l;
+                    Dispatcher.UIThread.Post(() => _status.Text = "Indexing: " + (l.Length > 9 && l[2] == ':' ? l[9..] : l));
+                }, "6G");
+            }
+
+            // the tool's last line: INDEX LIBRARY DONE <n> indexed, <m> failed
+            string[] w = last.Split(' ');
+            if (exit != 0 || w.Length < 7 || !last.StartsWith("INDEX LIBRARY DONE", StringComparison.Ordinal))
+            {
+                await ReloadAsync();
+                _status.Text = "Indexing stopped early (see the debug log); the packs it finished are kept. Start it again to go on.";
+                return;
+            }
+
+            if (w[3] != "0")
+            {
+                await ReloadAsync();
+            }
+
+            _status.Text = w[3] == "0" && w[5] == "0" ? "Indexing: nothing to do, every pack the indexer can read has an index" : $"Indexing: {w[3]} {(w[3] == "1" ? "pack" : "packs")} indexed, {w[5]} failed";
         }
         finally
         {
