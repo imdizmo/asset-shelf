@@ -8,10 +8,19 @@ A pack with unreal/Content is indexed in Unreal (index_pack.py); a pack with onl
 --ready-file: only index packs whose folder holds that file (a downloader writes it last). Progress goes to stdout;
 state is the index folder itself (a pack is done when <index>/<pack>/index.json exists), so it can be stopped and
 started again at any time.
+
+Each pack is looked through by safety_scan.py before an indexer opens it. With --unreal the editor runs what a pack
+brings, so a pack the scan rates "danger", or could not look through completely, is not indexed that way. Pack
+folders on the library's removed list (removed.json) are left alone. The run holds the library's lock
+(library_lock.py): when another job is writing to the library it says so and ends with exit code 3.
 """
 import argparse, json, os, shutil, signal, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)  # run with -I: the tools' own folder is not on the path
+from library_lock import Busy, held  # noqa: E402
+from removed import removed  # noqa: E402
+
 # a release ships ShelfIndex as a program beside its sources; from source it is built with dotnet build -c Release
 _PACKAGED = os.path.join(HERE, 'ShelfIndex', 'ShelfIndex.exe' if sys.platform.startswith('win') else 'ShelfIndex')
 SHELF_INDEX_CMD = [_PACKAGED] if os.path.isfile(_PACKAGED) else ['dotnet', os.path.join(HERE, 'ShelfIndex', 'bin', 'Release', 'net10.0', 'ShelfIndex.dll')]
@@ -53,9 +62,43 @@ def main():
                    help='index Unreal packs with Unreal itself (rendered pictures) instead of ShelfIndex, which needs no Unreal')
     a.add_argument('--redo', help='a text file of pack folder names to index again even though they have an index')
     a.add_argument('--kind', choices=['all', 'unreal', 'raw'], default='all',
-                   help='only this kind of pack, so an Unreal run and a raw run can go side by side')
+                   help='only this kind of pack')
     o = a.parse_args()
+    # stopped by its unit: leave through the finally blocks, so the library lock is given back
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        with held(o.packs, 'measuring sounds' if o.sounds else 'index'):
+            work(o)
+    except Busy as e:
+        print(e, flush=True)
+        sys.exit(3)
+
+
+def unreal_refusal(out):
+    """Why the Unreal editor must not open the pack scanned into <out> ('' when it may)."""
+    try:
+        with open(os.path.join(out, 'safety.json'), encoding='utf-8') as f:
+            s = json.load(f)
+        level, complete = s['level'], s['complete']
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'its safety scan gave no verdict'
+    if level == 'danger':
+        return 'the safety scan rates it "danger": it has files that run by themselves'
+    if level not in ('ok', 'review') or complete is not True:
+        return 'the safety scan could not look through all of it'
+    return ''
+
+
+def work(o):
+    try:
+        gone = removed(o.packs)
+    except ValueError as e:  # as in the syncs: a list that cannot be read stops the run rather than letting packs back
+        sys.exit(f'removed.json cannot be read ({e}): nothing indexed')
     names = sorted(os.listdir(o.packs))
+    left = [n for n in names if n in gone]
+    if left:  # what a removal that failed halfway left behind
+        print('left alone, removed from the library on purpose:', ', '.join(left), flush=True)
+        names = [n for n in names if n not in gone]
     if o.order and os.path.exists(o.order):
         first = [l.strip() for l in open(o.order) if l.strip() in names]
         names = first + [n for n in names if n not in set(first)]
@@ -82,8 +125,16 @@ def main():
         os.makedirs(os.path.dirname(log), exist_ok=True)
         print(time.strftime('%H:%M:%S'), 'START', n, 'unreal' if ue else 'raw', flush=True)
         with open(log, 'w') as f:
+            # anything in the pack that can run code, before an indexer opens it: cheap (names and small text files)
+            if not run([sys.executable, '-I', os.path.join(HERE, 'safety_scan.py'), src, out], f, 600):
+                print('   safety scan failed: the pack shows as not checked', flush=True)
+            why = unreal_refusal(out) if ue and o.unreal else ''
             if ue and not o.unreal:
                 ok = run([*SHELF_INDEX_CMD, '--pack', os.path.join(src, 'unreal'), '--out', out], f, o.timeout)
+            elif why:
+                # the editor runs a pack's start-up scripts and plugins; ShelfIndex (no --unreal) only reads files
+                print(f'   not opened in Unreal: {why}. Index it without --unreal.', flush=True)
+                ok = False
             elif ue:
                 cmd = [sys.executable, '-I', os.path.join(HERE, 'index_pack.py'), '--host', o.host, '--pack', os.path.join(src, 'unreal'), '--out', out]
                 if o.embedded:
@@ -99,10 +150,6 @@ def main():
             with open(log, 'a') as f:
                 if not run([*SHELF_INDEX_CMD, 'sounds', '--pack', os.path.join(src, 'unreal'), '--out', out], f, o.timeout):
                     print('   sounds not measured (the pack still shows; its sounds have no measures)', flush=True)
-        # anything in the pack that can run code, whether or not indexing worked: cheap (names and small text files)
-        with open(log, 'a') as f:
-            if not run([sys.executable, '-I', os.path.join(HERE, 'safety_scan.py'), src, out], f, 600):
-                print('   safety scan failed: the pack shows as not checked', flush=True)
         done += ok
         failed += not ok
         print(time.strftime('%H:%M:%S'), 'DONE ' if ok else 'FAIL ', n, f'{time.time() - t0:.0f}s', flush=True)
