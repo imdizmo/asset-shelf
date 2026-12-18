@@ -395,13 +395,25 @@ public static class JobFiles
     /// <summary>Makes up for syncs that were cut off with nothing run after them (the app killed, the power gone): in
     /// each of the <paramref name="works"/> folders, the packs such a sync had put in place go on the waiting list
     /// and lose the verdict of the files they held before (<see cref="FabSync.Arrived"/>). Nothing is done while
-    /// someone holds the library: a sync that is running goes by that very mark, and does this itself at its end.
-    /// Returns the packs.</summary>
+    /// someone holds the library: a sync that is running goes by that very mark, and does this itself at its end. A
+    /// lock that is there and cannot be read counts as held, as it does for a job. Returns the packs.</summary>
     public static string[] AfterCutOff(IEnumerable<string> works, string packs, string index)
     {
-        if (packs.Length == 0 || index.Length == 0 || LibraryLock.HolderOf(packs) is not null)
+        if (packs.Length == 0 || index.Length == 0)
         {
             return [];
+        }
+
+        try
+        {
+            if (LibraryLock.HolderOf(packs) is not null)
+            {
+                return [];
+            }
+        }
+        catch (LibraryBusyException)
+        {
+            return [];  // (the next library load looks again)
         }
 
         var all = new List<string>();

@@ -227,6 +227,26 @@ void Replacing()
         Check(JobFiles.AfterCutOff([idle, work], packs, index).Length == 0 && File.Exists(VerdictOf("Fences_1")) && !File.Exists(FabSync.ToIndex(work)), "while a job holds the library, nothing is made up for behind its back");
     }
 
+    if (!OperatingSystem.IsWindows() && !Environment.IsPrivilegedProcess)
+    {
+        // a lock that is there and cannot be read (a share that fails) may be a running sync's
+        string unread = Path.Combine(packs, LibraryLock.Name);
+        File.WriteAllText(unread, "{}");
+        File.SetUnixFileMode(unread, UnixFileMode.None);
+        string[]? made = null;
+        try
+        {
+            made = JobFiles.AfterCutOff([idle, work], packs, index);
+        }
+        catch (LibraryBusyException)
+        {
+        }
+
+        File.SetUnixFileMode(unread, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.Delete(unread);
+        Check(made is { Length: 0 } && File.Exists(VerdictOf("Fences_1")) && !File.Exists(FabSync.ToIndex(work)), "nor while the library's lock cannot be read: the library load goes on, nothing is made up for");
+    }
+
     Check(JobFiles.AfterCutOff([idle, work], "", index).Length == 0 && File.Exists(VerdictOf("Fences_1")), "nor without a packs folder set");
     Check(JobFiles.AfterCutOff([idle, work], packs, index).SequenceEqual(["Fences_1"]) && !File.Exists(VerdictOf("Fences_1")) && File.Exists(VerdictOf("Old_Barn_1")),
         "after a sync that was cut off with nothing run after it, the next library load takes the old verdict off the packs it had put in place");
