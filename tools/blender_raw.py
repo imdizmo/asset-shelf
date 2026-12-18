@@ -20,6 +20,7 @@ def load(path):
     if ext == '.fbx':
         bpy.ops.import_scene.fbx(filepath=path)
     elif ext in ('.glb', '.gltf'):
+        bridge.check_gltf(path)  # a model must not name files outside its own folder
         bpy.ops.import_scene.gltf(filepath=path)
     elif ext == '.obj':
         bpy.ops.wm.obj_import(filepath=path)
