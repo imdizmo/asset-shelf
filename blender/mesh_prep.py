@@ -235,7 +235,7 @@ def main():
         raise SystemExit('no mesh in the asset')
     report = {'name': name, 'target': target, 'source': [os.path.basename(f) for f in job['files']], 'done': []}
     report['found'], diag = look(objs)
-    roots = [os.path.dirname(os.path.abspath(f)) for f in job['files']] + [job.get('textures')]
+    roots = [bridge.allowed_root(f) for f in job['files']] + [job.get('textures')]  # what the import itself may read
     dropped = bridge.drop_outside_images(roots)
     if dropped:
         report['done'].append(f'left out {dropped} images the model points to outside its own folders')

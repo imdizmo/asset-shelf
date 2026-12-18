@@ -42,10 +42,10 @@ def convert(job):
     bridge.link_textures(meshes, job.get('textures'), unreal=bool(job.get('unreal')), given=job.get('materials'), files=job['files'])
     bpy.context.view_layer.update()
     meshes = [o for o in meshes if o.visible_get()]
-    roots = [os.path.dirname(os.path.abspath(f)) for f in job['files']] + [job.get('textures')]
+    roots = [bridge.allowed_root(f) for f in job['files']] + [job.get('textures')]  # what the import itself may read
     dropped = bridge.drop_outside_images(roots)
     if dropped:
-        print(f'left out {dropped} images outside the asset\'s folders', flush=True)
+        print(f'left out {dropped} images outside the asset\'s pack', flush=True)
     if not meshes:
         raise SystemExit('no mesh to send')
     pts = [o.matrix_world @ mathutils.Vector(c) for o in meshes for c in o.bound_box]
