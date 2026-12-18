@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # index_library.py and index_pack.py on a made-up library, with no Unreal, Blender or ShelfIndex: the indexers are
 # stand-ins, the safety scan and the library lock are the real ones. Checks that a run waits its turn (exit code 3
-# while another job holds the library), that removed packs are left alone, that every pack is scanned before an
-# indexer opens it, that --unreal refuses a pack rated "danger", that a Python folder is never linked into the host
-# project, and that index_pack.py and export_fbx.py load where there is no fcntl (Windows).
+# while another job holds the library), that a stopped run stops its indexer before it gives the library back, that
+# removed packs are left alone, that every pack is scanned before an indexer opens it and a raw pack again after its
+# archives were unpacked, that --unreal refuses a pack rated "danger", that a Python folder is never linked into the
+# host project, and that index_pack.py and export_fbx.py load where there is no fcntl (Windows).
 set -euo pipefail
 command -v python3 >/dev/null || { echo "skipped: python3 is not installed"; exit 0; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,23 +29,45 @@ out=$(index)
 [[ $out == "INDEX LIBRARY DONE 0 indexed, 0 failed" && ! -e "$s/empty/packs/.shelf-lock" ]] || fail "a free library: $out"
 ok "a free library: runs, and gives the lock back"
 
-# stopped in mid-run (its unit sends SIGTERM): the lock is given back; the indexer here is a stand-in that only waits
-mkdir -p "$s/stop/packs/Loose_1/raw"
-env -u SHELF_LOCK_PID python3 -I -c 'import sys, time
+# stopped in mid-run (SIGTERM): the indexer and what it started are stopped, and only then the lock is given back.
+# The indexer is a real process here: a stand-in for index_raw.py that starts a child of its own (as Blender would
+# be) and waits; the scan is the real one.
+mkdir -p "$s/stop/packs/Loose_1/raw" "$s/stop/tools"
+cp "$root/tools/safety_scan.py" "$s/stop/tools/"
+cat > "$s/stop/tools/index_raw.py" <<'PY'
+import os, subprocess, sys, time
+out = sys.argv[sys.argv.index('--out') + 1]
+child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'])
+with open(os.path.join(out, 'pids.part'), 'w') as f:
+    f.write(f'{os.getpid()} {child.pid}\n')
+os.replace(os.path.join(out, 'pids.part'), os.path.join(out, 'pids'))
+time.sleep(60)
+PY
+alive() { local st; st=$(ps -o stat= -p "$1" 2>/dev/null) || return 1; [[ -n $st && $st != Z* ]]; }  # a zombie is gone
+env -u SHELF_LOCK_PID python3 -I -c 'import sys
 sys.path.insert(0, sys.argv[1])
 import index_library
-index_library.run = lambda *a: time.sleep(60)
+index_library.HERE = sys.argv[2] + "/stop/tools"
 sys.argv = ["index_library.py", "--packs", sys.argv[2] + "/stop/packs", "--index", sys.argv[2] + "/stop/index", "--host", sys.argv[2] + "/host"]
 index_library.main()' "$root/tools" "$s" >/dev/null &
-pid=$!
-for _ in $(seq 100); do [[ -f "$s/stop/packs/.shelf-lock" ]] && break; sleep 0.1; done
-[[ -f "$s/stop/packs/.shelf-lock" ]] || { kill "$pid" 2>/dev/null; fail "a run did not take the lock"; }
+pid=$!; indexer=""; child=""
+trap 'kill $pid $indexer $child 2>/dev/null || true' EXIT  # whatever goes wrong below, nothing stays running
+for _ in $(seq 100); do [[ -f "$s/stop/index/Loose_1/pids" ]] && break; sleep 0.1; done
+[[ -f "$s/stop/index/Loose_1/pids" ]] || { kill "$pid" 2>/dev/null; fail "the indexer of a run did not start"; }
+read -r indexer child < "$s/stop/index/Loose_1/pids"
+[[ -f "$s/stop/packs/.shelf-lock" ]] && alive "$indexer" && alive "$child" || { kill "$pid" "$indexer" "$child" 2>/dev/null; fail "a run does not hold the lock while its indexer works"; }
 kill -TERM "$pid"; code=0; wait "$pid" || code=$?
+# the indexer itself is gone the moment the run ends; its child may take a moment to be collected
+left=""; alive "$indexer" && left="the indexer"
+for _ in $(seq 50); do alive "$child" || break; sleep 0.1; done
+alive "$child" && left="$left what the indexer started"
+[[ -z $left ]] || { kill "$indexer" "$child" 2>/dev/null; fail "stopped in mid-run: still running: $left"; }
 [[ $code == 143 && ! -e "$s/stop/packs/.shelf-lock" ]] || fail "stopped in mid-run: exit code $code, lock left: $(ls -A "$s/stop/packs")"
-ok "stopped in mid-run: gives the lock back"
+ok "stopped in mid-run: stops its indexer, then gives the lock back"
+trap - EXIT
 
 python3 -I - "$root/tools" "$s" <<'PY'
-import contextlib, io, json, os, subprocess, sys
+import contextlib, io, json, os, subprocess, sys, zipfile
 tools, s = sys.argv[1], sys.argv[2]
 sys.path.insert(0, tools)
 import index_library, index_pack, library_lock
@@ -62,16 +85,34 @@ make('Startup_3/unreal/Content/Python/init_unreal.py', 'import os')
 make('Plain_4/unreal/Content/Meshes/SM_B.uasset')
 make('removed.json', json.dumps({'Gone_2': {'title': 'Gone', 'removed': '2026-01-01'}}))
 packs, index = os.path.join(s, 'lib', 'packs'), os.path.join(s, 'lib', 'index')
+# a raw pack whose archive holds what its list of names does not give away: a config with start-up commands
+make('Zipped_6/raw/fbx/readme.txt')
+with zipfile.ZipFile(os.path.join(packs, 'Zipped_6', 'raw', 'fbx', 'kit.zip'), 'w') as z:
+    z.writestr('model.fbx', 'x')
+    z.writestr('Proj/Config/DefaultEngine.ini', '[x]\n+ExecCmds=py a.py\n')
 
-calls = []
+def level(pack):
+    with open(os.path.join(index, pack, 'safety.json')) as f:
+        return json.load(f)['level']
+
+calls, before, second_scan_fails = [], {}, False
 def stand_in(cmd, log, timeout):
-    """The real safety scan; an indexer only writes an empty index, and notes that the library was held meanwhile."""
+    """The real safety scan; an indexer only writes an empty index, and notes that the library was held meanwhile.
+    The one for raw packs unpacks their zips beside themselves first, as index_raw.py does."""
     tool = next(os.path.basename(c) for c in cmd if c.endswith(('.py', '.dll')) or 'ShelfIndex' in os.path.basename(c))
     pack = next(n for n in os.listdir(packs) if any(n in c.split(os.sep) for c in cmd))
+    again = (tool, pack) in calls
     calls.append((tool, pack))
     assert (library_lock.holder(packs) or {}).get('what') == 'index', 'the library is not held during the run'
     if tool == 'safety_scan.py':
-        return subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode == 0
+        return not (again and second_scan_fails) and subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode == 0
+    before[pack] = level(pack)
+    if tool == 'index_raw.py':
+        for d, _, files in os.walk(cmd[cmd.index('--pack') + 1]):
+            for f in files:
+                if f.endswith('.zip') and not os.path.isdir(os.path.join(d, f[:-4])):
+                    with zipfile.ZipFile(os.path.join(d, f)) as z:
+                        z.extractall(os.path.join(d, f[:-4]))
     out = cmd[cmd.index('--out') + 1]
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, 'index.json'), 'w') as f:
@@ -87,15 +128,14 @@ def run(*args):
         index_library.main()
     return text.getvalue().splitlines()
 
-def level(pack):
-    with open(os.path.join(index, pack, 'safety.json')) as f:
-        return json.load(f)['level']
-
 lines = run('--unreal')
-assert lines[-1] == 'INDEX LIBRARY DONE 2 indexed, 1 failed', lines
-assert calls == [('safety_scan.py', 'Loose_1'), ('index_raw.py', 'Loose_1'), ('safety_scan.py', 'Plain_4'), ('index_pack.py', 'Plain_4'),
-                 ('safety_scan.py', 'Startup_3')], calls
+assert lines[-1] == 'INDEX LIBRARY DONE 3 indexed, 1 failed', lines
+assert calls == [('safety_scan.py', 'Loose_1'), ('index_raw.py', 'Loose_1'), ('safety_scan.py', 'Loose_1'),
+                 ('safety_scan.py', 'Plain_4'), ('index_pack.py', 'Plain_4'), ('safety_scan.py', 'Startup_3'),
+                 ('safety_scan.py', 'Zipped_6'), ('index_raw.py', 'Zipped_6'), ('safety_scan.py', 'Zipped_6')], calls
 print('ok every pack is scanned before its indexer starts')
+assert before['Zipped_6'] == 'ok' and level('Zipped_6') == 'danger' and level('Loose_1') == 'ok', before
+print('ok a raw pack is scanned again after its archives were unpacked')
 assert level('Startup_3') == 'danger' and not os.path.exists(os.path.join(index, 'Startup_3', 'index.json'))
 assert any('not opened in Unreal' in l and 'danger' in l for l in lines), lines
 print('ok --unreal does not open a pack rated "danger"')
@@ -108,6 +148,16 @@ print('ok the library is held for the run and given back after it')
 lines = run()
 assert lines[-1] == 'INDEX LIBRARY DONE 1 indexed, 0 failed' and [p for _, p in calls] == ['Startup_3', 'Startup_3'] and calls[0][0] == 'safety_scan.py', (lines, calls)
 print('ok without --unreal the same pack is indexed')
+
+# when the scan after unpacking fails, the verdict from before it does not stay as if it covered the pack
+with open(os.path.join(s, 'redo.txt'), 'w') as f:
+    f.write('Loose_1\n')
+second_scan_fails = True
+lines = run('--redo', os.path.join(s, 'redo.txt'))
+second_scan_fails = False
+assert lines[-1] == 'INDEX LIBRARY DONE 1 indexed, 0 failed' and len(calls) == 3, (lines, calls)
+assert not os.path.exists(os.path.join(index, 'Loose_1', 'safety.json')) and any('safety scan failed' in l for l in lines), lines
+print('ok a failed scan after unpacking leaves no verdict')
 
 # a scan that gave no verdict, or did not see the whole pack, keeps the editor out as well
 out = os.path.join(s, 'verdicts')

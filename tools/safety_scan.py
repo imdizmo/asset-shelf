@@ -5,8 +5,10 @@
 
 Levels: "danger" (runs by itself: startup Python, compiled binaries, executables, shortcuts), "review" (runs once
 built or enabled: C++ sources, plugins, project modules, loose scripts; or could not be looked into: archives that
-are not opened, files and folders that could not be read), "ok". Only names and small text files are read (.ini,
-.uproject, .uplugin, .py up to 1 MB); zips are listed, not unpacked; other archives are not opened.
+are not opened, files and folders that could not be read), "ok". Only names and text files are read (.ini, .py,
+.uproject, .uplugin); zips are listed, not unpacked; other archives are not opened. A text file over 1 MB is not
+loaded, and its size never earns it a lower level: an .ini or .py is searched a piece at a time, a .uproject or
+.uplugin that large is "danger".
 
 safety.json is {"level", "findings", "complete"}: complete is false when a folder could not be listed, so part of
 the pack was never seen. A pack folder that is not there gets no verdict at all: nothing is written, an earlier
@@ -26,6 +28,21 @@ ARCHIVE = ('.7z', '.rar', '.unitypackage', '.tar', '.tgz', '.tbz', '.tbz2', '.tx
 # any array-op prefix Unreal accepts (+ - . !), a byte-order mark, spaces
 STARTUP_INI = re.compile(r'^\ufeff?\s*[^A-Za-z0-9\s]*\s*(StartupScripts|ExecCmds)\s*=', re.I | re.M)
 DANGEROUS_PY = re.compile(r'\b(subprocess|os\.system|os\.popen|urllib|requests|socket|ctypes|eval\(|exec\(|base64)\b')
+STARTUP_WORDS = re.compile('startupscripts|execcmds', re.I)
+BIG = 1 << 20  # a text file up to this size is loaded and read as a whole
+
+
+def found_in_big(p, rx):
+    """What rx finds in a file too large to load, read a piece at a time: padding a file must not be a way to a
+    lower level. NUL bytes are dropped, so plain words are found in UTF-16 and UTF-32 text as well."""
+    hits, tail = set(), ''
+    with open(p, 'rb') as f:
+        for piece in iter(lambda: f.read(BIG), b''):
+            text = tail + piece.replace(b'\x00', b'').decode('latin-1')
+            # a match at the very start of the carried-over end was already judged last time, with what stood before it
+            hits.update(m.group(0) for m in rx.finditer(text) if m.start() or not tail)
+            tail = text[-64:]  # longer than anything rx looks for: a match across two pieces is still found
+    return sorted(hits)
 
 
 def ini_texts(b):
@@ -95,14 +112,20 @@ def scan(pack):
             add('danger', 'init_unreal.py: Unreal runs it every time the editor starts', p)
         elif ext in SCRIPT:
             level, detail = 'review', ''
-            if ext == '.py' and os.path.getsize(p) <= 1 << 20:
-                hits = sorted(set(DANGEROUS_PY.findall(open(p, errors='replace').read())))
+            if ext == '.py':
+                if os.path.getsize(p) <= BIG:
+                    hits = sorted(set(DANGEROUS_PY.findall(open(p, errors='replace').read())))
+                else:
+                    hits = found_in_big(p, DANGEROUS_PY)
                 if hits:
                     level, detail = 'danger', 'uses ' + ', '.join(hits)
             add(level, 'Script', p, detail)
         elif ext == '.ini':
-            if os.path.getsize(p) > 1 << 20:
-                add('review', 'Config file too large to inspect', p)
+            if os.path.getsize(p) > BIG:
+                if found_in_big(p, STARTUP_WORDS):
+                    add('danger', 'Config runs commands or Python when the editor starts (StartupScripts/ExecCmds)', p)
+                else:
+                    add('review', 'Config file too large to inspect', p)
             else:
                 # every reading counts and the worst one wins: a decode problem never lowers the level
                 texts, clean = ini_texts(open(p, 'rb').read())
@@ -114,8 +137,10 @@ def scan(pack):
                 if not clean:
                     add('review', 'Config file that does not read as clean text (encoding or NUL bytes)', p)
         elif ext in ('.uplugin', '.uproject'):
-            if os.path.getsize(p) > 1 << 20:
-                add('review', 'Descriptor too large to inspect', p)
+            if os.path.getsize(p) > BIG:
+                # not loaded, and searching it for words is not enough (JSON can spell a key with \u escapes); no real
+                # descriptor is near this size, and only "danger" keeps the editor and a pull away from it
+                add('danger', 'Descriptor too large to inspect: it could hold build steps', p)
                 return
             with open(p, 'rb') as fh:
                 data = fh.read()
@@ -299,6 +324,22 @@ def _check():
         assert level({'unreal/Plugins/P/P.uplugin': (steps[:-1] + ',}').encode('utf-16')})[0] == 'danger'
         lv, fs = level({'unreal/Plugins/P/P.uplugin': '{"FileVersion": 3,}'})
         assert lv == 'review' and fs[0]['rule'] == 'Could not inspect', fs
+
+        # padding a file past the size that is loaded is not a way to a lower level
+        pad = ' ' * BIG
+        for name in ('unreal/Plugins/P/P.uplugin', 'unreal/P.uproject'):
+            assert level({name: steps[:-1] + pad + '}'})[0] == 'danger', name
+            assert level({name: '{"FileVersion": 3' + pad + '}'})[0] == 'danger', name
+        for enc in ('utf-8', 'utf-16'):
+            assert level({'unreal/Config/DefaultEngine.ini': ('[x]\n' + pad + '\n+ExecCmds=py a.py\n').encode(enc)})[0] == 'danger', enc
+        assert level({'unreal/Config/DefaultEngine.ini': '[x]\n' + pad})[0] == 'review'
+        lv, fs = level({'raw/tool.py': '#' + pad + '\nimport subprocess\n'})
+        assert lv == 'danger' and fs[0]['detail'] == 'uses subprocess', fs
+        assert level({'raw/tool.py': '#' + pad + '\nmysubprocesses = 1\n'})[0] == 'review'
+        # a word that lies across two pieces is found; the end of a longer word, carried over to the next piece
+        # (the last 64 characters are), is not taken for a word of its own
+        assert level({'raw/tool.py': '#' * (BIG - 12) + '\nimport subprocess\n'})[1][0]['detail'] == 'uses subprocess'
+        assert level({'raw/tool.py': '#' * (BIG - 65) + 'xsubprocess' + ' ' * 54 + '\n' * 10})[0] == 'review'
     print('safety_scan.py: ok')
 
 
