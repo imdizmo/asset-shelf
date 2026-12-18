@@ -264,6 +264,13 @@ want "$(code -X PUT -H 'X-Jatify: 1' -H 'Content-Type: text/plain' -d '{"git":"h
 want "$(code $u/team/projects)" 200 project-list; grep -q '"name":"New 2"' "$s/out"; grep -q '"id":"game"' "$s/out"
 grep -q '"lfs": "game"' "$s/projects.json" && echo "ok project-file-keeps-lfs-name"
 grep -q '"bad id"' "$s/projects.json" && echo "ok project-file-keeps-hand-entries" || { echo "FAIL a hand-written entry was dropped"; exit 1; }
+# the id comes from the address: one that is only an id once trimmed or cut to 64 was saved as a second "game" row
+P='{"git":"https://example.com/n.git","setup":"setup.py"}'
+want "$(code -X PUT $J -d "$P" "$u/team/projects/game%0A")" 400 project-newline-id; grep -q 'id must be' "$s/out"
+want "$(code -X PUT $J -d "$P" "$u/team/projects/game%20")" 400 project-space-id
+want "$(code -X PUT $J -d "$P" "$u/team/projects/$(printf 'a%.0s' $(seq 65))")" 400 project-long-id
+want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/projects/game%0A")" 404 project-delete-newline-id
+python3 -I -c 'import json,sys; ids=[str(p.get("id")) for p in json.load(open(sys.argv[1]))["projects"]]; assert [i.strip() for i in ids].count("game")==1 and not any(i.startswith("aaaa") for i in ids) and "The Game" in open(sys.argv[1]).read(), ids' "$s/projects.json" && echo "ok project-odd-ids-not-saved" || { echo "FAIL an id that is not one was saved as a project"; exit 1; }
 head -c 3000000 /dev/zero | tr '\0' ' ' > "$s/big.json"
 want "$(code -X PUT -H 'X-Jatify: 1' -H 'Content-Type: application/json' -H 'Transfer-Encoding: chunked' --data-binary @"$s/big.json" "$u/team/projects/newp")" 400 project-chunked-too-big
 want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/projects/newp")" 200 project-delete

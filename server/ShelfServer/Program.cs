@@ -782,6 +782,13 @@ public static partial class Server
                 return (400, Problem("The body must be one project as a JSON object."));
             }
 
+            // the address's id as sent: Check trims and cuts what it reads, so "game%0A", "game%20" or a 65th character
+            // would pass there as "game" and be saved as a second row beside the one it was meant to replace
+            if (!IdRule().IsMatch(id))
+            {
+                return (400, Problem("Not saved: id must be 1 to 64 letters, digits, '-' or '_'."));
+            }
+
             o = (JsonObject)o.DeepClone();
             o["id"] = id;
             if (Check(o, strict: true) is not ({ } ok, _))
