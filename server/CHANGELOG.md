@@ -13,6 +13,32 @@ Before 0.3.0 it was not released as a package. It ran only on the team's own ser
   packs page only.
 - **Review page: before and after.** A model that has a `<name>_before` beside it in its set opens with the earlier
   version drawn over the left part, cut at a slider and turning with the main view. "Before / after" switches it off.
+- **Playtest logs: a size limit that refuses.** A log that unpacks to more than 64 MB is refused with 413 (before, up
+  to 200 MB was taken and the facts marked partial), and a log is read in blocks, so a small upload that unpacks to
+  hundreds of megabytes no longer keeps the server busy for many seconds.
+- The 421 answer to a request under a host name the server does not answer to no longer lists the names it does
+  answer to. They are in the start-up log line and set with `--hosts`.
+- README: a table of what observers, members, admins and the owner can each do, and the routes it had left out (review
+  packs, view, verdicts, fixes and scripts, the phone pages under `/m`, the LFS routes).
+
+### Fixed
+
+- An I/O error while the server measures its storage (a file that vanished or cannot be read, a folder too deep to
+  open) no longer ends the server. The size it could not measure is left as it was, the log says so once, and the next
+  round tries again.
+- An id ending in a line break is refused everywhere (maps, props, tools, projects, LFS, playtest logs, the review
+  page). Before, one could make a folder with a line break in its name.
+- `PUT /team/projects/{id}` refuses an id that ends in a line break or a space or is longer than 64 characters. Before,
+  such an id was saved as a second copy of the project it resembled.
+
+### Security
+
+- Git LFS unlock needs the git-lfs or JSON content type, like lock and batch already did, so a form on another web
+  page can no longer drop a visitor's lock. git-lfs itself is not affected; a hand-written client that posts unlock
+  without a content type gets 415 and must add one.
+- Every answer (pages, JSON, files, errors) now carries `X-Content-Type-Options: nosniff` and a
+  `Content-Security-Policy` with `frame-ancestors 'none'`, so the server's pages cannot be shown inside another site's
+  frame.
 
 ## [0.7.4] - 2026-12-06
 
