@@ -16,6 +16,9 @@ public sealed class Settings
     /// <summary>The inspector's width (240 to 520).</summary>
     public double InspectorWidth { get; set; } = 320;
 
+    /// <summary>True: tags guessed from the assets' pictures stay out of the tag list (see Item.AutoTags).</summary>
+    public bool HideAutoTags { get; set; }
+
     /// <summary>Projects that keep AssetShelf.provenance.jsonl (said yes), and those that said no.</summary>
     public List<string> ProvenanceOn { get; set; } = [];
 

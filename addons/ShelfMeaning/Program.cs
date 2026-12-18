@@ -1,6 +1,7 @@
 // shelf-meaning: search Asset Shelf's library by meaning. `embed` gives each asset's picture a vector (once per pack,
-// kept beside its index); `query` and `like` rank assets by closeness. `shelf search --meaning` calls this program
-// when it is installed; Asset Shelf itself never needs it.
+// kept beside its index); `query` and `like` rank assets by closeness; `tags` turns the vectors into automatic tags
+// that Asset Shelf reads. `shelf search --meaning` calls this program when it is installed; Asset Shelf itself never
+// needs it.
 using System.Text.Json;
 
 namespace AssetShelf;
@@ -16,6 +17,7 @@ public static class MeaningCli
                 ["embed", .. var rest] => await Embed(rest),
                 ["query", var text, .. var rest] => await Query(rest, await Meaning.TextAsync(text)),
                 ["like", var id, .. var rest] => await Like(id, rest),
+                ["tags", .. var rest] => await Tags(rest),
                 ["tokens", var text] => Print(string.Join(' ', await Meaning.TokensAsync(text))),
                 ["--version"] => Print(typeof(MeaningCli).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"),
                 _ => Usage(),
@@ -35,6 +37,8 @@ public static class MeaningCli
               shelf-meaning embed --pack <pack id> [--pack ...]   reads the packs' pictures once (--all: every pack, slow)
               shelf-meaning query "<description>" [--limit 100]   assets by how well their picture fits, as JSON
               shelf-meaning like <asset id> [--limit 100]         assets whose picture looks like this one's, as JSON
+              shelf-meaning tags --pack <pack id> [--pack ...]    automatic tags for the packs named (--all: every pack
+                                                                  that has vectors); only new or re-read packs are done
             The model (Google's SigLIP 2, about 1.5 GB) is downloaded on first use and checked by SHA-256.
             """);
         return 2;
@@ -67,6 +71,24 @@ public static class MeaningCli
         int n = await Meaning.EmbedAsync(packs, lib.Items);
         Console.Error.WriteLine($"{n} pictures read in {packs.Count} packs.");
         return 0;
+    }
+
+    /// <summary>Automatic tags for the packs that have vectors. Reads no index and no picture, only each pack's
+    /// vector file, so it is quick next to embed.</summary>
+    private static async Task<int> Tags(string[] args)
+    {
+        Settings settings = Settings.Load();
+        if (Team.Address(settings) is not null)
+        {
+            throw new InvalidOperationException("The team library is read by its owner, on the machine that holds it.");
+        }
+
+        if (!Directory.Exists(settings.Index))
+        {
+            throw new InvalidOperationException($"No library index at {settings.Index}: set Packs and Index in Asset Shelf first.");
+        }
+
+        return await AutoTags.RunAsync(args, settings.Index, Meaning.Model, AutoTags.BuiltInLabels(), Meaning.TextsAsync, Console.Error.WriteLine);
     }
 
     private static async Task<int> Query(string[] args, float[] q, Library? loaded = null, string? except = null)

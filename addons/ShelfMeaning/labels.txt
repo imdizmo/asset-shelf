@@ -1,0 +1,302 @@
+# The labels for automatic tags (shelf-meaning tags). Each asset's picture is compared with one sentence per label,
+# and the labels that clearly fit become its tags.
+#
+#   [heading] pattern     starts a group; the pattern makes the sentence: {} is the label, {a} the label with "a" or
+#                         "an" in front
+#   label                 the tag, and the words put in the sentence
+#   label = other words   the tag, with other words in the sentence (when the tag alone could mean something else)
+#
+# Keep it to things a picture can show, one label per line, no label twice, 400 at most. Leave out what every preview
+# looks like: a material's preview is a ball, so "ball", "planet" or "moon" would land on every material.
+# Changing this file makes every pack's tags again the next time `shelf-meaning tags` runs.
+
+[things] {a}
+# weapons and what a character wears
+weapon
+sword
+axe
+dagger
+knife
+spear
+bow = archery bow
+crossbow
+arrow
+shield
+staff = wizard staff
+wand = magic wand
+hammer
+mace
+gun
+rifle
+pistol
+cannon
+bomb
+helmet
+boot
+glove
+hat
+crown
+backpack
+bag
+belt
+necklace
+mask
+# containers and small things
+chest = treasure chest
+crate = wooden crate
+barrel
+box
+basket
+sack
+bucket
+pot = cooking pot
+vase
+jar
+bottle
+potion = potion bottle
+cup
+mug
+plate
+bowl
+book
+scroll = paper scroll
+key
+padlock
+coin
+gem = gemstone
+crystal
+candle
+lantern
+lamp
+torch = burning torch
+campfire
+rope
+chain
+anvil
+pickaxe
+shovel
+saw
+wheel
+cart = wooden cart
+ladder
+signpost
+flag
+statue
+fountain
+well = water well
+tent
+tombstone
+coffin
+skull
+bone
+# furniture and things in a house
+bench
+table
+chair
+stool
+throne
+bed
+bookshelf
+cabinet
+desk
+rug
+curtain
+mirror
+painting = framed painting
+clock
+fireplace
+stove
+sink
+toilet
+bathtub
+sofa
+piano
+guitar
+drum
+bell
+computer
+monitor = computer monitor
+keyboard
+telephone
+television
+radio
+camera
+refrigerator
+# streets, machines and vehicles
+pipe = metal pipe
+antenna
+traffic light
+street lamp
+trash can
+fire hydrant
+mailbox
+vending machine
+robot
+vehicle
+car
+truck
+bus
+tank = military tank
+motorcycle
+bicycle
+boat
+ship = sailing ship
+airplane
+helicopter
+train
+spaceship
+# buildings and their parts
+building
+house
+hut
+cabin = log cabin
+castle
+tower
+church
+temple
+bridge
+wall
+fence
+gate
+door
+window
+roof
+staircase
+pillar = stone pillar
+arch = stone arch
+tunnel
+cave
+windmill
+lighthouse
+barn
+market stall
+pier = wooden pier
+skyscraper
+# nature
+tree
+pine tree
+palm tree
+bush
+flower
+mushroom
+leaf
+log = tree log
+tree stump
+branch = tree branch
+rock
+cliff
+mountain
+river
+lake
+waterfall
+beach
+desert
+forest
+island
+cloud
+cactus
+fern
+pumpkin
+apple
+fish
+cake
+explosion
+# people and creatures
+person
+knight
+wizard
+soldier
+zombie
+skeleton
+ghost
+demon
+dragon
+goblin
+orc
+monster
+alien
+horse
+cow
+pig
+sheep
+chicken
+dog
+cat
+wolf
+bear
+deer
+rabbit
+bird
+snake
+spider
+insect
+bat = bat, the flying animal
+rat
+dinosaur
+
+[things without "a"] {}
+armor
+clothing
+jewelry
+furniture
+food
+bread
+meat
+fruit
+vegetables
+ruins
+stairs
+grass
+fire
+smoke
+fog
+lightning
+rain
+lava
+
+[materials] {a} texture
+wood
+planks = wooden planks
+bark = tree bark
+stone
+brick
+cobblestone
+concrete
+asphalt
+plaster
+marble
+tiles = floor tiles
+metal
+rust = rusty metal
+gold
+glass
+fabric
+leather
+fur
+sand
+dirt
+gravel
+moss
+snow
+ice
+water
+
+[styles] {}
+low poly = a low poly 3d model
+pixel art
+cartoon = a cartoon
+voxel = voxel art
+
+[themes] {a} scene
+medieval
+fantasy
+sci-fi = science fiction
+horror
+pirate
+western = wild west
+steampunk
+cyberpunk
+military
+post-apocalyptic
+christmas
+halloween
