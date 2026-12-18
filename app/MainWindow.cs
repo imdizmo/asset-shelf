@@ -115,7 +115,7 @@ public sealed partial class MainWindow : Window
     // the split send button: the main half sends to the last-used target, the menu half picks another
     private readonly Button _sendMain = Chrome.PrimaryButton("download", "Send to Unreal", "Send the picked asset to the last-used target.");
     private readonly Button _sendMenu = Chrome.PrimaryButton("chevron-down", "", "Send to another target.");
-    private static readonly (string Target, string Icon, string? Keys)[] SendTargets = [("Unreal", "download", "Ctrl+Shift+U"), ("Blender", "send", null), ("Unity", "box", null), ("Groundwork", "trees", null)];
+    private static readonly (string Target, string Icon, string? Keys)[] SendTargets = [("Unreal", "download", "Ctrl+Shift+U"), ("Blender", "send", null), ("Unity", "box", null), ("Groundwork", "trees", null), ("Godot", "shapes", null)];
 
     public MainWindow(Settings settings, Library lib)
     {
@@ -172,6 +172,7 @@ public sealed partial class MainWindow : Window
         _toBlender.Click += async (_, _) => await SendToBlenderAsync();
         _toGroundwork.Click += async (_, _) => await SendToGroundworkAsync();
         _toUnity.Click += async (_, _) => await SendToUnityAsync();
+        _toGodot.Click += async (_, _) => await SendToGodotAsync();
         _toUnreal.Click += async (_, _) => await SendToUnrealAsync();
         KeyDown += (_, e) =>
         {
@@ -359,6 +360,7 @@ public sealed partial class MainWindow : Window
                 _settings.Save();
                 _status.Text = _settings.UnityMirrorPack ? $"Unity: assets go into the pack's own folders under {_settings.UnityFolder}" : $"Unity: assets go into {_settings.UnityFolder}/<pack>/<asset>";
             }),
+            ("Godot project…", null, () => _ = PickGodotAsync()),
             ("Quit", "Ctrl+Q", Close));
         ((MenuFlyout)file.Flyout!).Opening += (_, _) => ShowWaiting();
         Button view = Menu("View", "Picture size, the debug log.",
@@ -634,7 +636,7 @@ public sealed partial class MainWindow : Window
     private const char Sep = '\u001f';
 
     /// <summary>The view and its chips, the fit switches and the Packs page's tab and type, as one string.</summary>
-    private string NarrowKey() => string.Join(Sep, _view, _feature, _action, _skeleton, string.Join(',', _fitOn.Order(StringComparer.Ordinal)), _packsView.TabKey, _packsView.PackType);
+    private string NarrowKey() => string.Join(Sep, _view, _feature, _action, _skeleton, string.Join(',', _fitOn.Order(StringComparer.Ordinal)), _packsView.TabKey, _packsView.PackType, SimilarKey);
 
     private void SetNarrow(string key)
     {
@@ -644,6 +646,7 @@ public sealed partial class MainWindow : Window
         _fitOn.UnionWith((a[4] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries));
         _packsView.TabKey = a[5] ?? "all";
         _packsView.PackType = a[6];
+        SetSimilar(a.Length > 7 ? a[7] : null);
     }
 
     private const int HistoryMax = 100;
@@ -777,6 +780,7 @@ public sealed partial class MainWindow : Window
         _kind = null;
         _view = _feature = _action = _skeleton = null;
         _fitOn.Clear();
+        _similar = null;
         Refresh();
     }
 
@@ -822,6 +826,11 @@ public sealed partial class MainWindow : Window
             _counts.Text = $"{_packsView.ShownCount:N0} packs shown";
             UpdateProjectButton();
             Record();
+            return;
+        }
+
+        if (RefreshSimilar())
+        {
             return;
         }
 
@@ -1277,6 +1286,7 @@ public sealed partial class MainWindow : Window
     {
         _packOff.Clear();
         _packOff.UnionWith(_lib.Packs.Where(p => p != pack).Select(p => p.Id));
+        _similar = null;
         FillPacksAndLicences();
         Refresh();
     }
@@ -1746,6 +1756,7 @@ public sealed partial class MainWindow : Window
         }
 
         _searchDelay.Stop();
+        _similar = null;
         FillPacksAndLicences();
         Refresh();
     }
@@ -1809,7 +1820,7 @@ public sealed partial class MainWindow : Window
 
     private Border? _sendBox;
 
-    private Button Target(string t) => t switch { "Blender" => _toBlender, "Unity" => _toUnity, "Groundwork" => _toGroundwork, _ => _toUnreal };
+    private Button Target(string t) => t switch { "Blender" => _toBlender, "Unity" => _toUnity, "Groundwork" => _toGroundwork, "Godot" => _toGodot, _ => _toUnreal };
 
     private readonly Button _suggest = Chrome.IconTextButton("send", "Suggestion", "Tell your team what to improve in Asset Shelf, with screenshots.");
 
@@ -1914,6 +1925,7 @@ public sealed partial class MainWindow : Window
         _toBlender.IsEnabled = asset && (item!.Raw || item.Kind is "Mesh" or "Character" or "Animation");
         _toUnity.IsEnabled = asset && (item!.Raw || item.Kind is "Mesh" or "Character");
         _toGroundwork.IsEnabled = asset && (item!.Raw || item.Kind == "Mesh");
+        _toGodot.IsEnabled = _toGroundwork.IsEnabled;
         UpdateSend();
         if (item is null)
         {
@@ -2015,6 +2027,7 @@ public sealed partial class MainWindow : Window
             _details.Children.Add(prep);
         }
 
+        _details.Children.Add(SimilarButton(item));
         var notes = new FoldGroup("Notes", open: _keep.Notes.ContainsKey(Collections.Key(item)));
         var note = new TextBox { Text = _keep.Notes.GetValueOrDefault(Collections.Key(item)) ?? "", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 60, FontSize = Look.Theme.Label, PlaceholderText = "Your note about this asset" };
         note.LostFocus += (_, _) =>
