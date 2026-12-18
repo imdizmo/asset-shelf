@@ -550,7 +550,7 @@ public sealed class PacksView
             // the clean and the never-scanned pack each say so: otherwise "Check this pack" would seem to do nothing
             Details.Children.Add(new TextBlock
             {
-                Text = verdict is null ? "Not checked for code yet (no safety scan for this pack)." : "Checked: nothing in it runs code.",
+                Text = verdict is null ? Safety.NotChecked : "Checked: nothing in it runs code.",
                 Margin = new Thickness(10, 0, 10, 10),
                 FontSize = Look.Theme.Caption,
                 Foreground = Look.Theme.TextTertiary,
