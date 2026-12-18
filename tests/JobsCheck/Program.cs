@@ -17,6 +17,7 @@ try
 {
     Lines();
     Plan();
+    CutOff();
     Locks();
     await Stop();
     Console.WriteLine($"jobs check ({args[1]}): all passed");
@@ -38,8 +39,7 @@ finally
 // ---- what the app reads from the tools' lines ----
 void Lines()
 {
-    var arrived = new List<string>();
-    var d = new DownloadLines(arrived.Add);
+    var d = new DownloadLines();
     foreach (string l in new[]
     {
         "12:00:01 3 new, 0 updated, 9 up to date", "12:00:02 DOWNLOAD Stone Walls", "12:00:09 DOWNLOAD Odd: Name", "12:00:10 FAIL Odd: Name: a file failed its check",
@@ -49,7 +49,7 @@ void Lines()
         d.Add(l);
     }
 
-    Check(d.Finished.SequenceEqual(["Stone Walls"]) && arrived.Count == 1, "a pack is finished when the next one starts; the one going at a stop is not");
+    Check(d.Finished.SequenceEqual(["Stone Walls"]), "a pack is finished when the next one starts; the one going at a stop is not");
     Check(d.Failed.Count == 1 && d.Failed[0] == ("Odd: Name", "a file failed its check"), "a failed download keeps its title and its reason");
     d.Add("12:00:20 SYNC DONE 2 downloaded, 1 failed");
     Check(d.Finished.SequenceEqual(["Stone Walls", "Old Barn"]) && d.Last.StartsWith("SYNC DONE", StringComparison.Ordinal), "the run's end finishes the last pack");
@@ -63,6 +63,9 @@ void Lines()
     Check(i.Done.SequenceEqual(["Stone_Walls_ab12cd"]) && i.Failed.SequenceEqual(["My Own Pack"]) && i.Total is null, "indexed and failed packs by folder; no total before the end");
     i.Add("12:01:10 INDEX LIBRARY DONE 1 indexed, 1 failed");
     Check(i.Total == (1, 1), "the index run's own count");
+    string[] asked = ["Stone_Walls_ab12cd", "My Own Pack", "Nothing In It"];
+    Check(i.Again(asked, early: false).SequenceEqual(["My Own Pack"]), "a pack that failed to index is asked again; an indexed one and one the whole run passed over are not");
+    Check(i.Again(asked, early: true).SequenceEqual(["My Own Pack", "Nothing In It"]), "after an index run that was cut off, every pack that is not done is asked again");
     Check(FabSync.Text("no time here") == "no time here" && FabSync.Text("12:01:10 x") == "x", "the time is taken off a line");
 }
 
@@ -82,7 +85,10 @@ void Plan()
         """);
     var day = new DateTime(2026, 1, 2, 3, 4, 5);
     File.SetLastWriteTime(plan, day);
-    Check(FabSync.PlanFolders(plan) is { Count: 3 } by && by["Fences"] == "Fences_1", "a plan's pack folders by title");
+    Check(FabSync.PlanFolders(plan).SequenceEqual(["Stone_Walls_1", "Old_Barn_1", "Fences_1"]), "a plan's pack folders, new then updated");
+    string twins = Path.Combine(scratch, "twins.json");
+    File.WriteAllText(twins, """{"new":[{"title":"Rocks","slug":"Rocks_1"},{"title":"Rocks","slug":"Rocks_2"}],"updated":[],"same":[],"newer_engine":[]}""");
+    Check(FabSync.PlanFolders(twins).SequenceEqual(["Rocks_1", "Rocks_2"]), "two packs with one title stay two folders");
     Check(FabSync.TrimPlan(plan, []) == 3 && File.Exists(plan), "nothing arrived: the plan stays whole");
     Check(FabSync.TrimPlan(plan, ["Stone_Walls_1", "Fences_1"]) == 1, "one pack is still missing");
     using (var d = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(plan)))
@@ -95,6 +101,47 @@ void Plan()
     Check(File.GetLastWriteTime(plan) == day, "the plan keeps the day of the comparison");
     Check(FabSync.TrimPlan(plan, ["Old_Barn_1"]) == 0 && !File.Exists(plan), "everything arrived: the plan goes");
     Check(FabSync.TrimPlan(plan, []) == -1, "no plan: nothing to do");
+}
+
+// ---- a download that is cut off: the packs that are in place wait to be indexed ----
+void CutOff()
+{
+    string packs = Path.Combine(scratch, "cut", "packs"), work = Path.Combine(scratch, "cut", "work"), waiting = FabSync.ToIndex(work);
+    Directory.CreateDirectory(work);
+    Check(FabSync.Arrived(work, packs).Length == 0 && !File.Exists(waiting), "no download was going: nothing arrived");
+
+    Record("Fences_1", "1");  // an updated pack, as it is before the download
+    Record("Kept_1", "7");
+    File.WriteAllLines(waiting, ["Earlier_1"]);  // left by a run before
+    FabSync.Mark(work, packs, "pack.json", ["Stone_Walls_1", "Fences_1", "Kept_1", "Old_Barn_1"]);
+    // the tool: one pack whole, the next one in place with no line after it yet (it is fetching the store page), then the stop
+    var said = new DownloadLines();
+    said.Add("12:00:02 DOWNLOAD Stone Walls");
+    Record("Stone_Walls_1", "3");
+    said.Add("12:00:09 DOWNLOAD Fences");
+    Record("Fences_1", "2");
+    Check(said.Finished.SequenceEqual(["Stone Walls"]), "the tool's lines do not tell that the pack going at the stop is in place");
+    Check(FabSync.Arrived(work, packs).SequenceEqual(["Stone_Walls_1", "Fences_1"]), "the packs' records do: a new one that is there, an updated one that was written again; not one left as it was or still missing");
+    Check(File.ReadAllLines(waiting).SequenceEqual(["Earlier_1", "Stone_Walls_1", "Fences_1"]), "they wait to be indexed, after what waited before");
+    Check(FabSync.Arrived(work, packs).Length == 0 && File.ReadAllLines(waiting).Length == 3, "told once");
+
+    // the app closed during the download: nothing ran after the tool, and the next start makes up for it
+    FabSync.Mark(work, packs, "pack.json", ["Fences_1", "Old_Barn_1"]);
+    Record("Fences_1", "3");
+    Check(Directory.GetFiles(work).Length == 2, "what a download started from is kept in the work folder, not in the app");
+    Check(FabSync.Arrived(work, packs).SequenceEqual(["Fences_1"]) && File.ReadAllLines(waiting).Length == 3, "found at the next start; a pack that waits already is not listed twice");
+
+    File.WriteAllText(Path.Combine(work, "downloading.json"), "{broken");
+    Check(FabSync.Arrived(work, packs).Length == 0, "a broken file there stops nothing");
+    FabSync.Mark(work, packs, "pack.json", ["Old_Barn_1"]);
+    Record("Old_Barn_1", "1");
+    Check(FabSync.Arrived(work, packs).SequenceEqual(["Old_Barn_1"]), "and the next download starts from its own state");
+
+    void Record(string pack, string build)
+    {
+        Directory.CreateDirectory(Path.Combine(packs, pack));
+        File.WriteAllText(Path.Combine(packs, pack, "pack.json"), $$"""{"title": "made up", "build": "{{build}}"}""");
+    }
 }
 
 // ---- LibraryLock against tools/library_lock.py ----

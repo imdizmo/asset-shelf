@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The library jobs' check (tests/JobsCheck): the app's lock on a made-up library against tools/library_lock.py (each
 # refuses while the other holds, a stale lock is taken over, a tool started by the holder passes), stopping a running
-# tool with everything it started, and what the app reads from the tools' lines, failure report and plan.
+# tool with everything it started, what the app reads from the tools' lines, failure report and plan, and what waits
+# to be indexed after a download that was cut off or an index run that failed.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 s="${SHELF_SCRATCH:-${HOME}/.cache/asset-shelf/scratch}/jobs-check"

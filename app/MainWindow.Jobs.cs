@@ -180,37 +180,29 @@ public sealed partial class MainWindow
 
     private static string[] Lines(string file) => File.Exists(file) ? [.. File.ReadAllLines(file).Select(l => l.Trim()).Where(l => l.Length > 0)] : [];
 
-    /// <summary>The pack folders that are downloaded but not indexed yet, one per line, in a job's work folder: a run
-    /// that is stopped, or cut off by the app closing, leaves them there and the next run indexes them first.</summary>
-    private static string ToIndex(string work) => Path.Combine(work, "to-index.txt");
-
     /// <summary>Runs a download tool (<paramref name="args"/> without --changed), then indexes what arrived and reloads.
-    /// <paramref name="folderOf"/> (a pack's folder by its title) lets a pack go on the waiting list the moment it
-    /// has arrived.</summary>
+    /// For a sync, <paramref name="expected"/> (the pack folders its plan names) and <paramref name="record"/> (the
+    /// file the tool writes last in a pack's folder) tell which packs are in place when the run is cut off, and the
+    /// packs that fail to index stay on the waiting list for the next sync.</summary>
     private async Task<Fetched> FetchAndIndexAsync(string work, string script, IReadOnlyList<string> args, string kind, Action<string> status,
-        bool report = false, IReadOnlyDictionary<string, string>? folderOf = null)
+        bool report = false, IReadOnlyCollection<string>? expected = null, string record = "pack.json")
     {
-        string changed = Path.Combine(work, "changed.txt"), failedFile = Path.Combine(work, "failed.json"), waiting = ToIndex(work);
+        string changed = Path.Combine(work, "changed.txt"), failedFile = Path.Combine(work, "failed.json"), packs = _settings.Packs;
         var r = new Fetched();
-        var got = new DownloadLines(title =>
-        {
-            if (folderOf is null || !folderOf.TryGetValue(title, out string? folder) || folder.Length == 0)
-            {
-                return;
-            }
-
-            try
-            {
-                File.AppendAllLines(waiting, [folder]);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                Log.Write("fab", $"{waiting}: {e.Message}");  // on the tool's output thread: nothing may escape
-            }
-        });
+        var got = new DownloadLines();
         Busy(null);
         File.Delete(changed);
         File.Delete(failedFile);
+        if (expected is not null)
+        {
+            // first what an earlier run that was cut off left in place, then the state this run starts from
+            await Task.Run(() =>
+            {
+                FabSync.Arrived(work, packs);
+                FabSync.Mark(work, packs, record, expected);
+            });
+        }
+
         int exit;
         using (Log.Time("fab", "download"))
         {
@@ -223,9 +215,12 @@ public sealed partial class MainWindow
         }
 
         r.Stopped = Stopped;
-        bool whole = File.Exists(changed);  // written at the tool's end; without it, what the lines said
-        r.Folders = whole ? Lines(changed) : [.. got.Finished.Select(t => folderOf?.GetValueOrDefault(t) ?? "").Where(f => f.Length > 0)];
-        r.Downloaded = whole ? r.Folders.Length : got.Finished.Count;
+        // changed.txt is written at the tool's end; without it, the packs that are in place on the disk (also the one
+        // that had arrived but was not yet followed by a line), and for a job without a plan what the lines said
+        bool whole = File.Exists(changed);
+        string[] arrived = await Task.Run(() => FabSync.Arrived(work, packs));
+        r.Folders = whole ? Lines(changed) : arrived;
+        r.Downloaded = whole || expected is not null ? r.Folders.Length : got.Finished.Count;
         foreach (var (pack, why) in FabSync.Failures(failedFile) ?? got.Failed)
         {
             r.FailedDownloads++;
@@ -238,14 +233,16 @@ public sealed partial class MainWindow
             r.Ended = got.Last.Length > 0 ? got.Last : exit == 3 ? "the library is in use" : $"the tool ended with code {exit}";
         }
 
-        await IndexWaitingAsync(r, work, kind, status);
+        await IndexWaitingAsync(r, work, kind, status, sync: expected is not null);
         return r;
     }
 
-    /// <summary>Indexes the packs on the waiting list and the ones <paramref name="r"/> downloaded, then reloads.</summary>
-    private async Task IndexWaitingAsync(Fetched r, string work, string kind, Action<string> status)
+    /// <summary>Indexes the packs on the waiting list and the ones <paramref name="r"/> downloaded, then reloads.
+    /// After a <paramref name="sync"/> a pack that failed stays on the list: an updated pack keeps its old index, so
+    /// nothing but the next sync would index it again. Other jobs bring new packs, which File > Index new packs takes.</summary>
+    private async Task IndexWaitingAsync(Fetched r, string work, string kind, Action<string> status, bool sync)
     {
-        string waiting = ToIndex(work), packs = _settings.Packs;
+        string waiting = FabSync.ToIndex(work), packs = _settings.Packs;
         // a folder that is gone meanwhile would make the indexer take another pack in its place (--limit)
         string[] all = await Task.Run(() => Lines(waiting).Concat(r.Folders).Distinct().Where(n => Directory.Exists(Path.Combine(packs, n))).ToArray());
         if (all.Length == 0)
@@ -275,8 +272,8 @@ public sealed partial class MainWindow
 
         r.Stopped = Stopped;
         r.Indexed = idx.Done.Count;
-        string[] left = [.. all.Except(idx.Done).Except(idx.Failed)];
         bool early = r.Stopped || code != 0 || idx.Total is null;
+        string[] left = [.. all.Except(idx.Done).Except(idx.Failed)], again = sync ? idx.Again(all, early) : early ? left : [];
         if (early && !r.Stopped)
         {
             r.Ended ??= code == 3 && idx.Last.Length > 0 ? idx.Last : "the index run ended early, see the debug log";
@@ -286,12 +283,13 @@ public sealed partial class MainWindow
         foreach (string n in early ? idx.Failed : [.. idx.Failed, .. left])
         {
             r.FailedIndex++;
-            r.Failed.Add((n, idx.Failed.Contains(n) ? $"Not indexed: its log is {IndexLog(n)}" : "Not indexed: the indexer found no unreal/Content or raw folder in it that it reads"));
+            r.Failed.Add((n, !idx.Failed.Contains(n) ? "Not indexed, and not tried again: the indexer found no unreal/Content or raw folder in it that it reads"
+                : $"Not indexed: its log is {IndexLog(n)}{(sync ? "" : ". File > Index new packs tries it again.")}"));
         }
 
-        if (early && left.Length > 0)
+        if (again.Length > 0)
         {
-            File.WriteAllLines(waiting, left);
+            File.WriteAllLines(waiting, again);
         }
         else
         {

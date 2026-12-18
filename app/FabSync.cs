@@ -58,10 +58,11 @@ public static class FabSync
         static string Str(JsonElement r, string k) => r.TryGetProperty(k, out JsonElement v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
     }
 
-    /// <summary>The pack folder of each new or updated pack in a plan, by its title (the tools' lines carry titles).</summary>
-    public static Dictionary<string, string> PlanFolders(string planFile)
+    /// <summary>The pack folders of a plan's new and updated packs, in its order. By folder, not by title: two packs
+    /// can carry the same title.</summary>
+    public static List<string> PlanFolders(string planFile)
     {
-        var by = new Dictionary<string, string>(StringComparer.Ordinal);
+        var folders = new List<string>();
         try
         {
             using JsonDocument d = JsonDocument.Parse(File.ReadAllBytes(planFile));
@@ -69,7 +70,10 @@ public static class FabSync
             {
                 foreach (JsonElement r in d.RootElement.GetProperty(k).EnumerateArray())
                 {
-                    by[r.GetProperty("title").GetString() ?? ""] = r.GetProperty("slug").GetString() ?? "";
+                    if (r.GetProperty("slug").GetString() is { Length: > 0 } slug)
+                    {
+                        folders.Add(slug);
+                    }
                 }
             }
         }
@@ -78,7 +82,85 @@ public static class FabSync
             Log.Write("fab", $"plan {planFile}: {e.Message}");
         }
 
-        return by;
+        return folders;
+    }
+
+    /// <summary>The pack folders that are downloaded but not indexed yet, one per line, in a job's work folder: a run
+    /// that is stopped, or cut off by the app closing, leaves them there and the next run indexes them first.</summary>
+    public static string ToIndex(string work) => Path.Combine(work, "to-index.txt");
+
+    private static string MarkFile(string work) => Path.Combine(work, "downloading.json");
+
+    /// <summary>Before a download: notes in the job's work folder what the record of each expected pack holds now
+    /// (<paramref name="record"/> is the file a sync tool writes last in a pack's folder: pack.json, itch.json).
+    /// <see cref="Arrived"/> tells from it which packs came in, however the run ended.</summary>
+    public static void Mark(string work, string packs, string record, IEnumerable<string> folders)
+    {
+        var before = new JsonObject();
+        foreach (string f in folders)
+        {
+            before[f] = Stamp(Path.Combine(packs, f, record));
+        }
+
+        string file = MarkFile(work);
+        try
+        {
+            File.WriteAllText(file + ".part", new JsonObject { ["record"] = record, ["before"] = before }.ToJsonString());
+            File.Move(file + ".part", file, overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log.Write("fab", $"{file}: {e.Message}");
+        }
+    }
+
+    /// <summary>The packs of the last <see cref="Mark"/> that are in place: their record is there and is not what it
+    /// was. The tools' lines cannot tell this for the pack that was going when a run was stopped: it is in place
+    /// before the next line comes, and the next comparison would find it up to date and never index it. The packs go
+    /// on the waiting list and the mark goes, so a run cut off by the app closing is made up for by the next call.
+    /// Empty without a mark.</summary>
+    public static string[] Arrived(string work, string packs)
+    {
+        string file = MarkFile(work), waiting = ToIndex(work);
+        if (!File.Exists(file))
+        {
+            return [];
+        }
+
+        try
+        {
+            using JsonDocument d = JsonDocument.Parse(File.ReadAllBytes(file));
+            string record = d.RootElement.GetProperty("record").GetString() ?? "";
+            string[] here = [.. d.RootElement.GetProperty("before").EnumerateObject()
+                .Where(p => Stamp(Path.Combine(packs, p.Name, record)) is { Length: > 0 } now && now != p.Value.GetString()).Select(p => p.Name)];
+            string[] add = [.. here.Except(File.Exists(waiting) ? File.ReadAllLines(waiting).Select(l => l.Trim()) : [])];
+            if (add.Length > 0)
+            {
+                File.AppendAllLines(waiting, add);
+            }
+
+            File.Delete(file);
+            return here;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            Log.Write("fab", $"{file}: {e.Message}");
+            return [];
+        }
+    }
+
+    // what a file holds, to see later whether it was written again; empty when it is not there or cannot be read
+    private static string Stamp(string file)
+    {
+        try
+        {
+            using FileStream f = File.OpenRead(file);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(f));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return "";
+        }
     }
 
     /// <summary>After a download: the plan keeps only what is still missing (the packs in <paramref name="arrived"/>
@@ -263,8 +345,9 @@ public static class FabSync
 
 /// <summary>What a download run tells line by line: "DOWNLOAD &lt;title&gt;" when a pack starts, "FAIL &lt;title&gt;: &lt;why&gt;"
 /// when it could not be fetched, "SYNC DONE …" at the end. A pack is finished when the next one starts (or the run
-/// ends) without a FAIL in between; <paramref name="finished"/> hears of it at once.</summary>
-public sealed class DownloadLines(Action<string>? finished = null)
+/// ends) without a FAIL in between. The pack going when a run is cut off is in neither list, though it may be in place
+/// already: <see cref="FabSync.Arrived"/> tells that from the disk.</summary>
+public sealed class DownloadLines
 {
     private readonly object _gate = new();
     private string? _current;
@@ -307,7 +390,6 @@ public sealed class DownloadLines(Action<string>? finished = null)
         {
             _current = null;
             Finished.Add(c);
-            finished?.Invoke(c);
         }
     }
 }
@@ -344,6 +426,17 @@ public sealed class IndexLines
             }
         }
     }
+
+    /// <summary>The packs of <paramref name="asked"/> that a later run has to index again: the ones that failed and,
+    /// after a run that did not reach its end (<paramref name="early"/>), every one that is not done. A pack a whole
+    /// run passed over holds nothing the indexer reads: not asked for ever.</summary>
+    public string[] Again(IEnumerable<string> asked, bool early)
+    {
+        lock (_gate)
+        {
+            return [.. asked.Where(n => !Done.Contains(n) && (early || Failed.Contains(n)))];
+        }
+    }
 }
 
 /// <summary>The packs a sync or an index run could not finish, each with the reason.</summary>
@@ -371,7 +464,7 @@ public sealed class JobFailures : Window
 
         var head = new TextBlock
         {
-            Text = $"{rows.Count} {(rows.Count == 1 ? "pack was" : "packs were")} not finished. Starting the job again tries them again.",
+            Text = $"{rows.Count} {(rows.Count == 1 ? "pack was not finished. Starting the job again tries it" : "packs were not finished. Starting the job again tries them")} again, unless a line here says otherwise.",
             FontSize = 16, FontWeight = FontWeight.SemiBold, Foreground = Look.Theme.TextPrimary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(16),
         };
         Button close = Chrome.TextButton("Close", "Close this list.");

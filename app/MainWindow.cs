@@ -3014,9 +3014,15 @@ public sealed partial class MainWindow : Window
             }
 
             Idle();
-            Dictionary<string, string> folders = FabSync.PlanFolders(planFile);
-            // nothing to download, but a sync that was stopped left packs that are not indexed yet: go on with those
-            bool leftover = folders.Count == 0 && Lines(ToIndex(work)).Length > 0;
+            List<string> folders = FabSync.PlanFolders(planFile);
+            // nothing to download, but a sync that was stopped (or cut off by the app closing) left packs that are not
+            // indexed yet, or that failed to index: go on with those
+            string packs = _settings.Packs;
+            bool leftover = folders.Count == 0 && await Task.Run(() =>
+            {
+                FabSync.Arrived(work, packs);
+                return Lines(FabSync.ToIndex(work)).Length > 0;
+            });
             if (!leftover && !await SyncPreview.Ask(this, planFile, source))
             {
                 _status.Text = $"{source} sync: nothing downloaded";
@@ -3031,12 +3037,12 @@ public sealed partial class MainWindow : Window
             if (leftover)
             {
                 got = new Fetched();
-                await IndexWaitingAsync(got, work, itch ? "raw" : "unreal", Status);
+                await IndexWaitingAsync(got, work, itch ? "raw" : "unreal", Status, sync: true);
             }
             else
             {
                 got = await FetchAndIndexAsync(work, script, ["sync", "--packs", _settings.Packs, "--index", _settings.Index, "--download"], itch ? "raw" : "unreal", Status,
-                    report: true, folders);
+                    report: true, folders, itch ? "itch.json" : "pack.json");
             }
 
             // the plan keeps what is still missing, so the File menu goes on counting it
