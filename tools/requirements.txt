@@ -1,2 +1,2 @@
 legendary-gl==0.21.1
-requests
+requests==2.34.2
