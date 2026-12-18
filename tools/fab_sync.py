@@ -8,21 +8,29 @@
     fab_sync.py library <out.json>        every library entry, written as JSON
     fab_sync.py logout
     fab_sync.py sync --packs <packs dir> [--index <index dir>] [--plan <out.json>] [--download] [--changed <out.txt>]
-                     [--only <listing uid>...]
+                     [--failed <out.json>] [--only <listing uid>...] [--engine 5.4]
         compares the library with the packs on disk: new (no pack yet), updated (the seller shipped a new build of the
         same artifact), up to date. --download fetches the new and updated ones (Epic chunk manifests, every file SHA1-
-        checked) into <packs>/<slug>/unreal and writes the changed pack folders to --changed, for index_library --redo.
-        Needs legendary-gl and requests (tools/requirements.txt).
+        checked) into <packs>/<slug>/unreal and writes the changed pack folders to --changed, for index_library --redo,
+        and the packs that failed to --failed: a list of {"title", "slug", "error"}, empty when none did. An update
+        takes the old copy's place only when it is whole, and a pack that does not fit on the disk fails alone. The
+        exit code is 0 when the run went through, also with failed packs, and 3 when something else is writing to the
+        library. --engine takes, for a pack you do not have yet, the newest build that lists that Unreal version, else
+        the newest one for an older Unreal (which the newer one can open), else as without it: the build for the
+        newest Unreal. Needs legendary-gl and requests (tools/requirements.txt).
+    fab_sync.py --self-check              checks the above on a made-up library, without the network
 
 Tokens are kept with secret-tool (service asset-shelf, account epic); without it, in ~/.config/asset-shelf/epic.json
 readable only by you. The access token is refreshed with the refresh token when it has under ten minutes left.
 These are Epic's launcher endpoints: undocumented, used by the community launchers for years, and they may change.
 """
-import base64, collections, concurrent.futures as cf, datetime, hashlib, json, os, re, shutil, subprocess, sys, threading, time
+import base64, collections, concurrent.futures as cf, contextlib, datetime, hashlib, json, os, re, shutil, subprocess, sys, threading, time
 import urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
+import sync_safe
 from removed import without_removed
+from sync_safe import download_each, need_space, recover, swap_in, write_json, write_whole
 
 CLIENT_ID = '34a02cf8f4414e29b15921876da36f9a'      # launcherAppClient2: the public launcher client legendary uses
 CLIENT_SECRET = 'daafbccc737745039dffe53d94fc76cf'
@@ -31,6 +39,7 @@ LOGIN_URL = 'https://www.epicgames.com/id/login?redirectUrl=' + urllib.parse.quo
     f'https://www.epicgames.com/id/api/redirect?clientId={CLIENT_ID}&responseType=code')
 UA = 'UELauncher/11.0.1-14907503+++Portal+Release-Live Windows/10.0.19041.1.256.64bit'
 FILE = os.path.expanduser('~/.config/asset-shelf/epic.json')
+STAGE = os.path.expanduser('~/.cache/asset-shelf/staging')  # the chunks of the pack being downloaded
 
 
 def store(tokens):
@@ -64,7 +73,7 @@ def token_call(form):
         'Authorization': 'Basic ' + base64.b64encode(f'{CLIENT_ID}:{CLIENT_SECRET}'.encode()).decode(),
         'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA})
     try:
-        return json.load(urllib.request.urlopen(req, timeout=30))
+        return json.load(sync_safe.urlopen(req, timeout=30))  # a redirect to another host goes without the sign-in headers
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors='replace')
         try:
@@ -88,7 +97,7 @@ def session():
 
 def fab_get(url, token):
     req = urllib.request.Request(url, headers={'Authorization': f'bearer {token}', 'Accept': 'application/json', 'User-Agent': UA})
-    return json.load(urllib.request.urlopen(req, timeout=60))
+    return json.load(sync_safe.urlopen(req, timeout=60))
 
 
 def library(token, account):
@@ -110,7 +119,7 @@ def log(*a):
 def fab_post(url, token, body):
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={
         'Authorization': f'bearer {token}', 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': UA})
-    return json.load(urllib.request.urlopen(req, timeout=60))
+    return json.load(sync_safe.urlopen(req, timeout=60))
 
 
 def listing_of(entry):
@@ -126,13 +135,32 @@ def newest_artifact(entry):
     return max(pvs, key=key) if pvs else None
 
 
+def artifact_for(entry, engine=None):
+    """The build to take for a pack that is not on disk yet. Without an engine: the one for the newest Unreal. With
+    one, as (5, 4): the newest build that lists it; else the build for the newest Unreal older than it (Unreal opens
+    content saved by an older version, not by a newer one); else as without."""
+    if engine:
+        def versions(pv):  # 'UE_5.4' -> (5, 4); a name without two numbers in it says nothing
+            found = (tuple(int(x) for x in re.findall(r'\d+', e))[:2] for e in pv.get('engineVersions') or [])
+            return [v for v in found if len(v) == 2]
+        pvs = entry.get('projectVersions') or []
+        listed = [pv for pv in pvs if engine in versions(pv)]
+        if listed:
+            return max(listed, key=lambda pv: max(versions(pv)))
+        older = [pv for pv in pvs if any(v < engine for v in versions(pv))]
+        if older:
+            return max(older, key=lambda pv: max(v for v in versions(pv) if v < engine))
+    return newest_artifact(entry)
+
+
 def slug_for(entry, artifact):
     base = re.sub(r'[^A-Za-z0-9]+', '_', re.sub(r'\(.*?\)', '', entry.get('title') or 'pack')).strip('_')[:60]
     return f"{base}_{hashlib.sha1((artifact or entry['assetId']).encode()).hexdigest()[:6]}"
 
 
-def plan(entries, packs):
-    """Each library entry against the packs on disk (their pack.json: listing, app = artifact, build)."""
+def plan(entries, packs, engine=None):
+    """Each library entry against the packs on disk (their pack.json: listing, app = artifact, build). A new row's
+    "engines" are the Unreal versions its build covers."""
     local = {}
     for d in os.listdir(packs):
         pj = os.path.join(packs, d, 'pack.json')
@@ -150,11 +178,11 @@ def plan(entries, packs):
         lid = listing_of(e)
         have = local.get(lid)
         if not have:
-            pv = newest_artifact(e)
+            pv = artifact_for(e, engine)
             if pv:
                 out['new'].append({'title': e['title'], 'listing': lid, 'asset': e['assetId'], 'namespace': e['assetNamespace'],
                                    'artifact': pv['artifactId'], 'build': (pv.get('buildVersions') or [{}])[0].get('buildVersion'),
-                                   'slug': slug_for(e, pv['artifactId'])})
+                                   'slug': slug_for(e, pv['artifactId']), 'engines': pv.get('engineVersions') or []})
             continue
         slug, j = have
         same_art = next((pv for pv in e.get('projectVersions') or [] if pv['artifactId'] == j.get('app')), None)
@@ -184,7 +212,7 @@ def http_get(url):
 
 def download(item, packs, token, stage_root):
     """Fetch one artifact: manifest from Fab, chunks to a local staging folder, files assembled and SHA1-checked into
-    <packs>/<slug>/unreal.new, then swapped in. The pack's pack.json and unreal.manifest are written last."""
+    <packs>/<slug>/unreal.new, then swapped in (install). The pack's pack.json and unreal.manifest are written last."""
     from legendary.models.chunk import Chunk
     from legendary.models.manifest import Manifest
     info = fab_post(f"https://www.fab.com/e/artifacts/{item['artifact']}/manifest", token,
@@ -206,8 +234,9 @@ def download(item, packs, token, stage_root):
     need = {p.guid_num for fm in m.file_manifest_list.elements for p in fm.chunk_parts}
     chunks = [c for c in m.chunk_data_list.elements if c.guid_num in need]
     size = sum(fm.file_size for fm in m.file_manifest_list.elements)
-    if shutil.disk_usage(stage_root).free < size * 1.1 + 5e9:
-        raise RuntimeError(f'not enough space in {stage_root} for the chunks (~{size * 1.1 / 1e9:.0f} GB)')
+    # before anything is fetched: the chunks in the staging folder and the files in the library (an update's old copy
+    # stays until the new one is in, so the new one needs its whole size)
+    need_space([(stage_root, size * 1.1), (packs, size)], item['title'])
     cdir = os.path.join(stage_root, item['slug'])
     os.makedirs(cdir, exist_ok=True)
     log(f"  {item['title']}: {size / 1e9:.2f} GB, {len(m.file_manifest_list.elements)} files, {len(chunks)} chunks")
@@ -236,11 +265,22 @@ def download(item, packs, token, stage_root):
                 log(f'  {i}/{len(chunks)} chunks, {got / 1e6 / max(1, time.time() - t0):.1f} MB/s')
     root = os.path.join(packs, item['slug'])
     fresh = os.path.join(root, 'unreal.new')
+    if os.path.lexists(fresh):
+        shutil.rmtree(fresh)  # left by a run that was cut off: the new copy holds this build's files and nothing else
     cache = collections.OrderedDict()
+
+    def drop(nums):  # a damaged chunk left in the staging folder would fail this pack at every later run as well
+        for num in nums:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(cdir, f'{num:032x}.chunk'))
 
     def chunk(num):
         if num not in cache:
-            cache[num] = Chunk.read_buffer(open(os.path.join(cdir, f'{num:032x}.chunk'), 'rb').read()).data
+            try:
+                cache[num] = Chunk.read_buffer(open(os.path.join(cdir, f'{num:032x}.chunk'), 'rb').read()).data
+            except Exception:
+                drop([num])
+                raise
             if len(cache) > 48:  # decompressed chunks are ~1 MB: assembly holds ~50 MB at most
                 cache.popitem(last=False)
         cache.move_to_end(num)
@@ -258,16 +298,21 @@ def download(item, packs, token, stage_root):
                 f.write(piece)
                 h.update(piece)
         if fm.sha_hash and any(fm.sha_hash) and h.digest() != fm.sha_hash:
+            drop(p.guid_num for p in fm.chunk_parts)
             raise RuntimeError(f'{fm.filename} failed its SHA1 check')
-    old = os.path.join(root, 'unreal')
-    if os.path.isdir(old):
-        shutil.rmtree(old)
-    os.rename(fresh, old)
-    open(os.path.join(root, 'unreal.manifest'), 'wb').write(raw)
-    json.dump({'listing': item['listing'], 'title': item['title'], 'app': item['artifact'], 'build': m.meta.build_version,
-               'bytes': size, 'files': len(m.file_manifest_list.elements)}, open(os.path.join(root, 'pack.json'), 'w'), indent=1)
-    shutil.rmtree(cdir)
+    install(root, fresh, raw, {'listing': item['listing'], 'title': item['title'], 'app': item['artifact'], 'build': m.meta.build_version,
+                               'bytes': size, 'files': len(m.file_manifest_list.elements)})
+    shutil.rmtree(cdir, ignore_errors=True)  # the pack is in: chunks that stay behind do not make it a failed one
     log(f"  {item['title']}: done in {time.time() - t0:.0f}s")
+
+
+def install(root, fresh, raw, pack):
+    """The new copy, complete and checked, becomes the pack: the old unreal folder is moved aside, the new one moved
+    in, and only then the old one deleted, so a failure on the way leaves a whole pack. Then the manifest it came
+    from and pack.json, each written whole; pack.json last, so a pack whose pack.json names a build has that build."""
+    swap_in(fresh, os.path.join(root, 'unreal'), log=log)
+    write_whole(os.path.join(root, 'unreal.manifest'), raw)
+    write_json(os.path.join(root, 'pack.json'), pack)
 
 
 def store_page(item, index_root):
@@ -297,11 +342,11 @@ def store_page(item, index_root):
     gallery = [g for i, m in enumerate((listing.get('medias') or [])[:12])
                if (im := pick(m.get('images'), 1280)) and (g := save(im['url'], f'gallery/{i + 1:02d}.jpg'))]
     text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', listing.get('description') or '')).strip()[:900]
-    json.dump({'title': item['title'], 'seller': (listing.get('user') or {}).get('sellerName', ''),
-               'category': ((listing.get('category') or {}).get('path') or ''), 'tags': [t.get('name') for t in listing.get('tags') or [] if t.get('name')],
-               'licence': '', 'url': f"https://www.fab.com/listings/{item['listing']}", 'acquired': '', 'description': text,
-               'cover': save(cover['url'], 'cover.jpg') if cover else None, 'gallery': gallery},
-              open(os.path.join(d, 'pack.json'), 'w'), indent=1)
+    write_json(os.path.join(d, 'pack.json'), {
+        'title': item['title'], 'seller': (listing.get('user') or {}).get('sellerName', ''),
+        'category': ((listing.get('category') or {}).get('path') or ''), 'tags': [t.get('name') for t in listing.get('tags') or [] if t.get('name')],
+        'licence': '', 'url': f"https://www.fab.com/listings/{item['listing']}", 'acquired': '', 'description': text,
+        'cover': save(cover['url'], 'cover.jpg') if cover else None, 'gallery': gallery})
 
 
 def sync(args):
@@ -310,44 +355,234 @@ def sync(args):
     packs = opt('--packs')
     if not packs:
         sys.exit('sync needs --packs <packs dir>')
+    engine = opt('--engine')
+    if engine is not None:
+        if not re.fullmatch(r'\d+\.\d+', engine):
+            sys.exit('--engine takes an Unreal version such as 5.4')
+        engine = tuple(int(x) for x in engine.split('.'))
+    downloading, failed_to = '--download' in args, opt('--failed')
+    if downloading and failed_to and os.path.exists(failed_to):
+        os.remove(failed_to)  # an earlier run's report is not this run's, should this one stop before it writes its own
     token, account, name = session()
     log(f'signed in as {name}; reading the library')
-    p = without_removed(plan(library(token, account), packs), packs, log)
+    p = without_removed(plan(library(token, account), packs, engine), packs, log)
     only = {a for i, a in enumerate(args) if i and args[i - 1] == '--only'}
     if only:
         p = {k: [r for r in v if r['listing'] in only] for k, v in p.items()}
     log(f"{len(p['new'])} new, {len(p['updated'])} updated, {len(p['same'])} up to date, "
         f"{len(p['newer_engine'])} with a build for a newer engine")
     for r in p['new'][:20]:
-        log(f"  new: {r['title']}")
+        log(f"  new: {r['title']}" + (f" ({', '.join(r['engines']) or 'no Unreal version given'})" if engine else ''))
     for r in p['updated'][:20]:
         log(f"  updated: {r['title']} ({r.get('had')} -> {r.get('build')})")
     if opt('--plan'):
-        json.dump(p, open(opt('--plan'), 'w'), indent=1)
-    if '--download' not in args:
+        write_json(opt('--plan'), p)
+    if not downloading:
         return
-    stage = os.path.expanduser('~/.cache/asset-shelf/staging')
-    os.makedirs(stage, exist_ok=True)
-    changed, failed = [], []
-    for item in p['new'] + p['updated']:
-        log(f"DOWNLOAD {item['title']}")
+    os.makedirs(STAGE, exist_ok=True)
+
+    def one(item):
+        root = os.path.join(packs, item['slug'])
+        recover(os.path.join(root, 'unreal'))  # an earlier run cut off in the middle of its swap
         try:
-            download(item, packs, session()[0], stage)
-            changed.append(item['slug'])
-            if opt('--index'):
+            download(item, packs, session()[0], STAGE)
+        except BaseException:
+            shutil.rmtree(os.path.join(root, 'unreal.new'), ignore_errors=True)
+            with contextlib.suppress(OSError):
+                os.rmdir(root)  # only when empty: a new pack that did not arrive leaves no folder in the library
+            raise
+        if opt('--index'):
+            try:
                 store_page(item, opt('--index'))
-        except Exception as e:  # one pack failing does not stop the others
-            log(f"FAIL {item['title']}: {e}")
-            failed.append(item['title'])
-            shutil.rmtree(os.path.join(packs, item['slug'], 'unreal.new'), ignore_errors=True)
+            except Exception as e:  # the pack itself is in, and is indexed
+                log(f"  no store page for {item['title']}: {e}")
+
+    def tidy():  # in the packs that need nothing now: an old copy an earlier run could not delete, or did not put back
+        for r in p['same']:
+            with contextlib.suppress(OSError):
+                recover(os.path.join(packs, r['slug'], 'unreal'))
+    changed, failed = download_each(p['new'] + p['updated'], packs, 'Fab sync', one, log, tidy)
     if opt('--changed'):
         open(opt('--changed'), 'w').write(''.join(c + '\n' for c in changed))
+    if failed_to:
+        write_json(failed_to, failed)
     log(f'SYNC DONE {len(changed)} downloaded, {len(failed)} failed')
+
+
+def _check():
+    """A made-up library and a made-up Fab: the plan and the download run as they do for real, except for what
+    fetches (the sign-in, the library, the manifest and the chunks) and for legendary's two readers."""
+    import io, types
+    from sync_safe import SPACE_MARGIN, failing, other_writer, patched, scratch
+    me = sys.modules[__name__]
+
+    def entry(title, lid, builds):
+        versions = [{'artifactId': a, 'engineVersions': ev, 'buildVersions': [{'buildVersion': b}]} for a, ev, b in builds]
+        return {'title': title, 'url': f'https://www.fab.com/listings/{lid * 8}-{lid * 4}-{lid * 4}-{lid * 4}-{lid * 12}', 'assetId': 'asset-' + title,
+                'assetNamespace': 'ns', 'projectVersions': versions}
+
+    # which build --engine takes
+    e = entry('Alpha', '1', [('r427', ['UE_4.27'], 'b1'), ('r53', ['UE_5.2', 'UE_5.3', 'UE_5.4'], 'b1'), ('r54', ['UE_5.4', 'UE_5.5'], 'b1'),
+                             ('r59', ['UE_5.9'], 'b1'), ('r510', ['UE_5.10'], 'b1')])
+    took = {v: artifact_for(e, v)['artifactId'] for v in (None, (5, 4), (5, 5), (5, 3), (5, 10), (5, 8), (5, 1), (5, 0), (4, 27), (4, 26), (6, 0))}
+    assert took == {None: 'r510',                      # as before: the newest Unreal (5.10 is newer than 5.9)
+                    (5, 4): 'r54', (5, 5): 'r54',      # the newest build that lists it
+                    (5, 3): 'r53', (5, 10): 'r510', (4, 27): 'r427',
+                    (5, 8): 'r54', (6, 0): 'r510',     # none lists it: the newest build for an older Unreal
+                    (5, 1): 'r427', (5, 0): 'r427',
+                    (4, 26): 'r510'}, took             # nothing older either: as before
+    assert artifact_for(entry('Bare', '9', [('x', [], 'b1'), ('y', None, 'b1')]), (5, 4))['artifactId'] == 'x'
+    assert artifact_for(entry('Odd', '9', [('x', ['UE_5'], 'b1'), ('y', ['later'], 'b1'), ('z', ['UE_5.6'], 'b1')]), (5, 4))['artifactId'] == 'z'
+    assert artifact_for(entry('None', '9', []), (5, 4)) is None
+
+    # a made-up Fab: artifact -> its build and files; one chunk a file
+    fab = {'r54': ('b1', {'Content/Alpha/a.uasset': b'alpha one'}), 'r510': ('b1', {'Content/Alpha/a.uasset': b'alpha for 5.10'}),
+           't1': ('b1', {'Content/Beta/t.uasset': b'beta'})}
+    broken, fetched, said = {}, [], []
+
+    def manifest_of(raw):
+        art, (build, files) = raw[1:].decode(), fab[raw[1:].decode()]
+        ns = types.SimpleNamespace
+        return ns(meta=ns(build_version=build),
+                  file_manifest_list=ns(elements=[ns(filename=f, file_size=len(b), sha_hash=hashlib.sha1(b).digest(),
+                                                     chunk_parts=[ns(guid_num=n, offset=0, size=len(b))]) for n, (f, b) in enumerate(files.items(), 1)]),
+                  chunk_data_list=ns(elements=[ns(guid_num=n, guid_str=f'{art}-{n}', path=f'{n}.chunk') for n in range(1, len(files) + 1)]))
+
+    def post(url, token, body):
+        art = url.split('/')[-2]
+        return {'downloadInfo': [{'manifestHash': hashlib.sha1(b'M' + art.encode()).hexdigest(),
+                                  'distributionPoints': [{'manifestUrl': f'https://cdn.example/{art}/manifest?signature=1'}]}]}
+
+    def get(url):
+        art, name = url.split('?')[0].split('/')[-2:]
+        if name == 'manifest':
+            return types.SimpleNamespace(ok=True, content=b'M' + art.encode())
+        fetched.append(url)
+        data = list(fab[art][1].values())[int(name.split('.')[0]) - 1]
+        return types.SimpleNamespace(ok=True, content=broken[art] if art in broken else data)
+
+    def read_chunk(b):
+        if b == b'unreadable':
+            raise ValueError('not a chunk')
+        return types.SimpleNamespace(data=b)
+
+    readers = {'legendary.models.manifest': {'Manifest': types.SimpleNamespace(read_all=manifest_of)},
+               'legendary.models.chunk': {'Chunk': types.SimpleNamespace(read_buffer=read_chunk)}}
+    real = {name: sys.modules.get(name) for name in readers}
+    for name, what in readers.items():
+        sys.modules[name] = types.ModuleType(name)
+        vars(sys.modules[name]).update(what)
+    try:
+        with scratch('fab-sync-check') as d:
+            packs, index, stage = (os.path.join(d, n) for n in ('packs', 'index', 'staging'))
+            os.makedirs(packs)
+            report, changed_to, plan_to = (os.path.join(d, n) for n in ('failed.json', 'changed.txt', 'plan.json'))
+            entries = [entry('Alpha', '1', [('r54', ['UE_5.4', 'UE_5.5'], 'b1'), ('r510', ['UE_5.10'], 'b1')]), entry('Beta', '2', [('t1', ['UE_5.4'], 'b1')])]
+
+            def run(*more):
+                """sync --download on the made-up library -> (the failure report, the changed folders)"""
+                del fetched[:], said[:]
+                sync(['--packs', packs, '--index', index, '--download', '--failed', report, '--changed', changed_to, *more])
+                return json.load(open(report)), open(changed_to).read().split()
+
+            def no_page(item, index_root):
+                raise RuntimeError('the store did not answer')
+
+            with patched(me, session=lambda: ('token', 'account', 'someone'), library=lambda token, account: entries, fab_post=post, http_get=get,
+                         STAGE=stage, log=lambda *a: said.append(' '.join(map(str, a))), store_page=no_page):
+                # the plan says which Unreal versions a new pack's build covers; without --engine it is the newest build
+                sync(['--packs', packs, '--plan', plan_to])
+                rows = json.load(open(plan_to))['new']
+                assert [(r['artifact'], r['engines']) for r in rows] == [('r510', ['UE_5.10']), ('t1', ['UE_5.4'])], rows
+                sync(['--packs', packs, '--plan', plan_to, '--engine', '5.4'])
+                rows = json.load(open(plan_to))['new']
+                assert [(r['artifact'], r['engines']) for r in rows] == [('r54', ['UE_5.4', 'UE_5.5']), ('t1', ['UE_5.4'])], rows
+                assert any('new: Alpha (UE_5.4, UE_5.5)' in l for l in said), said
+                assert not os.path.exists(os.path.join(packs, '.shelf-lock')) and os.listdir(packs) == []  # a plan writes nothing
+                alpha, beta = (os.path.join(packs, r['slug']) for r in rows)
+
+                def state(pack=alpha):
+                    """What the pack is now: its build, its file, and what else lies in its folder."""
+                    f = glob_one(os.path.join(pack, 'unreal'))
+                    return json.load(open(os.path.join(pack, 'pack.json')))['build'], open(f, 'rb').read() if f else None, sorted(os.listdir(pack))
+                whole = ['pack.json', 'unreal', 'unreal.manifest']
+
+                # two new packs, one of them damaged on the way: it fails alone, is reported, and leaves nothing behind
+                broken['t1'] = b'damaged'
+                failed, changed = run('--engine', '5.4')
+                assert failed == [{'title': 'Beta', 'slug': os.path.basename(beta), 'error': 'Content/Beta/t.uasset failed its SHA1 check'}], failed
+                assert changed == [os.path.basename(alpha)] and os.listdir(packs) == [os.path.basename(alpha)]
+                assert state() == ('b1', b'alpha one', whole) and open(os.path.join(alpha, 'unreal.manifest'), 'rb').read() == b'Mr54'
+                assert json.load(open(os.path.join(alpha, 'pack.json')))['app'] == 'r54'
+                assert any('no store page for Alpha' in l for l in said)  # the pack is in all the same
+                broken.clear()
+                entries.pop()  # Beta is not in the library any more
+
+                # the seller ships a new build of Alpha. It does not fit: refused before a single chunk is fetched
+                fab['r54'] = ('b2', {'Content/Alpha/a.uasset': b'alpha two, longer'})
+                entries[0]['projectVersions'][0]['buildVersions'][0]['buildVersion'] = 'b2'
+                with patched(sync_safe, free=lambda folder: SPACE_MARGIN + 10):
+                    failed, changed = run()
+                assert len(failed) == 1 and failed[0]['error'].startswith('not enough space for Alpha'), failed
+                assert changed == [] and fetched == [] and state() == ('b1', b'alpha one', whole)
+                # damaged on the way, in two manners; the damaged chunk is not kept for the next try
+                for damage, word in ((b'damaged', 'failed its SHA1 check'), (b'unreadable', 'not a chunk')):
+                    broken['r54'] = damage
+                    failed, changed = run()
+                    assert word in failed[0]['error'] and changed == [] and state() == ('b1', b'alpha one', whole), failed
+                    assert len(fetched) == 1 and os.listdir(os.path.join(stage, os.path.basename(alpha))) == []
+                broken.clear()
+                # the swap fails: moving the old copy aside, then moving the new one in
+                for step in ('aside', 'in'):
+                    with failing(step):
+                        failed, changed = run()
+                    assert step in failed[0]['error'] and changed == [] and state() == ('b1', b'alpha one', whole), (step, failed, state())
+                # the old copy could not even be put back (or the run was killed there): the next run does that first,
+                # also when its own download then comes to nothing
+                with failing('back'):
+                    failed, changed = run()
+                assert len(failed) == 1 and state() == ('b1', None, ['pack.json', 'unreal.manifest', 'unreal.swap-old'])
+                with patched(sync_safe, free=lambda folder: 0):
+                    failed, changed = run()
+                assert len(failed) == 1 and state() == ('b1', b'alpha one', whole)
+                # the old copy cannot be deleted: the new one is in, which is not a failure; the next run deletes it
+                with failing('delete'):
+                    failed, changed = run()
+                assert failed == [] and changed == [os.path.basename(alpha)]
+                assert state() == ('b2', b'alpha two, longer', ['pack.json', 'unreal', 'unreal.manifest', 'unreal.swap-old'])
+                failed, changed = run()
+                assert failed == [] and changed == [] and state() == ('b2', b'alpha two, longer', whole)
+                assert open(os.path.join(alpha, 'unreal.manifest'), 'rb').read() == b'Mr54'
+                assert not os.path.exists(os.path.join(stage, os.path.basename(alpha)))  # its chunks are gone once it is in
+
+                # someone else is writing to the library: exit code 3, and no report that could be taken for this run's
+                other_writer(packs)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    try:
+                        run()
+                        raise AssertionError('two writers')
+                    except SystemExit as stop:
+                        assert stop.code == 3 and 'the library is in use' in out.getvalue() and not os.path.exists(report)
+    finally:
+        for name, module in real.items():
+            if module is None:
+                del sys.modules[name]
+            else:
+                sys.modules[name] = module
+    print('fab_sync.py: ok')
+
+
+def glob_one(folder):
+    """For the self-check: the one file under a folder, or None."""
+    found = [os.path.join(r, f) for r, _, fs in os.walk(folder) for f in fs]
+    return found[0] if len(found) == 1 else None
 
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
-    if cmd == 'login-url':
+    if cmd == '--self-check':
+        _check()
+    elif cmd == 'login-url':
         print(LOGIN_URL)
     elif cmd == 'login' and len(sys.argv) > 2:
         code = (sys.stdin.read() if sys.argv[2] == '-' else sys.argv[2]).strip()
