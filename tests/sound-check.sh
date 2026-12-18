@@ -3,6 +3,8 @@
 # tone, white noise, a slow swell; 16-bit, 24-bit stereo, float) measured by ShelfIndex sounds --measure.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+for p in dotnet python3; do command -v "$p" >/dev/null || { echo "skipped: $p is not installed"; exit 0; }; done
+[[ -f "$root/third_party/CUE4Parse/CUE4Parse/CUE4Parse.csproj" ]] || { echo "skipped: ShelfIndex cannot be built, third_party/CUE4Parse is not checked out (git submodule update --init)"; exit 0; }
 s="${HOME}/.cache/asset-shelf/scratch/sound-check"
 rm -rf "${s:?}"; mkdir -p "$s"
 dotnet build "$root/tools/ShelfIndex" -c Release -v q -nologo >/dev/null
