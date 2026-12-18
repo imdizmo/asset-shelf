@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The check of "shelf mcp" and "shelf licences": a made-up library with a clean pack, a pack whose scan found something
-# that runs by itself and a pack nobody scanned. The server is spoken to as a client would (initialize, ping,
-# tools/list, tools/call) over its stdin and stdout: find answers, pull keeps the command's safety gate and takes
-# --force only from the caller's own "force", nothing but protocol messages reaches stdout, and a call that is running
-# when the client cancels it or goes away is stopped with everything it started, and a pull stopped half-way leaves no
-# cut-off file behind. Then the licences file for a made-up project list, also through the server: a credit line comes
-# only from the pack the line names, and a search for lists that was cut short says so.
+# that runs by itself, a pack nobody scanned and one whose scan could not see all of it. The server is spoken to as a
+# client would (initialize, ping, tools/list, tools/call) over its stdin and stdout: find answers, pull keeps the
+# command's safety gate and takes --force only from the caller's own "force", nothing but protocol messages reaches
+# stdout, a call that is running when the client cancels it or goes away is stopped with everything it started, and a
+# pull stopped half-way leaves no cut-off file behind. Then the licences file for a made-up project list, also through
+# the server: a credit line comes only from the pack the line names, and a search for lists that was cut short says so.
 # (The server ends when its stdin closes, as MCP has it, so "printf ... | shelf mcp" gets no answers: keep stdin open.)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,8 +26,10 @@ pack Traps_def456 "Spring Traps" trap_small
 pack Loose_ghi789 "Loose Barrels" barrel_old
 pack Barrels_jkl012 "Loose Barrels" barrel_new    # a second pack of the same title
 pack Slow_mno345 "Slow Lanterns" lantern
+pack Half_pqr678 "Half Seen Fences" fence_low    # its scan could not list one of its folders
 echo '{"level":"ok","findings":[]}' > "$s/lib/index/Crates_abc123/safety.json"
 echo '{"level":"ok","findings":[]}' > "$s/lib/index/Slow_mno345/safety.json"
+echo '{"level":"review","complete":false,"findings":[{"level":"review","rule":"Folder that could not be read","path":"raw/fbx/more","detail":""}]}' > "$s/lib/index/Half_pqr678/safety.json"
 echo '{"version":1,"source":{"site":"Example","url":"https://example.com/traps","creator":"A Trapper"},"licence":{"name":"CC-BY 4.0","copies":[],"credit":"Traps by A Trapper","conditions":["credit-required"]},"acquired":{"how":"free download","date":"2026-11-02"},"receipts":[]}' > "$s/lib/index/Traps_def456/provenance.json"
 echo '{"level":"danger","findings":[{"level":"danger","rule":"Program","path":"raw/setup.sh","detail":""}]}' > "$s/lib/index/Traps_def456/safety.json"
 mkdir -p "$s/lib/index/Crates_abc123/provenance"
@@ -153,7 +155,7 @@ try:
     assert call("search", {"query": "nothinglikethis"})["structuredContent"] == {"assets": []}
     assert call("show", {"id": crate})["structuredContent"]["credit"] == "Crates by Someone"
     assert call("show", {"id": "Traps_def456"})["structuredContent"]["safety"] == "danger"
-    assert {x["id"] for x in call("packs", {})["structuredContent"]["packs"]} == {"Crates_abc123", "Traps_def456", "Loose_ghi789", "Barrels_jkl012", "Slow_mno345"}
+    assert {x["id"] for x in call("packs", {})["structuredContent"]["packs"]} == {"Crates_abc123", "Traps_def456", "Loose_ghi789", "Barrels_jkl012", "Slow_mno345", "Half_pqr678"}
     assert any(v["key"] == "props" for v in call("views", {})["structuredContent"]["views"])
     ok("search, show, packs, views")
 
@@ -188,6 +190,23 @@ try:
     assert not r.get("isError") and len(r["structuredContent"]["pulled"]) == 2 and os.path.isfile(f"{s}/out-forced/Traps_def456/fbx/trap_small/trap_small.fbx"), r
     ok("force: true pulls them")
 
+    # a pack whose scan could not see all of it is half unscanned: show says so, and pull refuses it like the others
+    half = "Half_pqr678/fbx/fence_low/fence_low.fbx"
+    assert call("show", {"id": "Half_pqr678"})["structuredContent"]["safety"] == "review (incomplete)"
+    r = call("pull", {"ids": [half], "to": out, "format": "raw"})
+    assert r["isError"] and "not checked for code all the way" in r["content"][0]["text"] and not os.path.exists(f"{out}/Half_pqr678"), r
+    r = call("pull", {"ids": [half], "to": f"{s}/out-forced", "format": "raw", "force": True})
+    assert not r.get("isError") and os.path.isfile(f"{s}/out-forced/Half_pqr678/fbx/fence_low/fence_low.fbx"), r
+    ok("a pack whose scan could not see all of it: show says incomplete, pull refuses it, force: true pulls it")
+    # what such a scan did find is not lost with its verdict: a program beside the folder it could not read
+    with open(f"{s}/lib/index/Half_pqr678/safety.json", "w") as f:
+        f.write('{"level":"danger","complete":false,"findings":[{"level":"danger","rule":"Executable or library","path":"raw/setup.exe","detail":""}]}')
+    assert call("show", {"id": "Half_pqr678"})["structuredContent"]["safety"] == "danger (incomplete)"
+    r = call("pull", {"ids": [half], "to": out, "format": "raw"})
+    said = r["content"][0]["text"]
+    assert r["isError"] and "can run code (Executable or library: raw/setup.exe)" in said and "could not read all of the pack" in said and not os.path.exists(f"{out}/Half_pqr678"), r
+    ok("a program found by such a scan: show says danger (incomplete), and the refusal names it")
+
     r = call("licences", {"project": f"{s}/game"})
     d = r["structuredContent"]
     assert [x["title"] for x in d["packs"]][1:] == ["Loose Barrels", "River Rocks", "Spring Traps", "Wooden Crates", "Wooden Crates"] and d["markdown"].startswith("# Third-party licences"), r
@@ -203,8 +222,11 @@ try:
     pipe = os.open(picture, os.O_RDWR); os.write(pipe, b"the first part of a pict")
     n += 1
     send({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": "pull", "arguments": {"ids": [slow_id], "to": f"{s}/out-slow", "format": "raw"}}})
+    def parts():  # the copy's temporary files: "<file>.<random>.part" beside the file
+        folder = os.path.dirname(there)
+        return [f for f in os.listdir(folder) if f.endswith(".part")] if os.path.isdir(folder) else []
     for _ in range(600):
-        if os.path.exists(there) or os.path.exists(there + ".part"):
+        if os.path.exists(there) or parts():
             break
         time.sleep(0.1)
     else:
@@ -212,11 +234,12 @@ try:
     send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": n}})
     call("views", {})  # answers only once the stopped pull is gone: one command at a time
     assert not os.path.exists(there), "a pull stopped half-way left a cut-off file under the real name"
+    assert all(f.startswith("wood.png.") for f in parts()), parts()
     os.close(pipe); os.remove(picture)
     open(picture, "w").write("the whole picture\n")
     r = call("pull", {"ids": [slow_id], "to": f"{s}/out-slow", "format": "raw"})
     assert not r.get("isError") and there in r["structuredContent"]["pulled"][0]["files"], r
-    assert open(there).read() == "the whole picture\n" and not os.path.exists(there + ".part"), os.listdir(os.path.dirname(there))
+    assert open(there).read() == "the whole picture\n" and not parts(), os.listdir(os.path.dirname(there))
     assert open(f"{s}/out-slow/AssetShelf.provenance.jsonl").read().count("\n") == 1
     ok("a pull stopped half-way leaves no cut-off file, and the next pull copies it whole")
 
@@ -312,6 +335,16 @@ has "- Source: javascript:alert(1)" "a page that is not https is not a link"
 grep -q "1 line of the list could not be read" "$s/licences.stderr" && ok "licences: a broken line is counted, on stderr" || bad "licences: a broken line is counted"
 shelf licences --project "$s/game" --out "$s/game/THIRD-PARTY.md" >/dev/null 2>&1 && [[ "$(cat "$s/game/THIRD-PARTY.md")" == "$md" ]] && ok "licences: --out writes the same text" || bad "licences: --out"
 shelf licences --project "$s/game" --out "$s/game/THIRD-PARTY.md" >/dev/null 2>&1 && ok "licences: --out replaces its own file" || bad "licences: --out replaces its own file"
+# never through a link: one lying under the name the temporary file once had ("<out>.part") is left alone with what
+# it points at, and a link where the file itself goes is refused
+echo keep > "$s/victim"; ln -s "$s/victim" "$s/game/CREDITS.md.part"
+shelf licences --project "$s/game" --out "$s/game/CREDITS.md" >/dev/null 2>&1 && [[ $(cat "$s/victim") == keep && -L "$s/game/CREDITS.md.part" && ! -L "$s/game/CREDITS.md" && "$(cat "$s/game/CREDITS.md")" == "$md" ]] \
+  && ok "licences: --out does not write through a link named like a temporary file" || bad "licences: --out wrote through a link: the file it points at holds $(head -c 60 "$s/victim")"
+[[ -z $(find "$s/game" -maxdepth 1 -name '*.part' ! -type l) ]] && ok "licences: --out leaves no temporary file" || bad "licences: --out left $(find "$s/game" -maxdepth 1 -name '*.part' ! -type l)"
+cp "$s/game/CREDITS.md" "$s/ours.md"; echo "<!-- changed -->" >> "$s/ours.md"; ln -s "$s/ours.md" "$s/game/LINKED.md"; was=$(cat "$s/ours.md")
+said=$(shelf licences --project "$s/game" --out "$s/game/LINKED.md" 2>&1 >/dev/null) && bad "licences: --out wrote where a link is" || true
+[[ $said == *"is a link"* && -L "$s/game/LINKED.md" && $(cat "$s/ours.md") == "$was" ]] && ok "licences: --out refuses a link where the file goes" || bad "licences: --out and a link where the file goes: $said"
+rm "$s/game/CREDITS.md" "$s/game/CREDITS.md.part" "$s/game/LINKED.md"
 echo "# My game" > "$s/game/README.md"
 ! shelf licences --project "$s/game" --out "$s/game/README.md" >/dev/null 2>&1 && [[ "$(cat "$s/game/README.md")" == "# My game" ]] && ok "licences: --out never replaces a file it did not write" || bad "licences: --out replaced a file it did not write"
 ! shelf licences --project "$s/out-cli-none" >/dev/null 2>&1 && ok "licences: a folder with no list is an error" || bad "licences: a folder with no list is an error"

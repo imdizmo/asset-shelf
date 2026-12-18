@@ -117,8 +117,7 @@ public static class Licences
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(outFile)!);
-            await File.WriteAllTextAsync(outFile + ".part", markdown, new UTF8Encoding(false));
-            File.Move(outFile + ".part", outFile, true);
+            await Cli.WriteNew(outFile, markdown);  // never through a link, at the file or under its temporary name
         }
 
         if (args.Contains("--json"))

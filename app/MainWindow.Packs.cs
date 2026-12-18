@@ -20,7 +20,8 @@ public sealed partial class MainWindow
     private static readonly string[] PackArchives = [".zip", ".7z", ".rar"];
     private bool _packDropWired;
 
-    /// <summary>Called when a library is in use: who may change it gets the pack actions that write into it.</summary>
+    /// <summary>Called when a library is in use: who may change it gets the pack actions that write into it, and
+    /// what a sync that was cut off left undone to its packs is made up for.</summary>
     private void UsePackActions()
     {
         foreach (MenuItem mi in ((MenuFlyout)_fileMenu.Flyout!).Items.OfType<MenuItem>().Where(m => m.Header is AddPackEntry or AddInboxEntry))
@@ -51,6 +52,8 @@ public sealed partial class MainWindow
                 }
             });
         }
+
+        _ = AfterCutOffAsync();  // in MainWindow.Jobs.cs
     }
 
     private static string PackLine(string line) => line.Length > 9 && line[2] == ':' ? line[9..] : line;  // without the tools' HH:MM:SS
@@ -104,7 +107,8 @@ public sealed partial class MainWindow
                 ShowDetails(item);
             }
 
-            _status.Text = exit != 0 || Safety.Of(p) is not { } found ? $"{p.Title} could not be checked (see the debug log): it shows as not checked"
+            _status.Text = exit != 0 || Safety.Seen(p) is not { } found ? $"{p.Title} could not be checked (see the debug log): it shows as not checked"
+                : Safety.Unfinished(p) ? $"{p.Title}: the scan could not read all of the pack, so it still shows as not checked{(found.Findings.Count > 0 ? "; what it did find is on its page" : "")}"
                 : found.Level == "ok" ? $"{p.Title}: checked, nothing in it runs code"
                 : $"{p.Title}: checked, {found.Findings.Count} {(found.Findings.Count == 1 ? "thing" : "things")} to look at (on its page)";
         }
@@ -122,13 +126,14 @@ public sealed partial class MainWindow
     /// downloaded from; what it finds stays on the pack's page.</summary>
     private async Task VerifyPackAsync(Pack p)
     {
-        if (_syncing)
+        // a job like a sync or an index run: it reads every file of the pack, which takes long on a network share,
+        // so it has the Stop control and ends with the app. It only reads, so the library is not held.
+        if (!await BeginJobAsync(null))
         {
             _status.Text = "A sync or an index run is going: verify the pack when it is done.";
             return;
         }
 
-        _syncing = true;
         try
         {
             if (!await FabSync.ReadyAsync(this, _settings, l => Dispatcher.UIThread.Post(() => _status.Text = $"Verify: {l}")))
@@ -138,20 +143,18 @@ public sealed partial class MainWindow
 
             Busy(null);
             _status.Text = $"Verifying {p.Title}: reading every file…";
-            var output = new List<string>();
+            List<string> output;
             int exit;
             using (Log.Time("library", $"verify {p.Id}"))
             {
-                exit = await FabSync.RunAsync(_settings, "verify_pack.py", [p.FilesDir], l =>
-                {
-                    lock (output)
-                    {
-                        if (output.Count < PackVerify.MaxLines)
-                        {
-                            output.Add(l);
-                        }
-                    }
-                });
+                (exit, output) = await PackVerify.RunAsync(_settings, p.FilesDir, JobToken);
+            }
+
+            if (Stopped)
+            {
+                // half a comparison says nothing about the pack: no note on its page
+                _status.Text = $"{p.Title}: verifying stopped, nothing compared";
+                return;
             }
 
             var (ok, lines) = PackVerify.Report(exit, output);
@@ -160,8 +163,7 @@ public sealed partial class MainWindow
         }
         finally
         {
-            _syncing = false;
-            Idle();
+            EndJob();
         }
     }
 
@@ -359,6 +361,29 @@ public static class PackVerify
     public const int MaxLines = 200;
 
     private static readonly Regex Summary = new(@": (\d+) ok, (\d+) missing, (\d+) wrong size(?:, (\d+) wrong hash)?$", RegexOptions.CultureInvariant);
+
+    /// <summary>Runs tools/verify_pack.py on a pack's folder and gives its exit code with what it printed (the first
+    /// <see cref="MaxLines"/> lines). The tool reads every file of the pack: when <paramref name="cancel"/> is
+    /// cancelled (Stop, or the app closing) it is ended at once with everything it started, so there is no way to
+    /// call this without saying what stops it. <paramref name="script"/> is another tool to run in its place (the check's).</summary>
+    public static async Task<(int Exit, List<string> Output)> RunAsync(Settings s, string filesDir, CancellationToken cancel, string script = "verify_pack.py")
+    {
+        var output = new List<string>();
+        int exit = await FabSync.RunAsync(s, script, [filesDir], l =>
+        {
+            lock (output)
+            {
+                if (output.Count < MaxLines)
+                {
+                    output.Add(l);
+                }
+            }
+        }, cancel: cancel).ConfigureAwait(false);
+        lock (output)
+        {
+            return (exit, output);
+        }
+    }
 
     /// <summary>True and one line when every file matches; else false and the files that differ, with what can be done
     /// about it. A run that printed no count (no manifest reader, a manifest that cannot be read) is not a match.</summary>
