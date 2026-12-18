@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
@@ -12,7 +13,12 @@ namespace AssetShelf;
 /// going to the debug log and to <paramref name="line"/>.</summary>
 public static class FabSync
 {
-    public static async Task<int> RunAsync(Settings s, string script, IEnumerable<string> args, Action<string> line, string memory = "2G", string? stdin = null)
+    private static int _scopes;
+
+    /// <summary>Runs a tool to its end. When <paramref name="cancel"/> is cancelled, the tool and everything it started
+    /// are ended at once (inside the cancelling call), and this returns when they are gone.</summary>
+    public static async Task<int> RunAsync(Settings s, string script, IEnumerable<string> args, Action<string> line, string memory = "2G", string? stdin = null,
+        CancellationToken cancel = default)
     {
         ProcessStartInfo psi = Run.Capped(memory, false, Run.Python(s), "-I", "-u", Path.Combine(s.Tools, script));
         foreach (string a in args)
@@ -20,7 +26,106 @@ public static class FabSync
             psi.ArgumentList.Add(a);
         }
 
-        return await RunAsync(psi, line, stdin).ConfigureAwait(false);
+        // under systemd the tool runs in a scope: with a name of our own, a stop reaches everything in it, also what
+        // left the tool's process tree (the indexer starts its helpers in sessions of their own)
+        string? scope = null;
+        if (cancel.CanBeCanceled && psi.FileName == "systemd-run")
+        {
+            scope = $"asset-shelf-job-{Environment.ProcessId}-{Environment.TickCount64:x}-{Interlocked.Increment(ref _scopes)}";
+            psi.ArgumentList.Insert(0, $"--unit={scope}");
+        }
+
+        return await RunAsync(psi, line, stdin, cancel, scope).ConfigureAwait(false);
+    }
+
+    /// <summary>A tool's line without the time it starts with ("12:03:44 DOWNLOAD …").</summary>
+    public static string Text(string line) => line.Length > 9 && line[2] == ':' && line[8] == ' ' ? line[9..] : line;
+
+    /// <summary>The sync tools' failure report (--failed): the packs that could not be downloaded, each with the
+    /// reason. Null when the tool wrote none (an older tool, or a run that was stopped).</summary>
+    public static List<(string Pack, string Why)>? Failures(string file)
+    {
+        try
+        {
+            using JsonDocument d = JsonDocument.Parse(File.ReadAllBytes(file));
+            return [.. d.RootElement.EnumerateArray().Select(r => (Str(r, "title") is { Length: > 0 } t ? t : Str(r, "slug"), Str(r, "error")))];
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+
+        static string Str(JsonElement r, string k) => r.TryGetProperty(k, out JsonElement v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+    }
+
+    /// <summary>The pack folder of each new or updated pack in a plan, by its title (the tools' lines carry titles).</summary>
+    public static Dictionary<string, string> PlanFolders(string planFile)
+    {
+        var by = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            using JsonDocument d = JsonDocument.Parse(File.ReadAllBytes(planFile));
+            foreach (string k in new[] { "new", "updated" })
+            {
+                foreach (JsonElement r in d.RootElement.GetProperty(k).EnumerateArray())
+                {
+                    by[r.GetProperty("title").GetString() ?? ""] = r.GetProperty("slug").GetString() ?? "";
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            Log.Write("fab", $"plan {planFile}: {e.Message}");
+        }
+
+        return by;
+    }
+
+    /// <summary>After a download: the plan keeps only what is still missing (the packs in <paramref name="arrived"/>
+    /// move to its up-to-date list), so the File menu counts just that; with nothing missing the file goes.
+    /// Returns how many packs still wait.</summary>
+    public static int TrimPlan(string planFile, IReadOnlyCollection<string> arrived)
+    {
+        try
+        {
+            DateTime compared = File.GetLastWriteTime(planFile);
+            JsonObject plan = JsonNode.Parse(File.ReadAllBytes(planFile))!.AsObject();
+            var same = plan["same"] as JsonArray ?? [];
+            int waiting = 0;
+            foreach (string k in new[] { "new", "updated" })
+            {
+                var keep = new JsonArray();
+                foreach (JsonNode? r in plan[k]?.AsArray() ?? [])
+                {
+                    bool here = r?["slug"]?.GetValue<string>() is { } slug && arrived.Contains(slug);
+                    (here ? same : keep).Add(r?.DeepClone());
+                }
+
+                waiting += keep.Count;
+                plan[k] = keep;
+            }
+
+            if (waiting == 0)
+            {
+                File.Delete(planFile);
+                return 0;
+            }
+
+            if (same.Parent is null)
+            {
+                plan["same"] = same;
+            }
+
+            File.WriteAllText(planFile + ".part", plan.ToJsonString());
+            File.Move(planFile + ".part", planFile, overwrite: true);
+            File.SetLastWriteTime(planFile, compared);  // the menu shows the day of the comparison
+            return waiting;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or NullReferenceException)
+        {
+            Log.Write("fab", $"plan {planFile}: {e.Message}");
+            return -1;
+        }
     }
 
     /// <summary>True when the sync tools' Python has their packages (legendary-gl, requests). Otherwise asks to set them up
@@ -62,8 +167,13 @@ public static class FabSync
         return await RunAsync(psi, _ => { }, null).ConfigureAwait(false);
     }
 
-    private static async Task<int> RunAsync(ProcessStartInfo psi, Action<string> line, string? stdin)
+    private static async Task<int> RunAsync(ProcessStartInfo psi, Action<string> line, string? stdin, CancellationToken cancel = default, string? scope = null)
     {
+        if (cancel.IsCancellationRequested)
+        {
+            return -1;
+        }
+
         psi.RedirectStandardOutput = true;
         psi.RedirectStandardError = true;
         psi.RedirectStandardInput = stdin is not null;
@@ -97,8 +207,183 @@ public static class FabSync
             p.StandardInput.Close();
         }
 
-        await p.WaitForExitAsync().ConfigureAwait(false);
-        return p.ExitCode;
+        // the stop runs inside Cancel(), so an app that is closing has ended its tools before it is gone
+        using CancellationTokenRegistration stop = cancel.Register(() => KillTree(p, scope));
+        try
+        {
+            await p.WaitForExitAsync(cancel).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // killed above; not for ever, in case something that got away still holds the output open
+            using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                await p.WaitForExitAsync(patience.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                Log.Write("fab", $"{psi.FileName}: stopped, its output stayed open");
+            }
+        }
+
+        return p.HasExited ? p.ExitCode : -1;
+    }
+
+    private static void KillTree(Process p, string? scope)
+    {
+        if (scope is not null)
+        {
+            try
+            {
+                using Process? k = Process.Start(new ProcessStartInfo("systemctl")
+                {
+                    ArgumentList = { "--user", "kill", "--signal=SIGKILL", scope + ".scope" },
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                });
+                k?.WaitForExit(5000);
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                Log.Write("fab", $"systemctl kill {scope}: {e.Message}");
+            }
+        }
+
+        try
+        {
+            p.Kill(entireProcessTree: true);  // without systemd, and whatever the scope did not cover
+        }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or AggregateException or NotSupportedException)
+        {
+            Log.Write("fab", $"stop: {e.Message}");
+        }
+    }
+}
+
+/// <summary>What a download run tells line by line: "DOWNLOAD &lt;title&gt;" when a pack starts, "FAIL &lt;title&gt;: &lt;why&gt;"
+/// when it could not be fetched, "SYNC DONE …" at the end. A pack is finished when the next one starts (or the run
+/// ends) without a FAIL in between; <paramref name="finished"/> hears of it at once.</summary>
+public sealed class DownloadLines(Action<string>? finished = null)
+{
+    private readonly object _gate = new();
+    private string? _current;
+
+    public List<string> Finished { get; } = [];
+
+    public List<(string Pack, string Why)> Failed { get; } = [];
+
+    /// <summary>The last line: when a run ends early, its reason.</summary>
+    public string Last { get; private set; } = "";
+
+    public void Add(string line)
+    {
+        string t = FabSync.Text(line);
+        lock (_gate)  // output and error lines come on two threads
+        {
+            Last = t;
+            if (t.StartsWith("DOWNLOAD ", StringComparison.Ordinal))
+            {
+                Close();
+                _current = t[9..];
+            }
+            else if (t.StartsWith("FAIL ", StringComparison.Ordinal))
+            {
+                string rest = t[5..];
+                int cut = _current is not null && rest.StartsWith(_current + ": ", StringComparison.Ordinal) ? _current.Length : rest.IndexOf(": ", StringComparison.Ordinal);
+                Failed.Add(cut < 0 ? (rest, "") : (rest[..cut], rest[(cut + 2)..]));
+                _current = null;
+            }
+            else if (t.StartsWith("SYNC DONE", StringComparison.Ordinal))
+            {
+                Close();
+            }
+        }
+    }
+
+    private void Close()
+    {
+        if (_current is { } c)
+        {
+            _current = null;
+            Finished.Add(c);
+            finished?.Invoke(c);
+        }
+    }
+}
+
+/// <summary>What tools/index_library.py tells: "DONE  &lt;pack folder&gt; 12s" or "FAIL  &lt;pack folder&gt; 12s" per pack and,
+/// as its last line, "INDEX LIBRARY DONE &lt;n&gt; indexed, &lt;m&gt; failed".</summary>
+public sealed class IndexLines
+{
+    private readonly object _gate = new();
+
+    public List<string> Done { get; } = [];
+
+    public List<string> Failed { get; } = [];
+
+    /// <summary>The run's own count; null when it did not reach its end.</summary>
+    public (int Indexed, int Failed)? Total { get; private set; }
+
+    public string Last { get; private set; } = "";
+
+    public void Add(string line)
+    {
+        string t = FabSync.Text(line);
+        lock (_gate)
+        {
+            Last = t;
+            string[] w = t.Split(' ');
+            if (t.StartsWith("INDEX LIBRARY DONE ", StringComparison.Ordinal) && w.Length >= 7 && int.TryParse(w[3], out int n) && int.TryParse(w[5], out int m))
+            {
+                Total = (n, m);
+            }
+            else if ((t.StartsWith("DONE  ", StringComparison.Ordinal) || t.StartsWith("FAIL  ", StringComparison.Ordinal)) && t.LastIndexOf(' ') is > 6 and int end)
+            {
+                (t[0] == 'D' ? Done : Failed).Add(t[6..end]);  // without the seconds at the end
+            }
+        }
+    }
+}
+
+/// <summary>The packs a sync or an index run could not finish, each with the reason.</summary>
+public sealed class JobFailures : Window
+{
+    public JobFailures(string job, IReadOnlyList<(string Pack, string Why)> rows)
+    {
+        Title = $"{job}: not finished";
+        Width = 620;
+        Height = 360;
+        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        Background = Look.Theme.SurfacePage;
+        var list = new StackPanel { Spacing = 8 };
+        foreach (var (pack, why) in rows)
+        {
+            list.Children.Add(new StackPanel
+            {
+                Children =
+                {
+                    new TextBlock { Text = pack, FontSize = Look.Theme.Label, Foreground = Look.Theme.TextPrimary, TextWrapping = TextWrapping.Wrap },
+                    new SelectableTextBlock { Text = why, FontSize = Look.Theme.Label, Foreground = Look.Theme.TextSecondary, TextWrapping = TextWrapping.Wrap },
+                },
+            });
+        }
+
+        var head = new TextBlock
+        {
+            Text = $"{rows.Count} {(rows.Count == 1 ? "pack was" : "packs were")} not finished. Starting the job again tries them again.",
+            FontSize = 16, FontWeight = FontWeight.SemiBold, Foreground = Look.Theme.TextPrimary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(16),
+        };
+        Button close = Chrome.TextButton("Close", "Close this list.");
+        close.Click += (_, _) => Close();
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(16, 8, 16, 16), Children = { close } };
+        var dock = new DockPanel();
+        DockPanel.SetDock(head, Dock.Top);
+        DockPanel.SetDock(buttons, Dock.Bottom);
+        dock.Children.Add(head);
+        dock.Children.Add(buttons);
+        dock.Children.Add(new Border { Margin = new Thickness(16, 0), BorderBrush = Look.Theme.BorderSubtle, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(Look.Theme.Radius2), Child = new ScrollViewer { Content = list, Padding = new Thickness(8) } });
+        Content = dock;
     }
 }
 

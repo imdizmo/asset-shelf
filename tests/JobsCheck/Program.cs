@@ -1,0 +1,330 @@
+// Checks the app's library jobs without a library, a window or the network. Run by tests/jobs-check.sh:
+//   JobsCheck <scratch folder> scope|plain      (scope: the tools run in a systemd scope; plain: started directly)
+using System.Diagnostics;
+using System.Globalization;
+using AssetShelf;
+
+// takes the library as a tool does and holds it until its input closes; code 3 when it is busy (the tools' contract)
+const string Hold = "try:\n    with L.held(d, 'tool'):\n        print('held', flush=True)\n        sys.stdin.read()\nexcept L.Busy as e:\n    print(e)\n    sys.exit(3)";
+string scratch = Path.Combine(args[0], args[1]);
+Directory.CreateDirectory(scratch);
+bool scope = args[1] == "scope";
+var settings = new Settings();
+string tools = settings.Tools, python = Run.Python(settings);
+Check(File.Exists(Path.Combine(tools, "library_lock.py")), "the tools folder is found");
+var started = new List<int>();
+try
+{
+    Lines();
+    Plan();
+    Locks();
+    await Stop();
+    Console.WriteLine($"jobs check ({args[1]}): all passed");
+    return 0;
+}
+catch (InvalidOperationException e)
+{
+    Console.Error.WriteLine(e.Message);  // the FAIL line
+    return 1;
+}
+finally
+{
+    foreach (int pid in started.Where(Alive))
+    {
+        Process.GetProcessById(pid).Kill();
+    }
+}
+
+// ---- what the app reads from the tools' lines ----
+void Lines()
+{
+    var arrived = new List<string>();
+    var d = new DownloadLines(arrived.Add);
+    foreach (string l in new[]
+    {
+        "12:00:01 3 new, 0 updated, 9 up to date", "12:00:02 DOWNLOAD Stone Walls", "12:00:09 DOWNLOAD Odd: Name", "12:00:10 FAIL Odd: Name: a file failed its check",
+        "12:00:11 DOWNLOAD Old Barn",
+    })
+    {
+        d.Add(l);
+    }
+
+    Check(d.Finished.SequenceEqual(["Stone Walls"]) && arrived.Count == 1, "a pack is finished when the next one starts; the one going at a stop is not");
+    Check(d.Failed.Count == 1 && d.Failed[0] == ("Odd: Name", "a file failed its check"), "a failed download keeps its title and its reason");
+    d.Add("12:00:20 SYNC DONE 2 downloaded, 1 failed");
+    Check(d.Finished.SequenceEqual(["Stone Walls", "Old Barn"]) && d.Last.StartsWith("SYNC DONE", StringComparison.Ordinal), "the run's end finishes the last pack");
+
+    var i = new IndexLines();
+    foreach (string l in new[] { "12:01:00 START Stone_Walls_ab12cd unreal", "12:01:05 DONE  Stone_Walls_ab12cd 5s", "12:01:06 START My Own Pack raw", "12:01:09 FAIL  My Own Pack 3s" })
+    {
+        i.Add(l);
+    }
+
+    Check(i.Done.SequenceEqual(["Stone_Walls_ab12cd"]) && i.Failed.SequenceEqual(["My Own Pack"]) && i.Total is null, "indexed and failed packs by folder; no total before the end");
+    i.Add("12:01:10 INDEX LIBRARY DONE 1 indexed, 1 failed");
+    Check(i.Total == (1, 1), "the index run's own count");
+    Check(FabSync.Text("no time here") == "no time here" && FabSync.Text("12:01:10 x") == "x", "the time is taken off a line");
+}
+
+// ---- the failure report (--failed) and the plan after a download ----
+void Plan()
+{
+    string failed = Path.Combine(scratch, "failed.json"), plan = Path.Combine(scratch, "plan.json");
+    Check(FabSync.Failures(failed) is null, "no failure report: the lines are used instead");
+    File.WriteAllText(failed, """[{"title":"Old Barn","slug":"Old_Barn_1","error":"HTTP 503"},{"slug":"Nameless_2","error":"gone"}]""");
+    Check(FabSync.Failures(failed) is [("Old Barn", "HTTP 503"), ("Nameless_2", "gone")], "the failure report is read");
+    File.WriteAllText(failed, "[]");
+    Check(FabSync.Failures(failed) is { Count: 0 }, "an empty report means nothing failed");
+
+    File.WriteAllText(plan, """
+        {"new":[{"title":"Stone Walls","slug":"Stone_Walls_1"},{"title":"Old Barn","slug":"Old_Barn_1"}],
+         "updated":[{"title":"Fences","slug":"Fences_1","had":"1","build":"2"}],"same":[{"title":"Kept","slug":"Kept_1"}],"newer_engine":[]}
+        """);
+    var day = new DateTime(2026, 1, 2, 3, 4, 5);
+    File.SetLastWriteTime(plan, day);
+    Check(FabSync.PlanFolders(plan) is { Count: 3 } by && by["Fences"] == "Fences_1", "a plan's pack folders by title");
+    Check(FabSync.TrimPlan(plan, []) == 3 && File.Exists(plan), "nothing arrived: the plan stays whole");
+    Check(FabSync.TrimPlan(plan, ["Stone_Walls_1", "Fences_1"]) == 1, "one pack is still missing");
+    using (var d = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(plan)))
+    {
+        var r = d.RootElement;
+        Check(r.GetProperty("new").GetArrayLength() == 1 && r.GetProperty("new")[0].GetProperty("slug").GetString() == "Old_Barn_1" && r.GetProperty("updated").GetArrayLength() == 0
+            && r.GetProperty("same").GetArrayLength() == 3 && r.GetProperty("newer_engine").GetArrayLength() == 0, "the plan keeps what is missing and counts the rest as up to date");
+    }
+
+    Check(File.GetLastWriteTime(plan) == day, "the plan keeps the day of the comparison");
+    Check(FabSync.TrimPlan(plan, ["Old_Barn_1"]) == 0 && !File.Exists(plan), "everything arrived: the plan goes");
+    Check(FabSync.TrimPlan(plan, []) == -1, "no plan: nothing to do");
+}
+
+// ---- LibraryLock against tools/library_lock.py ----
+void Locks()
+{
+    string packs = Path.Combine(scratch, "packs"), file = Path.Combine(packs, LibraryLock.Name), host = System.Net.Dns.GetHostName();
+    Directory.CreateDirectory(packs);
+    Check(Throws<IOException>(() => LibraryLock.Take(Path.Combine(scratch, "not-there"), "x")), "a missing packs folder is an error, not a lock");
+
+    // the app holds: Python reads the same file, refuses, and passes as a tool the app started
+    using (LibraryLock.Take(packs, "app job"))
+    {
+        Check(LibraryLock.HolderOf(packs) is { What: "app job" } h && h.Pid == Environment.ProcessId && h.Host == host, "the app's lock names it");
+        Check(Py("h = L.holder(d); print(h['what'], h['pid'], h['host'] == __import__('socket').gethostname())").Out == $"app job {Environment.ProcessId} True", "Python reads the app's lock");
+        Check(Environment.GetEnvironmentVariable(LibraryLock.Env) == $"{Environment.ProcessId}", "the holder's pid is handed down");
+        Check(Py(Hold).Code == 0 && File.Exists(file), "a tool started by the app passes and leaves the app's lock");
+        var (code, said) = Py(Hold, asChild: false);
+        Check(code == 3 && said.Contains("in use: app job on", StringComparison.Ordinal), "a tool started by someone else is refused: " + said);
+        using (LibraryLock.Take(packs, "inside"))
+        {
+        }
+
+        Check(LibraryLock.HolderOf(packs) is { What: "app job" }, "a job inside the job does not let go of the lock");
+    }
+
+    Check(!File.Exists(file) && Environment.GetEnvironmentVariable(LibraryLock.Env) is null, "let go: no file, no pid handed down");
+
+    // Python holds: the app is refused, passes as its child, and takes the library when the tool is done
+    using (Process tool = Start(Hold))
+    {
+        Check(tool.StandardOutput.ReadLine() == "held", "the Python tool holds the library");
+        Check(Busy(packs) is { Holder: { What: "tool" } who } && who.Pid == tool.Id && who.ToString().StartsWith($"tool on {host} since ", StringComparison.Ordinal), "the app is refused and knows who holds it");
+        Environment.SetEnvironmentVariable(LibraryLock.Env, $"{tool.Id}");
+        LibraryLock.Take(packs, "started by the tool").Dispose();
+        Environment.SetEnvironmentVariable(LibraryLock.Env, null);
+        Check(LibraryLock.HolderOf(packs) is { What: "tool" }, "the app as the holder's child passes and leaves the lock");
+        tool.StandardInput.Close();
+        tool.WaitForExit();
+    }
+
+    Check(!File.Exists(file), "the tool let go");
+
+    // stale locks are taken over, with the rules of the Python tool
+    double now = (DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds;
+    foreach (var (what, json, free) in new[]
+    {
+        ("a holder that is gone", Json(host, (1 << 22) + 12345, now), true),
+        ("a lock older than a day", Json("elsewhere", 1, now - 24 * 3600 - 60), true),
+        ("a broken file", "{broken", true),
+        ("a lock with no pid", """{"host":"elsewhere","since":1}""", true),
+        ("our own pid from an earlier run", Json(host, Environment.ProcessId, now - 60), true),
+        ("another computer, an hour ago", Json("elsewhere", 1, now - 3600), false),
+        ("a live process here", Json(host, 1, now), false),
+    })
+    {
+        File.WriteAllText(file, json);
+        bool python = Py("print(L.holder(d) is None)").Out == "True";
+        if (what.StartsWith("our own", StringComparison.Ordinal))
+        {
+            Check(!python, "Python sees the app's pid as a live holder");
+        }
+        else
+        {
+            Check(python == free, $"Python: {what}");
+        }
+
+        if (free)
+        {
+            LibraryLock.Take(packs, "after").Dispose();
+            Check(!File.Exists(file), $"taken over and let go: {what}");
+        }
+        else
+        {
+            Check(Busy(packs) is not null && File.Exists(file), $"refused: {what}");
+        }
+    }
+
+    File.Delete(file);
+}
+
+// ---- Stop: the tool and what it started are gone ----
+async Task Stop()
+{
+    string script = Path.Combine(scratch, "sleeper.py");
+    // like the indexer: a helper in a session of its own; with "orphan" also one that left the tool's process tree
+    File.WriteAllText(script, """
+        import os, subprocess, sys, time
+        nap = [sys.executable, '-c', 'import time; time.sleep(600)']
+        pids = [os.getpid(), subprocess.Popen(nap, start_new_session=True).pid]
+        if 'orphan' in sys.argv:
+            between = "import subprocess, sys; print(subprocess.Popen(%r, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)" % (nap,)
+            pids.append(int(subprocess.run([sys.executable, '-c', between], capture_output=True, text=True, check=True).stdout))
+        print('HOLDER', os.environ.get('SHELF_LOCK_PID'), flush=True)
+        print('PIDS', *pids, flush=True)
+        time.sleep(600)
+        """);
+
+    using var never = new CancellationTokenSource();
+    never.Cancel();
+    Check(await FabSync.RunAsync(settings, script, [], _ => { }, cancel: never.Token) == -1, "a stopped job starts no tool");
+
+    // a job as the app runs one: the library held, the tool started inside
+    using IDisposable held = LibraryLock.Take(Path.Combine(scratch, "packs"), "a job");
+    // the real index tool on a library with no pack: its last line is the one the app reads
+    var index = new IndexLines();
+    int code = await FabSync.RunAsync(settings, "index_library.py", ["--packs", Path.Combine(scratch, "packs"), "--index", Path.Combine(scratch, "index")], index.Add);
+    Check(code == 0 && index.Total == (0, 0), $"the index tool's own count is read from its last line ({index.Last})");
+
+    using var stop = new CancellationTokenSource();
+    var seen = new TaskCompletionSource<int[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var said = new List<string>();
+    Task<int> run = FabSync.RunAsync(settings, script, scope ? ["orphan"] : [], l =>
+    {
+        lock (said)
+        {
+            said.Add(l);
+        }
+
+        if (l.StartsWith("PIDS ", StringComparison.Ordinal))
+        {
+            seen.TrySetResult([.. l.Split(' ').Skip(1).Select(p => int.Parse(p, CultureInfo.InvariantCulture))]);
+        }
+    }, cancel: stop.Token);
+    if (await Task.WhenAny(seen.Task, run, Task.Delay(TimeSpan.FromSeconds(60))) != seen.Task)
+    {
+        stop.Cancel();
+        throw new InvalidOperationException("FAIL the made-up tool did not start: " + string.Join(" | ", said));
+    }
+
+    int[] pids = await seen.Task;
+    started.AddRange(pids);
+    Check(pids.Length == (scope ? 3 : 2) && pids.All(Alive), "the tool and what it started are running");
+    lock (said)
+    {
+        Check(said.Contains($"HOLDER {Environment.ProcessId}"), "a tool the app starts while it holds the library gets the holder's pid");
+    }
+
+    var watch = Stopwatch.StartNew();
+    stop.Cancel();
+    Check(await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(30))) == run, "the run ends when it is stopped");
+    await run;
+    for (int i = 0; i < 100 && pids.Any(Alive); i++)
+    {
+        await Task.Delay(100);
+    }
+
+    Check(!pids.Any(Alive), "after a stop nothing of the tool is left; still there: " + string.Join(", ", pids.Where(Alive)));
+    Check(watch.Elapsed < TimeSpan.FromSeconds(20), "a stop is quick");
+}
+
+// ---- helpers ----
+
+// with the Python lock tool as L and the packs folder as d
+(int Code, string Out) Py(string code, bool asChild = true)
+{
+    using Process p = Start(code, asChild);
+    p.StandardInput.Close();
+    string o = p.StandardOutput.ReadToEnd().Trim();
+    p.WaitForExit();
+    return (p.ExitCode, o);
+}
+
+Process Start(string code, bool asChild = true)
+{
+    var psi = new ProcessStartInfo(python)
+    {
+        ArgumentList = { "-I", "-B", "-c", "import sys\nsys.path.insert(0, sys.argv[1])\nd = sys.argv[2]\nimport library_lock as L\n" + code, tools, Path.Combine(scratch, "packs") },
+        RedirectStandardInput = true,
+        RedirectStandardOutput = true,
+    };
+    if (!asChild)
+    {
+        psi.Environment.Remove(LibraryLock.Env);
+    }
+
+    Process p = Process.Start(psi)!;
+    started.Add(p.Id);
+    return p;
+}
+
+static string Json(string host, int pid, double since) =>
+    $$"""{"host": "{{host}}", "pid": {{pid}}, "what": "made up", "since": {{since.ToString(CultureInfo.InvariantCulture)}}}""";
+
+static LibraryBusyException? Busy(string packs)
+{
+    try
+    {
+        LibraryLock.Take(packs, "second").Dispose();
+        return null;
+    }
+    catch (LibraryBusyException e)
+    {
+        return e;
+    }
+}
+
+static bool Throws<T>(Action a)
+    where T : Exception
+{
+    try
+    {
+        a();
+        return false;
+    }
+    catch (T)
+    {
+        return true;
+    }
+}
+
+static bool Alive(int pid)
+{
+    try
+    {
+        using Process p = Process.GetProcessById(pid);
+        // killed but not collected yet by its new parent: gone for our purpose
+        return !OperatingSystem.IsLinux() || !File.ReadAllText($"/proc/{pid}/stat").Contains(") Z ", StringComparison.Ordinal);
+    }
+    catch (Exception e) when (e is ArgumentException or IOException)
+    {
+        return false;
+    }
+}
+
+static void Check(bool ok, string what)
+{
+    if (!ok)
+    {
+        throw new InvalidOperationException("FAIL " + what);
+    }
+
+    Console.WriteLine("ok " + what);
+}
