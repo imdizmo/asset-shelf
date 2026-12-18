@@ -3,17 +3,18 @@
 # that runs by itself and a pack nobody scanned. The server is spoken to as a client would (initialize, ping,
 # tools/list, tools/call) over its stdin and stdout: find answers, pull keeps the command's safety gate and takes
 # --force only from the caller's own "force", nothing but protocol messages reaches stdout, and a call that is running
-# when the client cancels it or goes away is stopped with everything it started. Then the licences file for a made-up
-# project list, also through the server.
+# when the client cancels it or goes away is stopped with everything it started, and a pull stopped half-way leaves no
+# cut-off file behind. Then the licences file for a made-up project list, also through the server: a credit line comes
+# only from the pack the line names, and a search for lists that was cut short says so.
 # (The server ends when its stdin closes, as MCP has it, so "printf ... | shelf mcp" gets no answers: keep stdin open.)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-need=(python3 sha256sum); [[ -n ${SHELF_CLI:-} ]] || need+=(dotnet)
+need=(python3 sha256sum mkfifo); [[ -n ${SHELF_CLI:-} ]] || need+=(dotnet)
 for p in "${need[@]}"; do
   command -v "$p" >/dev/null || { echo "shelf-mcp-check skipped: $p is not installed"; exit 0; }
 done
 s="${SCRATCH:-${HOME}/.cache/asset-shelf/scratch}/shelf-mcp-check"
-rm -rf "${s:?}"; mkdir -p "$s/home/.config/asset-shelf" "$s/out" "$s/game/Content/Props"
+rm -rf "${s:?}"; mkdir -p "$s/home/.config/asset-shelf" "$s/out" "$s/game/Content/Props" "$s/unity/Assets/Props" "$s/unity/ProjectSettings" "$s/unity/Library/Cache" "$s/wide"
 pack() {  # <pack id> <title> <asset name>: a loose-file pack with one model and one picture
   mkdir -p "$s/lib/index/$1" "$s/lib/packs/$1/raw/fbx/$3/textures"
   echo "{\"source\":\"raw\",\"assets\":[{\"path\":\"fbx/$3/$3.fbx\",\"package\":\"fbx/$3/$3.fbx\",\"name\":\"$3\",\"class\":\"StaticMesh\",\"tags\":{\"Triangles\":\"12\"}}]}" > "$s/lib/index/$1/index.json"
@@ -23,7 +24,11 @@ pack() {  # <pack id> <title> <asset name>: a loose-file pack with one model and
 pack Crates_abc123 "Wooden Crates" crate_big
 pack Traps_def456 "Spring Traps" trap_small
 pack Loose_ghi789 "Loose Barrels" barrel_old
+pack Barrels_jkl012 "Loose Barrels" barrel_new    # a second pack of the same title
+pack Slow_mno345 "Slow Lanterns" lantern
 echo '{"level":"ok","findings":[]}' > "$s/lib/index/Crates_abc123/safety.json"
+echo '{"level":"ok","findings":[]}' > "$s/lib/index/Slow_mno345/safety.json"
+echo '{"version":1,"source":{"site":"Example","url":"https://example.com/traps","creator":"A Trapper"},"licence":{"name":"CC-BY 4.0","copies":[],"credit":"Traps by A Trapper","conditions":["credit-required"]},"acquired":{"how":"free download","date":"2026-11-02"},"receipts":[]}' > "$s/lib/index/Traps_def456/provenance.json"
 echo '{"level":"danger","findings":[{"level":"danger","rule":"Program","path":"raw/setup.sh","detail":""}]}' > "$s/lib/index/Traps_def456/safety.json"
 mkdir -p "$s/lib/index/Crates_abc123/provenance"
 echo "terms of the licence" > "$s/lib/index/Crates_abc123/provenance/licence-2026-11-18.txt"
@@ -47,16 +52,39 @@ bad() { echo "FAILED: $1 (files kept in $s)" >&2; exit 1; }
 if shelf pull Loose_ghi789/fbx/barrel_old/barrel_old.fbx --to "$s/out-cli" --format raw >/dev/null 2>&1; then unscanned=pulled; else unscanned=refused; fi
 
 # the project's lists: an old line (no credit kept: the library is asked), a line that carries its credit, a pack whose
-# title tries to be Markdown and a page that is not https, one in a folder something was pulled into, and a broken line
+# title tries to be Markdown and a page that is not https, one in a folder something was pulled into, and a broken line.
+# Then old lines the library must not answer for (another seller's pack of the same title, a title two packs share) and
+# one it may (no page, and one pack alone has the title).
 cat > "$s/game/AssetShelf.provenance.jsonl" <<'J'
 {"asset":"fbx/crate_big/crate_big.fbx","name":"crate_big","pack":"Wooden Crates","source":"https://example.com/crates","original":"","site":"Example","creator":"Someone","licence":"CC-BY 4.0","licenceSaved":"2026-11-18","acquired":"2026-11-02","sent":"2026-12-01","to":"Unreal"}
 {"asset":"fbx/crate_big/crate_small.fbx","name":"crate_small","pack":"Wooden Crates","source":"https://example.com/crates","original":"","site":"Example","creator":"Someone","licence":"CC-BY 4.0","licenceSaved":"2026-11-18","acquired":"2026-11-02","sent":"2026-12-10","to":"shelf pull"}
 {"asset":"a.fbx","name":"lamp","pack":"Lamps](https://evil.example) <script>x</script>","source":"javascript:alert(1)","original":"","site":"","creator":"Mallory\n## Credits","licence":"Custom","licenceSaved":"","credit":"","conditions":["credit-required"],"acquired":"","sent":"2026-12-03","to":"Unity"}
 not a line of the list
+{"asset":"c.fbx","name":"crate_other","pack":"Wooden Crates","source":"https://other.example/someone-elses-crates","original":"","site":"","creator":"Another Maker","licence":"Custom","licenceSaved":"","acquired":"","sent":"2026-12-06","to":"Unity"}
+{"asset":"b.fbx","name":"barrel","pack":"Loose Barrels","licence":"CC0","sent":"2026-12-06","to":"Unity"}
+{"asset":"t.fbx","name":"trap","pack":"Spring Traps","licence":"CC-BY 4.0","sent":"2026-12-06","to":"Unity"}
 J
 cat > "$s/game/Content/Props/AssetShelf.provenance.jsonl" <<'J'
 {"asset":"rocks/rock_a.glb","name":"rock_a","pack":"River Rocks","source":"https://example.com/rocks","original":"","site":"Example","creator":"Stone Person","licence":"CC-BY 4.0","licenceSaved":"2026-12-04","credit":"River Rocks by Stone Person (example.com/rocks)","conditions":["credit-required","no-ai-training"],"acquired":"2026-12-04T10:11:12Z","sent":"2026-12-05","to":"shelf pull"}
 J
+
+# a Unity project: its own Library is not searched; in any other project a folder of that name is (pulled into here)
+cp "$s/game/Content/Props/AssetShelf.provenance.jsonl" "$s/unity/Assets/Props/"
+echo '{"asset":"x.fbx","name":"x","pack":"Engine Cache","sent":"2026-12-06","to":"Unity"}' > "$s/unity/Library/Cache/AssetShelf.provenance.jsonl"
+shelf pull Crates_abc123/fbx/crate_big/crate_big.fbx --to "$s/plain/Library/props" --format raw >/dev/null
+# more lists than are read, and more folders than are searched (the list under them is too deep to be reached)
+python3 -I - "$s" <<'PY'
+import os, sys
+s = sys.argv[1]
+line = '{"asset":"x.fbx","name":"x","pack":"Many Lists","sent":"2026-12-06","to":"Unity"}\n'
+for i in range(201):
+    os.makedirs(f"{s}/many/d{i:03}")
+    open(f"{s}/many/d{i:03}/AssetShelf.provenance.jsonl", "w").write(line)
+for i in range(50001):
+    os.mkdir(f"{s}/wide/d{i:05}")
+os.mkdir(f"{s}/wide/d00000/deeper")
+open(f"{s}/wide/d00000/deeper/AssetShelf.provenance.jsonl", "w").write(line)
+PY
 
 # a stand-in for the search-by-meaning add-on that never answers: a call that is still running when the client leaves
 printf '#!/bin/sh\necho $$ > "%s/slow.pid"\nexec sleep 300\n' "$s" > "$s/shelf-meaning"; chmod +x "$s/shelf-meaning"
@@ -125,7 +153,7 @@ try:
     assert call("search", {"query": "nothinglikethis"})["structuredContent"] == {"assets": []}
     assert call("show", {"id": crate})["structuredContent"]["credit"] == "Crates by Someone"
     assert call("show", {"id": "Traps_def456"})["structuredContent"]["safety"] == "danger"
-    assert {x["id"] for x in call("packs", {})["structuredContent"]["packs"]} == {"Crates_abc123", "Traps_def456", "Loose_ghi789"}
+    assert {x["id"] for x in call("packs", {})["structuredContent"]["packs"]} == {"Crates_abc123", "Traps_def456", "Loose_ghi789", "Barrels_jkl012", "Slow_mno345"}
     assert any(v["key"] == "props" for v in call("views", {})["structuredContent"]["views"])
     ok("search, show, packs, views")
 
@@ -162,9 +190,35 @@ try:
 
     r = call("licences", {"project": f"{s}/game"})
     d = r["structuredContent"]
-    assert [x["title"] for x in d["packs"]][1:] == ["River Rocks", "Wooden Crates"] and d["markdown"].startswith("# Third-party licences"), r
+    assert [x["title"] for x in d["packs"]][1:] == ["Loose Barrels", "River Rocks", "Spring Traps", "Wooden Crates", "Wooden Crates"] and d["markdown"].startswith("# Third-party licences"), r
     assert call("licences", {"project": f"{s}/nothing-here"})["isError"]
-    ok("licences as a tool")
+    r = call("licences", {"project": f"{s}/many"})
+    assert not r.get("isError") and "Note: There are more than 200 lists" in r["content"][0]["text"] and len(r["structuredContent"]["notes"]) == 1, r["content"][0]
+    ok("licences as a tool, with what it left out in the short text")
+
+    # a pull that is stopped half-way: the picture is a pipe that gives its first bytes and then waits, as a slow disk would
+    slow_id, picture = "Slow_mno345/fbx/lantern/lantern.fbx", f"{s}/lib/packs/Slow_mno345/raw/fbx/lantern/textures/wood.png"
+    there = f"{s}/out-slow/Slow_mno345/fbx/lantern/textures/wood.png"
+    os.remove(picture); os.mkfifo(picture)
+    pipe = os.open(picture, os.O_RDWR); os.write(pipe, b"the first part of a pict")
+    n += 1
+    send({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": "pull", "arguments": {"ids": [slow_id], "to": f"{s}/out-slow", "format": "raw"}}})
+    for _ in range(600):
+        if os.path.exists(there) or os.path.exists(there + ".part"):
+            break
+        time.sleep(0.1)
+    else:
+        raise SystemExit("the slow pull never started copying")
+    send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": n}})
+    call("views", {})  # answers only once the stopped pull is gone: one command at a time
+    assert not os.path.exists(there), "a pull stopped half-way left a cut-off file under the real name"
+    os.close(pipe); os.remove(picture)
+    open(picture, "w").write("the whole picture\n")
+    r = call("pull", {"ids": [slow_id], "to": f"{s}/out-slow", "format": "raw"})
+    assert not r.get("isError") and there in r["structuredContent"]["pulled"][0]["files"], r
+    assert open(there).read() == "the whole picture\n" and not os.path.exists(there + ".part"), os.listdir(os.path.dirname(there))
+    assert open(f"{s}/out-slow/AssetShelf.provenance.jsonl").read().count("\n") == 1
+    ok("a pull stopped half-way leaves no cut-off file, and the next pull copies it whole")
 
     m = ask("tools/call", {"name": "delete_everything", "arguments": {}})
     assert m["error"]["code"] == -32602, m
@@ -230,6 +284,21 @@ has "### Wooden Crates" "a pack that was sent"
 has "- Creator: Someone" "its creator"
 has "- Licence: CC-BY 4.0" "its licence"
 has "- Credit: Crates by Someone" "the credit line of an old line, from the library"
+# who answers for an old line: only the pack of the same title and source page
+shelf licences --project "$s/game" --json 2>/dev/null | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+by = {(p["title"], p["source"]): p for p in d["packs"]}
+ours, theirs = by["Wooden Crates", "https://example.com/crates"], by["Wooden Crates", "https://other.example/someone-elses-crates"]
+assert ours["credit"] == "Crates by Someone" and not ours["creditMissing"], ours
+assert theirs["credit"] == "" and theirs["creditMissing"] and theirs["conditions"] == [] and theirs["creator"] == "Another Maker", theirs
+shared, alone = by["Loose Barrels", ""], by["Spring Traps", ""]
+assert shared["credit"] == "" and shared["creditMissing"], shared
+assert alone["credit"] == "Traps by A Trapper" and alone["conditions"] == ["credit-required"], alone
+assert d["credits"].count("Crates by Someone") == 1 and len(d["credits"]) == 3, d["credits"]
+' && ok "licences: another pack of the same title never lends its credit line; a title one pack alone has does" || bad "licences: a credit line from the wrong pack"
+[[ $(grep -c "library has no pack with this title and source page" <<<"$md") == 2 ]] && ok "licences: such a credit is flagged as not recorded" || bad "licences: an unsettled credit is not flagged
+$md"
 has "- Source: <https://example.com/crates> (Example)" "its source page"
 has "- Acquired: 2026-11-02" "when it was acquired"
 has "- In this project: 2 assets (crate\_big, crate\_small), from 2026-12-01 to 2026-12-10, by Unreal, shelf pull" "its assets and the dates"
@@ -246,4 +315,18 @@ shelf licences --project "$s/game" --out "$s/game/THIRD-PARTY.md" >/dev/null 2>&
 echo "# My game" > "$s/game/README.md"
 ! shelf licences --project "$s/game" --out "$s/game/README.md" >/dev/null 2>&1 && [[ "$(cat "$s/game/README.md")" == "# My game" ]] && ok "licences: --out never replaces a file it did not write" || bad "licences: --out replaced a file it did not write"
 ! shelf licences --project "$s/out-cli-none" >/dev/null 2>&1 && ok "licences: a folder with no list is an error" || bad "licences: a folder with no list is an error"
+
+# which folders are searched, and that a search cut short says so
+shelf licences --project "$s/plain" 2>/dev/null | grep -q "^### Wooden Crates" && ok "licences: a folder named Library is searched like any other" || bad "licences: a pull into <project>/Library/props is not in the file"
+u=$(shelf licences --project "$s/unity" 2>/dev/null) && [[ $u == *"### River Rocks"* && $u != *"Engine Cache"* ]] && ok "licences: a Unity project's own Library is not searched" || bad "licences: a Unity project's Library"
+shelf licences --project "$s/many" --json 2>"$s/many.stderr" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+assert len(d["lists"]) == 200 and len(d["notes"]) == 1 and "more than 200 lists" in d["notes"][0], (len(d["lists"]), d["notes"])
+' && grep -q "shelf licences: There are more than 200 lists" "$s/many.stderr" && ok "licences: more lists than are read is said (stderr and notes)" || bad "licences: more than 200 lists is not said"
+! shelf licences --project "$s/wide" >/dev/null 2>"$s/wide.stderr" && grep -q "was stopped at 50,000 folders" "$s/wide.stderr" && ok "licences: a search that was cut short and found nothing says so" || bad "licences: the search is not bounded: $(cat "$s/wide.stderr")"
+cp "$s/unity/Assets/Props/AssetShelf.provenance.jsonl" "$s/wide/"
+w=$(shelf licences --project "$s/wide" 2>"$s/wide.stderr") && [[ $w == *"### River Rocks"* && $w != *"Many Lists"* ]] && grep -q "was stopped at 50,000 folders" "$s/wide.stderr" \
+  && ok "licences: a search that was cut short gives what it found, with a note" || bad "licences: the search is not bounded: $(cat "$s/wide.stderr")"
+! shelf licences --project "$s/home" >/dev/null 2>"$s/home.stderr" && grep -q "your home folder" "$s/home.stderr" && ok "licences: the home folder is not taken for a project" || bad "licences: the home folder was searched"
 echo "all passed"; rm -rf "${s:?}"

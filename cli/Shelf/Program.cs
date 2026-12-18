@@ -664,7 +664,10 @@ public static class Cli
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-        File.Copy(src, dest);
+        // through a .part file (as Send to Unreal copies): a pull that is stopped half-way never leaves a cut-off file
+        // under the real name, which the next pull would take for done
+        File.Copy(src, dest + ".part", overwrite: true);
+        File.Move(dest + ".part", dest);
         return true;
     }
 

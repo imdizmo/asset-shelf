@@ -100,10 +100,13 @@ into an Unreal project.
 in Markdown, and `--out THIRD-PARTY-LICENCES.md` writes them (it replaces only a file it wrote itself): every pack an
 asset was sent or pulled from, with its creator, licence, the credit line where the licence asks for one, conditions
 such as `no-ai-training`, source page and dates, and the credit lines together at the top for the game's credits. It
-reads the `AssetShelf.provenance.jsonl` lists in the project folder and the folders inside it, so run it after pulling
-and whenever the user asks what the project owes credit for. A credit it reports as missing or not recorded is for the
-user to settle: say so, don't write one for them. `--json` (and the MCP tool `licences`) gives the same per pack, with
-the Markdown text in `markdown`.
+reads the `AssetShelf.provenance.jsonl` lists in the project folder and the folders inside it (not folders whose name
+starts with a dot, nor an Unreal or Unity project's own cache folders), so run it after pulling and whenever the user
+asks what the project owes credit for. Give it one game project's folder, not a folder of several: the search for
+lists is limited, and when it stops early or a list cannot be read, a note says so (on stderr, `notes` in `--json`):
+packs may then be missing from the file, so pass the note on. A credit it reports as missing or not recorded is for
+the user to settle: say so, don't write one for them. `--json` (and the MCP tool `licences`) gives the same per pack,
+with the Markdown text in `markdown`.
 
 **Mesh prep** (needs Blender; skip it if `shelf prep` says Blender is missing): `shelf prep <asset id> --to <folder>
 --check` reports what is wrong with a model (holes, faces turned the wrong way, stray fragments, triangles, size).

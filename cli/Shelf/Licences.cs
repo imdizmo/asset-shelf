@@ -1,6 +1,6 @@
 // shelf licences: a game project's third-party licences file, made from the list Asset Shelf keeps in the project of
 // every asset sent or pulled into it (AssetShelf.provenance.jsonl, one line each; Provenance.Line writes them).
-using System.IO.Enumeration;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 
@@ -15,6 +15,11 @@ public static class Licences
     private const string Marker = "<!-- Written by shelf licences (Asset Shelf)";
 
     private const int NamesKept = 12, LogsRead = 200;
+
+    // How far the search for lists goes. An agent may name any folder as the project: a folder of many projects or one
+    // with a network disk in it must not be walked for minutes while every other call waits.
+    private const int FoldersSearched = 50_000;
+    private static readonly TimeSpan SearchTime = TimeSpan.FromSeconds(30);
     private const long LogMax = 64L << 20;
 
     private static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -39,19 +44,27 @@ public static class Licences
     {
         string project = Option(args, "--project") ?? throw new InvalidOperationException("licences needs --project <folder> (the game project's folder).");
         string? outFile = Option(args, "--out");
-        string root = Path.GetFullPath(project.EndsWith(".uproject", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(Path.GetFullPath(project))! : project);
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project.EndsWith(".uproject", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(Path.GetFullPath(project))! : project));
         if (!Directory.Exists(root))
         {
             throw new InvalidOperationException($"{root} is not a folder: --project takes the game project's folder.");
         }
 
-        List<string> logs = Logs(root);
-        if (logs.Count == 0)
+        bool home = root == Path.TrimEndingDirectorySeparator(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        if (home || root == Path.GetPathRoot(root))
         {
-            throw new InvalidOperationException($"No {LogName} in {root}: nothing was pulled into it, and Asset Shelf keeps the list of what it sends only for a project where you said yes to it.");
+            throw new InvalidOperationException($"{root} is {(home ? "your home folder" : "a whole disk")}, not a game project: --project takes one game project's folder.");
         }
 
         var notes = new List<string>();
+        List<string> logs = Logs(root, notes);
+        if (logs.Count == 0)
+        {
+            throw new InvalidOperationException(notes.Count > 0
+                ? $"No {LogName} found in {root}. {notes[0]}"
+                : $"No {LogName} in {root}: nothing was pulled into it, and Asset Shelf keeps the list of what it sends only for a project where you said yes to it.");
+        }
+
         var packs = new Dictionary<string, Entry>(StringComparer.Ordinal);
         int lines = 0, unread = 0;
         foreach (string log in logs)
@@ -141,21 +154,94 @@ public static class Licences
 
     private static string? Option(string[] args, string name) => Array.IndexOf(args, name) is var i and >= 0 && i + 1 < args.Length ? args[i + 1] : null;
 
-    // folders a game engine fills by itself, at the top of a project: big, and never where an asset was pulled to
-    private static readonly HashSet<string> Generated = new(StringComparer.OrdinalIgnoreCase) { "Library", "Temp", "Intermediate", "Saved", "DerivedDataCache", "Binaries" };
+    private static readonly EnumerationOptions NoLinks = new() { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
+
+    /// <summary>The folders a game engine fills by itself at the top of its project: big, and never where an asset is
+    /// pulled to. Only for a project that is that engine's: elsewhere a folder named library or temp is an ordinary
+    /// one, and leaving it out would leave its packs out of the file.</summary>
+    private static HashSet<string> Generated(string root)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (Directory.EnumerateFiles(root, "*.uproject", NoLinks).Any())
+        {
+            names.UnionWith(["Intermediate", "Saved", "DerivedDataCache", "Binaries"]);
+        }
+
+        if (Directory.Exists(Path.Combine(root, "Assets")) && Directory.Exists(Path.Combine(root, "ProjectSettings")))
+        {
+            names.UnionWith(["Library", "Temp"]);
+        }
+
+        return names;
+    }
 
     /// <summary>The project's lists: its own, and those in the folders inside it that something was pulled into
-    /// (shelf pull writes the list where it puts the files). Links are not followed; the name is fixed.</summary>
-    private static List<string> Logs(string root)
+    /// (shelf pull writes the list where it puts the files). Links are not followed; the name is fixed; folders whose
+    /// name starts with a dot are not entered. The search goes level by level, nearest folders first, and stops at
+    /// <see cref="LogsRead"/> lists, <see cref="FoldersSearched"/> folders or <see cref="SearchTime"/>: whatever it
+    /// did not look at is said in a note, never left out silently.</summary>
+    private static List<string> Logs(string root, List<string> notes)
     {
-        var found = new FileSystemEnumerable<string>(root, (ref FileSystemEntry f) => f.ToFullPath(),
-            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true, MaxRecursionDepth = 12 })
+        HashSet<string> generated = Generated(root);
+        var found = new List<string>();
+        var queue = new Queue<string>();
+        queue.Enqueue(root);
+        int folders = 1;
+        string? cut = null;
+        var watch = Stopwatch.StartNew();
+        while (queue.TryDequeue(out string? dir))
         {
-            ShouldIncludePredicate = (ref FileSystemEntry f) => !f.IsDirectory && f.FileName.SequenceEqual(LogName),
-            ShouldRecursePredicate = (ref FileSystemEntry f) => !f.FileName.StartsWith(".") && !f.FileName.SequenceEqual("node_modules")
-                && !(f.Directory.SequenceEqual(f.RootDirectory) && Generated.Contains(f.FileName.ToString())),
-        };
-        return [.. found.Take(LogsRead).Order(StringComparer.Ordinal)];
+            if (watch.Elapsed > SearchTime)
+            {
+                cut = $"after {SearchTime.TotalSeconds:0} seconds";
+                break;
+            }
+
+            if (new FileInfo(Path.Combine(dir, LogName)) is { Exists: true, LinkTarget: null })
+            {
+                if (found.Count == LogsRead)
+                {
+                    notes.Add($"There are more than {LogsRead} lists in {root}: only the {LogsRead} nearest the project folder were read, so packs may be missing here.");
+                    break;
+                }
+
+                found.Add(Path.Combine(dir, LogName));
+            }
+
+            // no more folders are taken than may still be searched, also from a folder that holds a million; past
+            // that number the folders already taken are still looked at, their own folders no more
+            int room = FoldersSearched - folders;
+            List<string> inside;
+            try
+            {
+                inside = [.. Directory.EnumerateDirectories(dir, "*", NoLinks)
+                    .Where(d => Path.GetFileName(d) is var name && !name.StartsWith('.') && name != "node_modules" && !(dir == root && generated.Contains(name)))
+                    .Take(room + 1).Order(StringComparer.Ordinal)];
+            }
+            catch (IOException)
+            {
+                continue;  // a folder that went away while the search ran
+            }
+
+            if (inside.Count > room)
+            {
+                cut = $"at {FoldersSearched:N0} folders";
+            }
+
+            foreach (string d in inside.Take(room))
+            {
+                queue.Enqueue(d);
+                folders++;
+            }
+        }
+
+        if (cut is not null)
+        {
+            notes.Add($"The search for lists in {root} was stopped {cut}, before all its folders were looked at: packs pulled into the folders deeper down may be missing here. --project takes one game project's folder.");
+        }
+
+        found.Sort(StringComparer.Ordinal);
+        return found;
     }
 
     /// <summary>One line of a list into its pack's entry; false when it is not a line Asset Shelf wrote.</summary>
@@ -251,7 +337,10 @@ public static class Licences
     private static string Clean(string s, int max) => Untrusted.Text(s, max).Replace('\n', ' ').Replace('\t', ' ').Trim();
 
     /// <summary>Credit lines and conditions for the packs whose lines were written before those were kept in the list,
-    /// from the library when it can be read here. The pack is found by its title and source page, never by a path.</summary>
+    /// from the library when it can be read here. The pack is found by its title and its source page together (as
+    /// Provenance.Line wrote them), never by a path: another seller's pack of the same name must not lend its credit
+    /// line. A line without a page takes a pack only when one alone has the title. No match leaves the credit open,
+    /// which the file says.</summary>
     private static async Task FillFromLibrary(List<Entry> list, List<string> notes)
     {
         if (list.All(e => e.Credit is not null))
@@ -272,15 +361,16 @@ public static class Licences
 
         foreach (Entry e in list.Where(e => e.Credit is null))
         {
-            var same = lib.Packs.Where(p => p.Title == e.Title).ToList();
-            Pack? pack = same.Count > 1 ? same.FirstOrDefault(p => (p.Provenance?.Source.Url is { Length: > 0 } u ? u : p.Url) == e.Source) ?? same[0] : same.FirstOrDefault();
-            if (pack is null)
+            var same = lib.Packs.Where(p => Clean(p.Title, 300) == e.Title
+                && (e.Source.Length == 0 || Clean(p.Provenance?.Source.Url is { Length: > 0 } u ? u : p.Url, 500) == e.Source)).ToList();
+            // several packs of one title and page (a pack kept twice) count when they say the same
+            if ((e.Source.Length == 0 && same.Count > 1) || same.Select(p => Clean(p.Provenance?.Licence.Credit ?? "", 500)).Distinct().ToList() is not [var credit])
             {
                 continue;
             }
 
-            e.Credit = Clean(pack.Provenance?.Licence.Credit ?? "", 500);
-            foreach (string c in pack.Provenance?.Licence.Conditions.Take(20) ?? [])
+            e.Credit = credit;
+            foreach (string c in same[0].Provenance?.Licence.Conditions.Take(20) ?? [])
             {
                 e.Conditions.Add(Clean(c, 60));
             }
@@ -292,7 +382,7 @@ public static class Licences
     private static string CreditMissing(Entry e) =>
         e.Credit is { Length: > 0 } ? ""
         : e.CreditAsked ? "the licence asks for one, but no credit line is recorded: write one (pack, creator, source page)"
-        : e.Credit is null ? "not recorded (sent before credit lines were kept, and the pack was not found in the library): check its licence"
+        : e.Credit is null ? "not recorded (sent before credit lines were kept, and the library has no pack with this title and source page): check its licence"
         : "";
 
     private static string Markdown(List<Entry> list, List<string> logs)

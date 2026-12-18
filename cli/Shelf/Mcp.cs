@@ -86,7 +86,7 @@ public static class Mcp
             false, Pull),
         new("licences", "A project's third-party licences",
             "The third-party licences of a game project, from the list Asset Shelf keeps there of every asset sent or pulled into it: per pack its title, creator, licence, the credit line where the licence asks for one, source page and dates, and the whole as a Markdown file's text (markdown) to save in the project. Reads only; `shelf licences --project <folder> --out <file>` writes the file." + FromPacks,
-            """{"type": "object", "properties": {"project": {"type": "string", "description": "The game project's folder, as a full path."}}, "required": ["project"]}""",
+            """{"type": "object", "properties": {"project": {"type": "string", "description": "One game project's folder, as a full path: not a home folder or a folder of several projects."}}, "required": ["project"]}""",
             true, LicencesOf),
     ];
 
@@ -296,7 +296,9 @@ public static class Mcp
     {
         string project = a.Text("project") is { } p && Path.IsPathFullyQualified(p) ? p : throw new Failed("licences takes project: the game project's folder, as a full path.");
         JsonObject data = Object(await Json(["licences", "--project", project], Quick, cancel), "licences");
-        return Result($"{Count(data["packs"])} packs; markdown is the licences file's text.", data);
+        // what the command left out or could not settle (a search that was cut short, a list it could not read) is in the short text too
+        string notes = string.Concat((data["notes"] as JsonArray ?? []).Select(n => $"\nNote: {n}"));
+        return Result($"{Count(data["packs"])} packs; markdown is the licences file's text.{notes}", data);
     }
 
     // ---- arguments: what the agent sent, into a command line ----
@@ -456,7 +458,9 @@ public static class Mcp
                     Kill(p);
                     cancel.ThrowIfCancellationRequested();
                     ClientGone.Token.ThrowIfCancellationRequested();
-                    throw new Failed($"shelf {argv[0]} did not finish in {limit.TotalMinutes:0} minutes and was stopped.");
+                    // a stopped pull leaves no cut-off file (the command copies through .part files), only missing ones
+                    throw new Failed($"shelf {argv[0]} did not finish in {limit.TotalMinutes:0} minutes and was stopped."
+                        + (argv[0] == "pull" ? " Some of its files may not be there yet: pull it again to copy the rest." : ""));
                 }
             }
             finally
