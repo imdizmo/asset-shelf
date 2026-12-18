@@ -114,7 +114,8 @@ with the Markdown text in `markdown`.
 collision shape, `--target unreal|godot|groundwork|blender` sets the format, axes and units (the report says which).
 The asset itself is never changed: everything goes into `--to`. Show the user the report's "Found" and "Done" lines.
 
-A pull refuses a pack whose safety scan found something that can run code, and a pack that was never scanned (`safety`
-says `not scanned`; the refusal says how to scan it). Don't add `--force` on your own: show the user what `show` says
+A pull refuses a pack whose safety scan found something that can run code, and a pack that was never scanned or whose
+scan could not read all of it (`safety` says `not scanned`, `incomplete`, or e.g. `danger (incomplete)`; the refusal
+says how to scan it, or names the file that runs code). Don't add `--force` on your own: show the user what `show` says
 and let them decide. A raw pull copies models and pictures only: scripts and other files of the pack are left out, and
 the output says how many.

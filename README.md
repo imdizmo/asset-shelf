@@ -62,7 +62,8 @@ run the Python tools' own checks there, but nobody has used it on Windows by han
   free packs whose page is on itch.io, can be added to the library there. With a team or shared library, members browse and the owner adds.
 - **Library sync.** Fab (sign in with your Epic account) and itch.io (an API key): what is new or updated, downloaded
   and checked file by file, then indexed. A preview first; nothing is downloaded until you say so. An update is
-  swapped in only when the new copy is complete, so a download that fails leaves the pack as it was. A running sync,
+  swapped in only when the new copy is complete, so a download that fails leaves the pack as it was; a pack whose
+  files were replaced shows as not checked for code until the new files are scanned. A running sync,
   index run or free-assets download can be stopped from the status line (Stop) and goes on from there when started
   again; at the end the status tells what was downloaded and indexed and what failed, with the failed packs and
   their reasons in a small window.
@@ -71,12 +72,13 @@ run the Python tools' own checks there, but nobody has used it on Windows by han
   File > Add what is in the inbox folder does the same for everything placed in the library's `inbox/` folder.
 - **Remove a pack for good.** A pack's page in the Packs view has **Remove from the library…**: its files and index
   are deleted and the pack goes on the library's removed list, so no sync downloads it again although the source
-  still has it. File > Removed packs… shows the list and lets a pack back in; a pack whose removal left files on disk
-  is marked there and has **Delete again**.
+  still has it. File > Removed packs… shows the list and lets a pack back in; a free pack you add again by hand
+  comes off the list by itself; a pack whose removal left files on disk is marked there and has **Delete again**.
 - **One writer at a time.** The app and the tools hold the library (a `.shelf-lock` file in the packs folder) while
   they download into it, index it, add to it or remove from it; a second job says who holds the library and waits for
-  you to start it again. A sync asks before downloading into an empty packs folder, in case a network share is not
-  mounted.
+  you to start it again. A job that is running never loses the library, however long it runs; a lock left by a crash
+  is taken over by the next job. A sync asks before downloading into an empty packs folder, in case a network share
+  is not mounted.
 - **Debug log** (View > Debug log, Ctrl+Shift+L): every step with its timing.
 
 ## Download
@@ -118,8 +120,10 @@ python3 -m venv tools/.venv && tools/.venv/bin/pip install -r tools/requirements
 
 The Blender add-on is `blender/asset_shelf_bridge.py` (Edit > Preferences > Add-ons > Install from Disk). Once a
 `.blend` from the library was imported, Auto Run Python Scripts is off for the rest of that Blender session
-(Preferences > Save & Load turns it back on), and a `.gltf` or `.glb` that names files outside its own folder is
-refused. The Unreal plugin in `unreal/AssetShelf` is only needed for the older Unreal-based indexing path
+(Preferences > Save & Load turns it back on). A model cannot read files outside its own pack: a `.gltf`, `.glb` or
+`.obj` that names a buffer, picture or material file outside the pack's `raw` folder (outside its own folder, for a
+model that is not in a pack) is refused, and a picture that an OBJ's material file or an FBX names outside is looked
+for inside the pack instead. The Unreal plugin in `unreal/AssetShelf` is only needed for the older Unreal-based indexing path
 (`index_library.py --unreal`) and for rendered pictures of effects. That path does not open a pack the safety scan
 rates "danger" or could not scan completely, and never links a pack's Python folder.
 
@@ -177,8 +181,9 @@ shelf licences --project <project folder> --out THIRD-PARTY-LICENCES.md   # the 
 ```
 
 A pull of a loose file copies models and pictures only (scripts and other files of the pack stay in the library, and
-the output says how many), and refuses a pack whose safety scan found something that runs by itself or that was never
-scanned; `--force` pulls anyway.
+the output says how many), and refuses a pack whose safety scan found something that runs by itself, that was never
+scanned, or whose scan could not read all of it (`shelf show` says `not scanned`, `incomplete`, or what was found
+with `(incomplete)` after it); `--force` pulls anyway. Nothing is written through a link in the target folder.
 
 `shelf mcp` offers the same commands to AI agents as a Model Context Protocol server on stdin/stdout (tools find,
 search, show, packs, views, pull, licences). Add it to an MCP client as the command `shelf mcp`, for example
@@ -208,6 +213,7 @@ finds and pulls assets the same way, and never copies from the library by hand.
 <packs>/<pack>/unreal.manifest           the Epic manifest it was downloaded from (Fab sync, verify_pack.py)
 <packs>/removed.json                     packs removed on purpose (title, Fab listing or itch.io game id, date): the syncs do not download them again
 <packs>/.shelf-lock                      there while a job changes the library: who holds it, and since when
+<packs>/.shelf-lock.take                 there for a moment while a job takes over a lock that a crash left behind
 <packs>/<pack>/raw/<format>/...          loose model files and archives (unpacked beside themselves; an archive over the
                                          unpack limits, 128 GiB per pack, 32 GiB per file, 500,000 files and folders per
                                          archive, is left packed and named in the index log)
@@ -216,7 +222,8 @@ finds and pulls assets the same way, and never copies from the library by hand.
 <index>/<pack>/index.json                one entry per asset: class, details, dependencies, who uses it, picture
 <index>/<pack>/thumbs/                   pictures
 <index>/<pack>/pack.json                 store data: title, seller, licence, url, description, cover, gallery
-<index>/<pack>/safety.json               the safety scan's level and findings (complete: false when part of the pack could not be read)
+<index>/<pack>/safety.json               the safety scan's level and findings (complete: false when part of the pack could not be read:
+                                         no verdict then, but its findings are still shown); gone while the pack holds files no scan has seen
 <index>/<pack>/tags-auto.json            tags guessed from the pictures (shelf-meaning tags)
 ```
 
@@ -227,17 +234,17 @@ finds and pulls assets the same way, and never copies from the library by hand.
 | `tools/index_library.py` | scans, then indexes every pack that has no index yet (`--kind unreal|raw`, `--redo <list>`); holds the library's lock for the run (exit code 3 when another job has it) and leaves removed packs alone |
 | `tools/ShelfIndex` | indexes one Unreal pack without Unreal (CUE4Parse; only the files' headers are read); `export --job` writes a mesh, character or animation as .glb, its textures as PNG and how its materials use them (materials.json), also without Unreal |
 | `tools/index_raw.py` | indexes one pack of loose files with headless Blender; unpacks its archives within limits |
-| `tools/safety_scan.py` | lists what in a pack can run code (startup scripts, binaries, shortcuts, C++, plugins, engine scripts, config commands) and what it could not look into (archives it does not open, folders it could not read) |
+| `tools/safety_scan.py` | lists what in a pack can run code (startup scripts, binaries, shortcuts, C++, plugins, engine scripts, config commands, links that open anything but a web page) and what it could not look into (archives it does not open, folders it could not read) |
 | `tools/add_pack.py` | adds your own folder or archive (.zip, .7z, .rar) as a loose-file pack, or everything in the library's `inbox/` with `--inbox`; never follows links, never writes over a pack |
 | `tools/export_fbx.py` | exports one Unreal asset to FBX and its textures, in a small throwaway project |
 | `tools/fab_sync.py` | Epic sign-in and the Fab library sync |
-| `tools/itch_sync.py` | itch.io sign-in and library sync; a renamed game stays in its folder, `--failed <file>` lists the packs that failed |
-| `tools/sync_safe.py` | what the Fab and KitBash3D syncs share: the safe swap of an updated pack, files written whole, redirects without the sign-in headers, disk-space and size limits, the failure report |
+| `tools/itch_sync.py` | itch.io sign-in and library sync; a renamed game stays in its folder, `--failed <file>` lists the packs that failed, a `--free` game that was removed comes off the removed list when it is in the library |
+| `tools/sync_safe.py` | what the Fab and KitBash3D syncs share: the safe swap of an updated pack, files written whole, redirects without the sign-in headers, disk-space and size limits, the failure report; and what every download tool uses: a pack whose files were replaced loses the safety verdict of the old ones |
 | `tools/free_catalog.py` | builds the catalog behind File > Browse free assets… (the Free Game Dev Assets catalog, Poly Haven, ambientCG); downloads no assets |
 | `tools/check_updates.py` | asks Fab and itch.io what is new or updated, downloads nothing; `scripts/install-nightly-check.sh` runs it each night (Linux) and the File menu shows the counts |
 | `tools/kitbash_sync.py` | the KitBash3D kits you bought, downloaded with your browser session (command line only) |
-| `tools/removed.py` | the library's removed list (`<packs>/removed.json`: by folder name, Fab listing or itch.io game id), which the three syncs above leave alone |
-| `tools/library_lock.py` | one writer at a time in a library (`<packs>/.shelf-lock`), for the tools above and the app |
+| `tools/removed.py` | the library's removed list (`<packs>/removed.json`: by folder name, Fab listing or itch.io game id), which the three syncs above leave alone; a free pack added again by hand comes off it |
+| `tools/library_lock.py` | one writer at a time in a library (`<packs>/.shelf-lock`, and `.shelf-lock.take` while a leftover lock is taken over), for the tools above and the app |
 | `tools/verify_pack.py` | checks a downloaded Fab pack against its manifest (also "Verify files" on a pack's page) |
 | `tools/picture_report.py` | which assets have a picture, and from where |
 
