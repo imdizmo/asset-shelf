@@ -94,5 +94,7 @@ into an Unreal project.
 collision shape, `--target unreal|godot|groundwork|blender` sets the format, axes and units (the report says which).
 The asset itself is never changed: everything goes into `--to`. Show the user the report's "Found" and "Done" lines.
 
-A pull refuses a pack whose safety scan found something that can run code. Don't add `--force` on your own: show the
-user what `show` says and let them decide.
+A pull refuses a pack whose safety scan found something that can run code, and a pack that was never scanned (`safety`
+says `not scanned`; the refusal says how to scan it). Don't add `--force` on your own: show the user what `show` says
+and let them decide. A raw pull copies models and pictures only: scripts and other files of the pack are left out, and
+the output says how many.
