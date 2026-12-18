@@ -7,7 +7,12 @@ The pack folder is the one holding `Content/` (an asset pack or a whole sample p
 folders are linked into a small host project, so assets keep their /Game/<Folder>/... paths, then the commandlet
 writes <out>/index.json and <out>/thumbs/. Run it under a memory cap; it starts an editor with rendering.
 """
-import argparse, contextlib, fcntl, json, os, re, shutil, subprocess, sys
+import argparse, contextlib, errno, json, os, re, shutil, subprocess, sys
+
+try:
+    import fcntl
+except ImportError:  # Windows has no fcntl (export_fbx.py imports this file there): host_lock uses msvcrt instead
+    fcntl = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.join(HERE, '..', 'unreal', 'AssetShelf')
@@ -49,9 +54,28 @@ def capped(memory, cmd):
 def host_lock(host):
     """One editor job on the host project at a time (indexing and FBX exports share it)."""
     os.makedirs(host, exist_ok=True)
-    with open(os.path.join(host, '.lock'), 'w') as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+    with open(os.path.join(host, '.lock'), 'a') as f:  # 'a': never truncates a file another job holds locked
+        if fcntl:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+            return
+        import msvcrt
+        locked = False
+        while not locked:
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)  # tries for ten seconds, then raises
+                locked = True
+            except OSError as e:
+                if e.errno not in (errno.EDEADLK, errno.EACCES):  # not "held by another job": go on without the lock
+                    print('host lock not taken:', e, file=sys.stderr)
+                    break
+        try:
+            yield
+        finally:
+            if locked:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def make_host(host):
@@ -85,6 +109,10 @@ def mount(host, pack):
     roots = []
     src = os.path.join(pack, 'Content')
     for n in sorted(os.listdir(src)):
+        if n.lower() == 'python':
+            # Content/Python is on the editor's Python path: an init_unreal.py in it would run when the editor starts
+            print('not linked:', n, '(the editor would run a start-up script from a Python folder)', flush=True)
+            continue
         os.symlink(os.path.join(src, n), os.path.join(content, n))
         if os.path.isdir(os.path.join(src, n)):
             roots.append('/Game/' + n)

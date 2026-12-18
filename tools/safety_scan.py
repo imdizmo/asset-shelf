@@ -3,17 +3,46 @@
 
     safety_scan.py <pack folder> <index folder> [<pack folder> <index folder> ...]
 
-Levels: "danger" (runs by itself: startup Python, compiled binaries, executables), "review" (runs once built or
-enabled: C++ sources, plugins, project modules, loose scripts), "ok". Only names and small text files are read
-(.ini, .uproject, .uplugin, .py up to 1 MB); archives are listed, not unpacked.
-"""
-import json, os, re, sys, zipfile
+Levels: "danger" (runs by itself: startup Python, compiled binaries, executables, shortcuts), "review" (runs once
+built or enabled: C++ sources, plugins, project modules, loose scripts; or could not be looked into: archives that
+are not opened, files and folders that could not be read), "ok". Only names and text files are read (.ini, .py,
+.uproject, .uplugin); zips are listed, not unpacked; other archives are not opened. A text file over 1 MB is not
+loaded, and its size never earns it a lower level: an .ini or .py is searched a piece at a time, a .uproject or
+.uplugin that large is "danger".
 
-EXEC = ('.exe', '.dll', '.so', '.dylib', '.bat', '.cmd', '.ps1', '.vbs', '.sh', '.jar', '.msi', '.com', '.scr', '.app')
-SCRIPT = ('.py', '.pyc', '.js', '.lua', '.rb', '.pl')
+safety.json is {"level", "findings", "complete"}: complete is false when a folder could not be listed, so part of
+the pack was never seen. A pack folder that is not there gets no verdict at all: nothing is written, an earlier
+safety.json is taken away and the exit code is 1.
+"""
+import contextlib, json, os, re, sys, zipfile
+
+# .lnk, .hta and .desktop start a program when opened, the same as an .exe
+EXEC = ('.exe', '.dll', '.so', '.dylib', '.bat', '.cmd', '.ps1', '.vbs', '.sh', '.jar', '.msi', '.com', '.scr', '.app',
+        '.lnk', '.hta', '.desktop')
+# .cs (Unity) and .gd (Godot) run in the engine's editor, but only once the files are inside a project and it has
+# compiled or loaded them: that is "review", like C++ sources. "danger" would mark every ordinary Unity pack that
+# ships scripts, and the warning would stop meaning anything.
+SCRIPT = ('.py', '.pyc', '.js', '.lua', '.rb', '.pl', '.cs', '.gd')
+# not opened here, so anything could be inside; .tar.gz and the like end in the last four
+ARCHIVE = ('.7z', '.rar', '.unitypackage', '.tar', '.tgz', '.tbz', '.tbz2', '.txz', '.tzst', '.gz', '.bz2', '.xz', '.zst')
 # any array-op prefix Unreal accepts (+ - . !), a byte-order mark, spaces
 STARTUP_INI = re.compile(r'^\ufeff?\s*[^A-Za-z0-9\s]*\s*(StartupScripts|ExecCmds)\s*=', re.I | re.M)
 DANGEROUS_PY = re.compile(r'\b(subprocess|os\.system|os\.popen|urllib|requests|socket|ctypes|eval\(|exec\(|base64)\b')
+STARTUP_WORDS = re.compile('startupscripts|execcmds', re.I)
+BIG = 1 << 20  # a text file up to this size is loaded and read as a whole
+
+
+def found_in_big(p, rx):
+    """What rx finds in a file too large to load, read a piece at a time: padding a file must not be a way to a
+    lower level. NUL bytes are dropped, so plain words are found in UTF-16 and UTF-32 text as well."""
+    hits, tail = set(), ''
+    with open(p, 'rb') as f:
+        for piece in iter(lambda: f.read(BIG), b''):
+            text = tail + piece.replace(b'\x00', b'').decode('latin-1')
+            # a match at the very start of the carried-over end was already judged last time, with what stood before it
+            hits.update(m.group(0) for m in rx.finditer(text) if m.start() or not tail)
+            tail = text[-64:]  # longer than anything rx looks for: a match across two pieces is still found
+    return sorted(hits)
 
 
 def ini_texts(b):
@@ -38,9 +67,10 @@ def ini_texts(b):
     return [t.replace('\x00', '').replace('\r\n', '\n').replace('\r', '\n') for t in texts], clean
 
 
-def descriptor(path):
-    """(code modules, build-step commands) a .uplugin/.uproject declares; raises on anything not the expected shape."""
-    pairs = json.load(open(path), object_pairs_hook=list)
+def descriptor(data):
+    """(code modules, build-step commands) a .uplugin/.uproject declares; raises on anything not the expected shape.
+    Takes the file's bytes: json finds UTF-8, UTF-16 and UTF-32 by itself, with or without a byte-order mark."""
+    pairs = json.loads(data, object_pairs_hook=list)
     if not isinstance(pairs, list) or any(not isinstance(p, tuple) for p in pairs):
         raise ValueError('not a JSON object')
     keys = [k.lower() for k, _ in pairs]
@@ -66,7 +96,9 @@ class DuplicateKeys(ValueError):
 
 
 def scan(pack):
-    findings = []
+    if not os.path.isdir(pack):  # a pack that is not there (a mount that dropped) is not a clean pack
+        raise NotADirectoryError(f'no such pack folder: {pack}')
+    findings, unread = [], []
 
     def add(level, rule, path, detail=''):
         findings.append({'level': level, 'rule': rule, 'path': os.path.relpath(path, pack), 'detail': detail})
@@ -80,14 +112,20 @@ def scan(pack):
             add('danger', 'init_unreal.py: Unreal runs it every time the editor starts', p)
         elif ext in SCRIPT:
             level, detail = 'review', ''
-            if ext == '.py' and os.path.getsize(p) <= 1 << 20:
-                hits = sorted(set(DANGEROUS_PY.findall(open(p, errors='replace').read())))
+            if ext == '.py':
+                if os.path.getsize(p) <= BIG:
+                    hits = sorted(set(DANGEROUS_PY.findall(open(p, errors='replace').read())))
+                else:
+                    hits = found_in_big(p, DANGEROUS_PY)
                 if hits:
                     level, detail = 'danger', 'uses ' + ', '.join(hits)
             add(level, 'Script', p, detail)
         elif ext == '.ini':
-            if os.path.getsize(p) > 1 << 20:
-                add('review', 'Config file too large to inspect', p)
+            if os.path.getsize(p) > BIG:
+                if found_in_big(p, STARTUP_WORDS):
+                    add('danger', 'Config runs commands or Python when the editor starts (StartupScripts/ExecCmds)', p)
+                else:
+                    add('review', 'Config file too large to inspect', p)
             else:
                 # every reading counts and the worst one wins: a decode problem never lowers the level
                 texts, clean = ini_texts(open(p, 'rb').read())
@@ -99,24 +137,48 @@ def scan(pack):
                 if not clean:
                     add('review', 'Config file that does not read as clean text (encoding or NUL bytes)', p)
         elif ext in ('.uplugin', '.uproject'):
+            if os.path.getsize(p) > BIG:
+                # not loaded, and searching it for words is not enough (JSON can spell a key with \u escapes); no real
+                # descriptor is near this size, and only "danger" keeps the editor and a pull away from it
+                add('danger', 'Descriptor too large to inspect: it could hold build steps', p)
+                return
+            with open(p, 'rb') as fh:
+                data = fh.read()
             try:
-                mods, steps = descriptor(p)
+                mods, steps = descriptor(data)
             except DuplicateKeys as e:
                 add('danger', 'Descriptor repeats keys that differ only in case (one reader may see another value)', p, str(e))
                 return
+            except ValueError as e:
+                # it does not parse here, but Unreal's reader may be more forgiving: go by the words, in every reading
+                if any('buildsteps' in t.lower() for t in ini_texts(data)[0]):
+                    add('danger', 'Descriptor that does not parse and mentions build steps', p, f'{type(e).__name__}: {e}'[:200])
+                    return
+                raise
             if mods:
                 add('review', ('Plugin' if ext == '.uplugin' else 'Project') + ' with code modules', p, ', '.join(mods))
             if steps:
                 add('danger', 'Build steps: shell commands Unreal runs when building', p, ' | '.join(steps)[:300])
         elif ext == '.zip':
-            names = zipfile.ZipFile(p).namelist()
+            with zipfile.ZipFile(p) as z:
+                names = z.namelist()
             bad = [n for n in names if os.path.splitext(n.lower())[1] in EXEC or n.lower().endswith('init_unreal.py')]
             if bad:
                 add('danger', 'Archive holds executables or startup scripts', p, ', '.join(bad[:5]))
             elif any(os.path.splitext(n.lower())[1] in SCRIPT for n in names):
                 add('review', 'Archive holds scripts', p)
+            inner = [n for n in names if os.path.splitext(n.lower())[1] in ARCHIVE + ('.zip',)]
+            if inner:
+                add('review', 'Archive inside an archive (not opened): could hide content', p, ', '.join(inner[:5]))
+        elif ext in ARCHIVE:
+            add('review', 'Archive that is not opened: could hide content', p)
 
-    for d, dirs, files in os.walk(pack):
+    def unreadable(e):
+        # os.walk would skip the folder without a word: a network error in mid-scan must not end as "ok"
+        unread.append(e.filename)
+        add('review', 'Folder that could not be read (not inspected)', e.filename or pack, f'{type(e).__name__}: {e.strerror}'[:200])
+
+    for d, dirs, files in os.walk(pack, onerror=unreadable):
         rel = os.path.relpath(d, pack).replace('\\', '/')
         if rel.endswith('/Source') or rel == 'unreal/Source':
             add('review', 'C++ source code: compiled into the project when it is built', d)
@@ -135,15 +197,31 @@ def scan(pack):
             except Exception as e:  # fail closed: what cannot be read is listed for review, never passed as clean
                 add('review', 'Could not inspect', p, f'{type(e).__name__}: {e}'[:200])
     level = 'danger' if any(f['level'] == 'danger' for f in findings) else 'review' if findings else 'ok'
-    return {'level': level, 'findings': findings}
+    return {'level': level, 'findings': findings, 'complete': not unread}
 
 
 def main():
     args = sys.argv[1:]
+    if args == ['--self-check']:
+        return _check()
     if len(args) < 2 or len(args) % 2:
         sys.exit(__doc__)
-    for pack, index in zip(args[::2], args[1::2]):
-        r = scan(pack)
+    sys.exit(1 if scan_all(zip(args[::2], args[1::2])) else 0)
+
+
+def scan_all(pairs):
+    """Scans each (pack folder, index folder); returns how many could not be scanned at all."""
+    failed = 0
+    for pack, index in pairs:
+        try:
+            r = scan(pack)
+        except OSError as e:
+            # no verdict, and the one from an earlier scan must not stay as if it were current
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(index, 'safety.json'))
+            print(f"{os.path.basename(pack.rstrip('/'))}: NOT SCANNED, {type(e).__name__}: {e}")
+            failed += 1
+            continue
         os.makedirs(index, exist_ok=True)
         with open(os.path.join(index, 'safety.json.part'), 'w') as f:
             json.dump(r, f, indent=1)
@@ -151,6 +229,118 @@ def main():
         print(f"{os.path.basename(pack.rstrip('/'))}: {r['level']}, {len(r['findings'])} findings")
         for x in r['findings'][:8]:
             print(f"  [{x['level']}] {x['rule']}: {x['path']} {x['detail']}")
+    return failed
+
+
+def _check():
+    import io, tempfile
+    with tempfile.TemporaryDirectory() as d:
+        def pack(name, files):
+            """A made-up pack: {relative path: bytes or text}."""
+            for rel, body in files.items():
+                p = os.path.join(d, name, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, 'wb') as f:
+                    f.write(body if isinstance(body, bytes) else body.encode())
+            return os.path.join(d, name)
+
+        def level(files):
+            r = scan(pack('one', files))
+            for rel in files:
+                os.remove(os.path.join(d, 'one', rel))
+            return r['level'], r['findings']
+
+        def zipped(names):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, 'w') as z:
+                for n in names:
+                    z.writestr(n, 'x')
+            return b.getvalue()
+
+        clean = pack('clean', {'raw/a.png': 'x', 'raw/readme.txt': 'x', 'raw/models.zip': zipped(['a.fbx'])})
+        assert scan(clean) == {'level': 'ok', 'findings': [], 'complete': True}
+
+        # what was caught before still is
+        assert level({'unreal/Content/Python/init_unreal.py': ''})[0] == 'danger'
+        assert level({'unreal/Config/DefaultEngine.ini': '[x]\n+ExecCmds=py a.py\n'.encode('utf-16')})[0] == 'danger'
+
+        # a pack folder that is not there: no verdict, the old one goes, nothing is made in the index
+        try:
+            scan(os.path.join(d, 'absent'))
+            raise AssertionError('a missing pack folder must not be scanned as clean')
+        except NotADirectoryError:
+            pass
+        old = pack('index-of-absent', {'safety.json': '{"level": "ok", "findings": []}'})
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert scan_all([(os.path.join(d, 'absent'), old), (os.path.join(d, 'absent'), os.path.join(d, 'never-made'))]) == 2
+            assert scan_all([(clean, os.path.join(d, 'index-of-clean'))]) == 0
+        assert not os.path.exists(os.path.join(old, 'safety.json')) and not os.path.exists(os.path.join(d, 'never-made'))
+        with open(os.path.join(d, 'index-of-clean', 'safety.json')) as f:
+            assert json.load(f)['level'] == 'ok'
+
+        # a folder that cannot be listed (a network error in mid-scan): os.walk reports it, the scan is not "ok"
+        half = pack('half', {'raw/seen/a.png': 'x', 'raw/lost/init_unreal.py': ''})
+        real = os.scandir
+
+        def failing(path):
+            if os.path.basename(os.fspath(path)) == 'lost':
+                raise OSError(5, 'Input/output error', os.fspath(path))
+            return real(path)
+        os.scandir = failing
+        try:
+            r = scan(half)
+        finally:
+            os.scandir = real
+        assert r['level'] == 'review' and r['complete'] is False, r
+        assert [x['path'] for x in r['findings']] == [os.path.join('raw', 'lost')], r
+        assert scan(half)['level'] == 'danger'  # and with the folder readable it is seen
+
+        # archives that are not opened, and a zip inside a zip
+        for name in ('a.7z', 'a.rar', 'a.unitypackage', 'a.tar', 'a.tar.gz', 'a.tgz', 'a.tar.bz2', 'a.tar.xz', 'A.RAR'):
+            lv, fs = level({'raw/' + name: 'x'})
+            assert lv == 'review' and 'could hide content' in fs[0]['rule'], (name, fs)
+        lv, fs = level({'raw/outer.zip': zipped(['models/a.fbx', 'more/inner.zip'])})
+        assert lv == 'review' and fs[0]['detail'] == 'more/inner.zip', fs
+        assert level({'raw/outer.zip': zipped(['inner.7z'])})[0] == 'review'
+        assert level({'raw/outer.zip': zipped(['run.lnk'])})[0] == 'danger'
+        assert level({'raw/broken.zip': 'not a zip'})[0] == 'review'
+
+        # files that start a program when opened; engine scripts only ask for a look
+        for name in ('a.lnk', 'a.hta', 'a.desktop', 'A.LNK'):
+            assert level({'raw/' + name: 'x'})[0] == 'danger', name
+        for name in ('Assets/Editor/Tool.cs', 'addons/tool.gd'):
+            lv, fs = level({'raw/' + name: 'x'})
+            assert lv == 'review' and fs[0]['rule'] == 'Script', (name, fs)
+
+        # a descriptor in UTF-16 (or UTF-8 with a byte-order mark) is read like any other
+        steps = json.dumps({'FileVersion': 3, 'PreBuildSteps': {'Win64': ['calc.exe']}})
+        for enc in ('utf-8', 'utf-8-sig', 'utf-16', 'utf-16-le', 'utf-16-be', 'utf-32'):
+            lv, fs = level({'unreal/Plugins/P/P.uplugin': steps.encode(enc)})
+            assert lv == 'danger' and fs[0]['rule'].startswith('Build steps') and 'calc.exe' in fs[0]['detail'], (enc, fs)
+        lv, fs = level({'unreal/Plugins/P/P.uplugin': json.dumps({'Modules': [{'Name': 'M'}]}).encode('utf-16')})
+        assert lv == 'review' and fs[0]['detail'] == 'M', fs
+        assert level({'unreal/Plugins/P/P.uplugin': json.dumps({'FileVersion': 3}).encode('utf-16')}) == ('ok', [])
+        # one that does not parse is "danger" when it speaks of build steps, "review" otherwise: never "ok"
+        assert level({'unreal/Plugins/P/P.uplugin': (steps[:-1] + ',}').encode('utf-16')})[0] == 'danger'
+        lv, fs = level({'unreal/Plugins/P/P.uplugin': '{"FileVersion": 3,}'})
+        assert lv == 'review' and fs[0]['rule'] == 'Could not inspect', fs
+
+        # padding a file past the size that is loaded is not a way to a lower level
+        pad = ' ' * BIG
+        for name in ('unreal/Plugins/P/P.uplugin', 'unreal/P.uproject'):
+            assert level({name: steps[:-1] + pad + '}'})[0] == 'danger', name
+            assert level({name: '{"FileVersion": 3' + pad + '}'})[0] == 'danger', name
+        for enc in ('utf-8', 'utf-16'):
+            assert level({'unreal/Config/DefaultEngine.ini': ('[x]\n' + pad + '\n+ExecCmds=py a.py\n').encode(enc)})[0] == 'danger', enc
+        assert level({'unreal/Config/DefaultEngine.ini': '[x]\n' + pad})[0] == 'review'
+        lv, fs = level({'raw/tool.py': '#' + pad + '\nimport subprocess\n'})
+        assert lv == 'danger' and fs[0]['detail'] == 'uses subprocess', fs
+        assert level({'raw/tool.py': '#' + pad + '\nmysubprocesses = 1\n'})[0] == 'review'
+        # a word that lies across two pieces is found; the end of a longer word, carried over to the next piece
+        # (the last 64 characters are), is not taken for a word of its own
+        assert level({'raw/tool.py': '#' * (BIG - 12) + '\nimport subprocess\n'})[1][0]['detail'] == 'uses subprocess'
+        assert level({'raw/tool.py': '#' * (BIG - 65) + 'xsubprocess' + ' ' * 54 + '\n' * 10})[0] == 'review'
+    print('safety_scan.py: ok')
 
 
 if __name__ == '__main__':
