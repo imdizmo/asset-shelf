@@ -19,7 +19,7 @@ namespace AssetShelf;
 /// Prop Generator's layout: a top bar (brand, File/View/Help, the search, Send to Blender and Send to Unreal), the
 /// filters down the left, kind tabs over the picture grid in the middle, the picked asset down the right, a status bar.
 /// </summary>
-public sealed class MainWindow : Window
+public sealed partial class MainWindow : Window
 {
     private static readonly (string Kind, string Plural)[] TabKinds =
     [
