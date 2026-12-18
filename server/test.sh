@@ -1,26 +1,40 @@
 #!/usr/bin/env bash
 # The server's check: runs it on loopback with a made-up library and team list, and tries each route with curl.
 # SHELF_BIN=<a ShelfServer program> checks that one instead (a released, trimmed build behaves differently).
+# SHELF_TEST_DIR and SHELF_TEST_PORT move its scratch folder and its port (two checks can then run side by side).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-s="${HOME}/.cache/asset-shelf/scratch/server-test"
+s="${SHELF_TEST_DIR:-${HOME}/.cache/asset-shelf/scratch/server-test}"
+[[ ! -d "$s" ]] || chmod -R u+rwX "$s"   # a run that stopped half-way can leave the folder it made unreadable
 rm -rf "${s:?}"; mkdir -p "$s/lib/index/P1/thumbs" "$s/lib/packs/P1/unreal/Content" "$s/store"
 echo '{"title":"P1"}' > "$s/lib/index/P1/pack.json"; echo thumb > "$s/lib/index/P1/thumbs/a.png"
 echo data > "$s/lib/packs/P1/unreal/Content/A.uasset"; ln -s /etc/passwd "$s/lib/packs/P1/link"
 echo '{"version":1,"members":[{"login":"me@x","name":"Me","role":"member"},{"login":"obs@x","name":"O","role":"observer"}]}' > "$s/team.json"
 dotnet build -c Release "$root/server/ShelfServer" -v q -nologo >/dev/null
-port=18781; u="http://127.0.0.1:$port"
+port="${SHELF_TEST_PORT:-18781}"; u="http://127.0.0.1:$port"
 start() { SHELF_DEV_LOGIN="$1" "${SHELF_BIN:-$root/server/ShelfServer/bin/Release/net10.0/ShelfServer}" --listen 127.0.0.1:$port --library "$s/lib" --store "$s/store" --team "$s/team.json" --max-upload 100000 >>"$s/log" 2>&1 & spid=$!; for _ in $(seq 50); do curl -s "$u/team/whoami" >/dev/null && return; sleep 0.1; done; }
 trap 'kill $spid 2>/dev/null' EXIT
 code() { curl -s -o "$s/out" -w '%{http_code}' "$@"; }
 want() { [[ "$1" == "$2" ]] || { echo "FAIL $3: got $1 want $2: $(cat "$s/out")"; exit 1; }; echo "ok $3"; }
+# storage sizes are measured on a background thread from the start: a file that cannot be read (counted as 0) and a
+# folder too deep to open (that area is given up for this round, with one line in the log) must not end the server
+mkdir -p "$s/store/maps/not.an.id/in" "$s/store/lfs"; echo x > "$s/store/maps/not.an.id/in/f"; chmod 444 "$s/store/maps/not.an.id/in"
+python3 -I -c 'import os,sys; os.chdir(sys.argv[1]); [(os.mkdir("d"*200), os.chdir("d"*200)) for _ in range(22)]' "$s/store/lfs"
 start me@x
+for _ in $(seq 100); do curl -s "$u/team/server" | grep -q '"measuredAt":"' && break; sleep 0.1; done
+want "$(code $u/team/server)" 200 sizes-survive-bad-files; grep -q '"measuredAt":"' "$s/out"; grep -q '"lfs":null' "$s/out"; grep -q '"maps":[0-9]' "$s/out"
+[[ $(grep -c 'storage sizes: lfs not measured' "$s/log") == 1 ]] && echo "ok sizes-failure-logged" || { echo "FAIL the failed measuring is not in the log once"; exit 1; }
+chmod 755 "$s/store/maps/not.an.id/in"; rm -rf "$s/store/maps/not.an.id" "$s/store/lfs"
 want "$(code $u/team/whoami)" 200 whoami; grep -q '"role":"member"' "$s/out"
 want "$(code -H "Host: anything.example" $u/healthz)" 200 healthz; [[ "$(cat "$s/out")" == ok ]]
 grep -q "SHELF_LISTENING $port" "$s/log" && echo "ok ready-line"
-want "$(code -H "Host: rebound.example:$port" -X DELETE -H 'X-Jatify: 1' $u/team/projects/game)" 421 other-host-refused
+want "$(code -H "Host: rebound.example:$port" -X DELETE -H 'X-Jatify: 1' $u/team/projects/game)" 421 other-host-refused; ! grep -q "127.0.0.1\|localhost\|$port" "$s/out" || { echo "FAIL the 421 answer names the server's hosts: $(cat "$s/out")"; exit 1; }
 want "$(code -H "Host: localhost:$port" $u/team/whoami)" 200 localhost-host
 want "$(code $u/team/projects)" 200 projects-none; grep -q '"projects":\[\]' "$s/out"
+hdr() { curl -s -o /dev/null -D "$s/hdr" "$@"; grep -qi '^X-Content-Type-Options: nosniff' "$s/hdr" && grep -qi "^Content-Security-Policy: frame-ancestors 'none'" "$s/hdr"; }
+for r in /healthz /team/whoami /review /review/view /m/ /library/P1/index/thumbs/a.png /nothing-here; do hdr "$u$r" || { echo "FAIL $r is answered without nosniff or frame-ancestors"; exit 1; }; done
+hdr -H "Host: rebound.example:$port" $u/team/whoami || { echo "FAIL the 421 answer has no nosniff or frame-ancestors"; exit 1; }; echo "ok headers-on-every-answer"
+hdr $u/m/; grep -qi "^Content-Security-Policy: default-src 'self'" "$s/hdr" && echo "ok phone-page-keeps-its-own-policy" || { echo "FAIL the phone page lost its content policy"; exit 1; }
 mkdir -p "$s/store/review/models/Kit"; echo glb > "$s/store/review/models/Kit/Wall.glb"
 want "$(code $u/review)" 200 review-page; grep -q '<model-viewer' "$s/out"
 want "$(code $u/review/model-viewer.min.js)" 200 review-viewer
@@ -94,6 +108,18 @@ want "$(code -X PUT --data-binary @"$s/big.zip" "$u/maps/abc")" 413 too-big
 want "$(code -X PUT --data-binary 'nope' "$u/maps/abc")" 400 not-zip
 want "$(code -X PUT --data-binary @"$s/cut.zip" "$u/maps/abc")" 400 cut-zip
 want "$(code -X PUT --data-binary @"$s/z.zip" "$u/maps/a.b")" 400 bad-id
+want "$(code -X PUT --data-binary @"$s/z.zip" "$u/maps/nl%0A")" 400 newline-id-refused; [[ $(ls "$s/store/maps" | grep -c .) == 1 ]] || { echo "FAIL an id ending in a newline made a folder"; exit 1; }
+want "$(code -X POST -H Content-Type:application/zip --data-binary @"$s/z.zip" "$u/team/crashes?tool=t%0A&version=1&os=linux")" 400 newline-tool-refused
+want "$(code "$u/lfs/game%0A/locks")" 404 newline-project-refused
+L='-H Content-Type:application/vnd.git-lfs+json'
+want "$(code -X POST $L -d '{"path":"Big.uasset"}' $u/lfs/game/locks)" 201 lfs-lock
+lid=$(sed -E 's/.*"id":"([0-9a-f]{32})".*/\1/' "$s/out")
+want "$(code -X POST -d 'force=false' "$u/lfs/game/locks/$lid/unlock")" 415 lfs-unlock-form-post-refused
+want "$(code -X POST -H 'Content-Type: text/plain' -d '{}' "$u/lfs/game/locks/$lid/unlock")" 415 lfs-unlock-plain-text-refused
+want "$(code -X POST "$u/lfs/game/locks/$lid/unlock")" 415 lfs-unlock-no-type-refused
+want "$(code $u/lfs/game/locks)" 200 lfs-lock-still-held; grep -q "\"id\":\"$lid\"" "$s/out"
+want "$(code -X POST $L -d '{}' "$u/lfs/game/locks/$lid/unlock")" 200 lfs-unlock
+want "$(code $u/lfs/game/locks)" 200 lfs-lock-gone; ! grep -q "$lid" "$s/out"
 want "$(code $u/maps)" 200 list; grep -q '"name":"Town2"' "$s/out"
 want "$(code $u/maps/abc/pack)" 200 download; cmp -s "$s/out" "$s/z.zip"
 want "$(code "$u/maps/abc/pack?version=1")" 200 download-v1
@@ -115,10 +141,13 @@ log("a.playlog.gz", "3fa9c1d2", "2026-11-18T20:14:03Z")
 log("b.playlog.gz", "0badcafe", "2026-11-18T21:00:00Z", b'{"t":13.0,"e":"pos"' )   # a torn last line
 log("other.playlog.gz", "3fa9c1d2", "2026-11-18T20:14:03Z", game="othergame")
 log("badplayer.playlog.gz", "Bob", "2026-11-18T20:14:03Z")
-with gzip.open(f"{s}/bomb.playlog.gz", "wb") as f:   # unpacks past 200 MB
-    f.write((json.dumps({"playlog": 1, "game": "zone", "player": "deadbeef", "started": "2026-11-18T22:00:00Z"}) + "\n").encode())
-    line = b'{"t":1,"e":"pos"}\n' * 100000
-    for _ in range(int(210e6 / len(line)) + 1): f.write(line)
+def big(name, player, size):   # a header, then position samples up to size bytes unpacked
+    with gzip.open(f"{s}/{name}", "wb") as f:
+        f.write((json.dumps({"playlog": 1, "game": "zone", "player": player, "started": "2026-11-18T22:00:00Z"}) + "\n").encode())
+        line = b'{"t":1,"e":"pos"}\n' * 100000
+        for _ in range(int(size / len(line)) + 1): f.write(line)
+big("long.playlog.gz", "0123abcd", 25e6)   # a long session: about the most a game writes
+big("bomb.playlog.gz", "deadbeef", 70e6)   # a small file that unpacks past what the server reads (64 MB)
 PY
 P="-H Content-Type:application/gzip"
 want "$(code -X POST $P --data-binary @"$s/a.playlog.gz" "$u/team/playlogs?game=zone&build=abc")" 201 playlog-sent
@@ -132,7 +161,9 @@ want "$(code -X POST $P --data-binary @"$s/other.playlog.gz" "$u/team/playlogs?g
 want "$(code -X POST $P --data-binary @"$s/badplayer.playlog.gz" "$u/team/playlogs?game=zone&build=abc")" 400 playlog-bad-player
 want "$(code -X POST $P --data-binary 'plain text' "$u/team/playlogs?game=zone&build=abc")" 400 playlog-not-gzip
 want "$(code -X POST $P --data-binary @"$s/a.playlog.gz" "$u/team/playlogs?game=../x&build=abc")" 400 playlog-bad-game
-want "$(code -X POST $P --data-binary @"$s/bomb.playlog.gz" "$u/team/playlogs?game=zone&build=abc")" 201 playlog-bomb; grep -q '"partial":true' "$s/out"
+want "$(code -X POST $P --data-binary @"$s/long.playlog.gz" "$u/team/playlogs?game=zone&build=abc")" 201 playlog-long-session; grep -q '"partial":false' "$s/out"
+want "$(code -X POST $P --data-binary @"$s/bomb.playlog.gz" "$u/team/playlogs?game=zone&build=abc")" 413 playlog-unpacks-too-big; grep -q 'once unpacked' "$s/out"
+! ls -a "$s/store/playlogs/zone" | grep -q deadbeef && echo "ok playlog-too-big-not-kept" || { echo "FAIL the oversized playlog left a file"; exit 1; }
 want "$(code "$u/team/playlogs?game=zone")" 200 playlog-list; ! grep -q sentBy "$s/out"; grep -q 0badcafe "$s/out"
 want "$(code "$u/team/playlogs/$plid")" 200 playlog-download; cmp -s "$s/out" "$s/a.playlog.gz"
 want "$(code -X DELETE "$u/team/playlogs/$plid")" 400 playlog-delete-needs-header
@@ -233,6 +264,13 @@ want "$(code -X PUT -H 'X-Jatify: 1' -H 'Content-Type: text/plain' -d '{"git":"h
 want "$(code $u/team/projects)" 200 project-list; grep -q '"name":"New 2"' "$s/out"; grep -q '"id":"game"' "$s/out"
 grep -q '"lfs": "game"' "$s/projects.json" && echo "ok project-file-keeps-lfs-name"
 grep -q '"bad id"' "$s/projects.json" && echo "ok project-file-keeps-hand-entries" || { echo "FAIL a hand-written entry was dropped"; exit 1; }
+# the id comes from the address: one that is only an id once trimmed or cut to 64 was saved as a second "game" row
+P='{"git":"https://example.com/n.git","setup":"setup.py"}'
+want "$(code -X PUT $J -d "$P" "$u/team/projects/game%0A")" 400 project-newline-id; grep -q 'id must be' "$s/out"
+want "$(code -X PUT $J -d "$P" "$u/team/projects/game%20")" 400 project-space-id
+want "$(code -X PUT $J -d "$P" "$u/team/projects/$(printf 'a%.0s' $(seq 65))")" 400 project-long-id
+want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/projects/game%0A")" 404 project-delete-newline-id
+python3 -I -c 'import json,sys; ids=[str(p.get("id")) for p in json.load(open(sys.argv[1]))["projects"]]; assert [i.strip() for i in ids].count("game")==1 and not any(i.startswith("aaaa") for i in ids) and "The Game" in open(sys.argv[1]).read(), ids' "$s/projects.json" && echo "ok project-odd-ids-not-saved" || { echo "FAIL an id that is not one was saved as a project"; exit 1; }
 head -c 3000000 /dev/zero | tr '\0' ' ' > "$s/big.json"
 want "$(code -X PUT -H 'X-Jatify: 1' -H 'Content-Type: application/json' -H 'Transfer-Encoding: chunked' --data-binary @"$s/big.json" "$u/team/projects/newp")" 400 project-chunked-too-big
 want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/projects/newp")" 200 project-delete

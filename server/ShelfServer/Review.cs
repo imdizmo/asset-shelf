@@ -23,10 +23,10 @@ public static partial class Review
     const int MaxText = 4000, MaxNotes = 5000, MaxReplies = 50;
     static readonly Lock Gate = new();
 
-    [GeneratedRegex(@"^[A-Za-z0-9_][A-Za-z0-9_ .()-]{0,119}$")]
+    [GeneratedRegex(@"^[A-Za-z0-9_][A-Za-z0-9_ .()-]{0,119}\z")]
     private static partial Regex NameRule();
 
-    [GeneratedRegex("^[0-9a-f]{12}$")]
+    [GeneratedRegex(@"^[0-9a-f]{12}\z")]
     private static partial Regex IdRule();
 
     static string Root => Path.Combine(Server.Store, "review");

@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AssetShelf;
+using Microsoft.AspNetCore.Http;
 
 namespace ShelfServer;
 
@@ -228,7 +229,7 @@ static class Phone
         res.Headers["Cache-Control"] = cache ? "max-age=86400" : "no-cache";
         if (mime.StartsWith("text/html", StringComparison.Ordinal))
         {
-            res.Headers["Content-Security-Policy"] = Csp;
+            res.Headers.Append("Content-Security-Policy", Csp);  // a second policy beside the one every answer carries, not in its place
         }
 
         await s.CopyToAsync(res.OutputStream);

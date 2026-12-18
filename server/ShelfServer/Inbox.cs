@@ -23,13 +23,13 @@ public sealed partial class Inbox(string area, string noun, Func<string, JsonObj
     const int MaxCount = 500;
     readonly Lock Gate = new();
 
-    [GeneratedRegex("^[a-z0-9-]{1,32}$")]
+    [GeneratedRegex(@"^[a-z0-9-]{1,32}\z")]
     private static partial Regex ToolRule();
 
-    [GeneratedRegex("^[0-9A-Za-z.+-]{1,40}$")]
+    [GeneratedRegex(@"^[0-9A-Za-z.+-]{1,40}\z")]
     private static partial Regex VersionRule();
 
-    [GeneratedRegex("^[a-z0-9-]{1,32}/[0-9]{8}-[0-9]{6}(-[0-9]+)?-[A-Za-z0-9._@-]{1,100}\\.zip$")]
+    [GeneratedRegex(@"^[a-z0-9-]{1,32}/[0-9]{8}-[0-9]{6}(-[0-9]+)?-[A-Za-z0-9._@-]{1,100}\.zip\z")]
     private static partial Regex IdRule();
 
     string Root => Path.Combine(Server.Store, area);
@@ -249,7 +249,7 @@ public static class Suggestion
             }
 
             string lower = e.FullName.ToLowerInvariant();
-            if (!Regex.IsMatch(e.FullName, "^[A-Za-z0-9._-]{1,80}$") || e.FullName.StartsWith('.') || !(lower.EndsWith(".png") || lower.EndsWith(".jpg") || lower.EndsWith(".jpeg")))
+            if (!Regex.IsMatch(e.FullName, @"^[A-Za-z0-9._-]{1,80}\z") || e.FullName.StartsWith('.') || !(lower.EndsWith(".png") || lower.EndsWith(".jpg") || lower.EndsWith(".jpeg")))
             {
                 throw new InvalidDataException($"Only suggestion.txt and screenshots (.png, .jpg) may be in a suggestion, with plain names: not {Untrusted(e.FullName)}.");
             }
