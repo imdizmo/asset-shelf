@@ -180,6 +180,7 @@ public static partial class GodotSender
         }
 
         using (p)
+        using (Run.KillAfter(p, Run.BlenderTimeout, $"{part.Item.Name}: to .glb"))  // as every other Blender step: not for ever
         {
             Task<string> err = p.StandardError.ReadToEndAsync();
             string output = await p.StandardOutput.ReadToEndAsync().ConfigureAwait(false);
