@@ -267,6 +267,9 @@ public sealed class Provenance
         creator = p?.Source.Creator is { Length: > 0 } c ? c : item.Pack.Seller,
         licence = p is null ? item.Pack.Licence : string.Join(" ", new[] { p.Licence.Name, p.Licence.Tier }.Where(x => x.Length > 0)),
         licenceSaved = p?.Licence.Copies.LastOrDefault()?.Saved ?? "",
+        // what shelf licences builds a project's credits from
+        credit = p?.Licence.Credit ?? "",
+        conditions = p?.Licence.Conditions ?? [],
         acquired = p?.Acquired.Date ?? item.Pack.Acquired,
         sent = DateTime.Now.ToString("yyyy-MM-dd"),
         to = target,

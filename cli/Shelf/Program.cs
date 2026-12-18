@@ -23,6 +23,8 @@ public static class Cli
                 ["pull", .. var rest] => await PullAll(rest),
                 ["install-skill"] => InstallSkill(),
                 ["prep", var id, .. var rest] => await Prep(id, rest),
+                ["licences", .. var rest] => await Licences.Run(rest),
+                ["mcp"] => await Mcp.Run(),
                 _ => Usage(),
             };
         }
@@ -53,6 +55,9 @@ public static class Cli
               shelf prep <asset id> --to <folder> [--check] [--fix] [--max-tris N] [--lods 0-4] [--collision]
                          [--target unreal|godot|groundwork|blender] [--json]   (needs Blender; the asset is only read)
               shelf install-skill            (puts the asset-shelf skill in ~/.claude/skills)
+              shelf licences --project <folder> [--out <file>] [--json]
+                                             (the project's third-party licences file, in Markdown: every pack sent or pulled into it)
+              shelf mcp                      (a Model Context Protocol server on stdin/stdout: the commands above as tools for an AI agent)
             An asset id is <pack id>/<asset path>, as search prints it. Kinds: Mesh, Character, Animation, VFX, Sound,
             Blueprint, Map, Material, Texture, Other.
             """);
@@ -762,7 +767,10 @@ public static class Cli
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-        File.Copy(src, dest);
+        // through a .part file (as Send to Unreal copies): a pull that is stopped half-way never leaves a cut-off file
+        // under the real name, which the next pull would take for done
+        File.Copy(src, dest + ".part", overwrite: true);
+        File.Move(dest + ".part", dest);
         return true;
     }
 

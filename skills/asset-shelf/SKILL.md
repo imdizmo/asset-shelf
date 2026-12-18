@@ -1,6 +1,6 @@
 ---
 name: asset-shelf
-description: Find, check and pull 3D assets (meshes, characters, animations, effects, sounds, materials, Unreal packs and loose FBX/glTF files) from the user's Asset Shelf library with the `shelf` command. Use when the user asks for assets for a game, level or prototype, asks what they own ("do we have a medieval tavern?"), asks about an asset's licence or where it came from, or wants an asset copied into a project.
+description: Find, check and pull 3D assets (meshes, characters, animations, effects, sounds, materials, Unreal packs and loose FBX/glTF files) from the user's Asset Shelf library with the `shelf` command or its MCP server (`shelf mcp`). Use when the user asks for assets for a game, level or prototype, asks what they own ("do we have a medieval tavern?"), asks about an asset's licence or where it came from, wants an asset copied into a project, or wants the project's third-party licences or credits file.
 ---
 
 # The asset library (Asset Shelf)
@@ -12,6 +12,14 @@ Shelf app shows, the team's library when a team server is set.
 Run it as `shelf ...` if it is on the PATH. Otherwise it sits next to the Asset Shelf app (a release folder), or in a
 checkout at `cli/Shelf` (`dotnet run --project cli/Shelf -- ...`). If it says there is no library, the user has to set
 up Asset Shelf first; don't do it for them.
+
+**As MCP tools.** `shelf mcp` is the same command as a Model Context Protocol server on stdin/stdout, for agents that
+take MCP servers (Claude Code: `claude mcp add asset-shelf -- shelf mcp`, with the full path to `shelf` when it is not
+on the PATH). Its tools are `find`, `search`, `show`, `packs`, `views`, `pull` and `licences`, with the options below
+as arguments (`kind`, `fit`, `hide`, `sound` and pull's `ids` are lists; pull's `to` and licences' `project` are full
+paths), and each answers with the command's `--json` data. When those tools are there, use them instead of running
+`shelf`; everything in this file holds for both. `pull` takes `force` only as its own argument, and the rule at the end
+of this file is the same: never on your own.
 
 **Never copy files out of the library by hand.** `pull` also records where the asset came from and copies its licence
 text, so the project can show its right to use it.
@@ -87,6 +95,18 @@ shelf pull <asset id> --to <folder> --format raw        # a loose file (FBX, glT
 never overwritten. Each pull adds a line to `<folder>/AssetShelf.provenance.jsonl` and copies the pack's licence text
 to `<folder>/licences/<pack id>.txt`. Keep both in the project. Some assets (effects, blueprints, maps) can only go
 into an Unreal project.
+
+**The project's licences file.** `shelf licences --project <project folder>` prints the project's third-party licences
+in Markdown, and `--out THIRD-PARTY-LICENCES.md` writes them (it replaces only a file it wrote itself): every pack an
+asset was sent or pulled from, with its creator, licence, the credit line where the licence asks for one, conditions
+such as `no-ai-training`, source page and dates, and the credit lines together at the top for the game's credits. It
+reads the `AssetShelf.provenance.jsonl` lists in the project folder and the folders inside it (not folders whose name
+starts with a dot, nor an Unreal or Unity project's own cache folders), so run it after pulling and whenever the user
+asks what the project owes credit for. Give it one game project's folder, not a folder of several: the search for
+lists is limited, and when it stops early or a list cannot be read, a note says so (on stderr, `notes` in `--json`):
+packs may then be missing from the file, so pass the note on. A credit it reports as missing or not recorded is for
+the user to settle: say so, don't write one for them. `--json` (and the MCP tool `licences`) gives the same per pack,
+with the Markdown text in `markdown`.
 
 **Mesh prep** (needs Blender; skip it if `shelf prep` says Blender is missing): `shelf prep <asset id> --to <folder>
 --check` reports what is wrong with a model (holes, faces turned the wrong way, stray fragments, triangles, size).
