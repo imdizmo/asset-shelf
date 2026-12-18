@@ -3,12 +3,16 @@
 The app writes a job (a small JSON file: the model files and a folder of textures) into the outbox folder
 (ASSET_SHELF_OUTBOX, or ~/.cache/asset-shelf/outbox). This add-on looks there every second, imports each job's
 files into the open scene in a collection named after the asset, links loose textures it can match, and moves the
-job to outbox/done/.
+job to outbox/done/. A job that fails goes to outbox/failed/ with <job>.error.txt beside it (why it failed): moving the
+.json back into the outbox tries it again.
 """
 import json
 import os
 import difflib
 import re
+import struct
+import traceback
+from urllib.parse import unquote
 
 import bpy
 
@@ -42,10 +46,69 @@ PACKED = {'orm': {'G': 'Roughness', 'B': 'Metallic'}, 'mra': {'R': 'Metallic', '
           **{f'rough_{c.lower()}': {c: 'Roughness'} for c in 'RGB'}, **{f'metal_{c.lower()}': {c: 'Metallic'} for c in 'RGB'}}
 WORD = re.compile(r'[a-z]{3,}')
 NOISE = {'mat', 'material', 'inst', 'instance', 'tex', 'texture', 'master'}
+# a matched picture is read whole into memory: one over either limit is skipped. The pixel limit is an 8K square (a
+# small file can unpack to gigabytes); the byte limit is what an 8K picture takes on disk at its largest
+MAX_PICTURE_BYTES = 512 << 20
+MAX_PICTURE_PIXELS = 8192 * 8192
 
 
 def outbox():
     return os.environ.get('ASSET_SHELF_OUTBOX') or os.path.expanduser('~/.cache/asset-shelf/outbox')
+
+
+def check_gltf(path):
+    """Raises ValueError when a glTF file (.gltf, or a .glb's JSON part) names a file outside its own folder. Blender's
+    importer joins every buffer and image "uri" to the model's folder and reads whatever is there, so a model from a
+    stranger could pull any file of this computer in as geometry or as a picture, and out again in what is exported.
+    A uri is resolved every way an importer may read it, then with ".." and links followed."""
+    with open(path, 'rb') as f:
+        data = f.read(20)
+        if data[:4] == b'glTF':  # binary: a 12-byte header, then the JSON chunk (length, type, text)
+            length, kind = struct.unpack('<I4s', data[12:20]) if len(data) == 20 else (0, b'')
+            if kind != b'JSON':
+                raise ValueError(f'{os.path.basename(path)} is not a glTF file')
+            data = f.read(length)
+        else:
+            data += f.read()
+    doc = json.loads(str(data, encoding='utf-8'))
+    folder = os.path.dirname(os.path.abspath(path))
+    root = os.path.normcase(os.path.realpath(folder)).rstrip(os.sep) + os.sep
+    todo = [doc]
+    while todo:  # every "uri" of the file, wherever it is (buffers, images, extensions)
+        node = todo.pop()
+        if isinstance(node, list):
+            todo.extend(node)
+        elif isinstance(node, dict):
+            todo.extend(node.values())
+            uri = node.get('uri')
+            # the importer reads a data: uri from memory only when it is base64; any other is opened as a file name
+            if not isinstance(uri, str) or (uri.startswith('data:') and ';base64,' in uri):
+                continue
+            # Blender 5.3's importer swaps backslashes and collapses ".." before it opens the file; one that joins the
+            # uri as it is does neither, and the two part ways behind a linked folder or a folder with a backslash in
+            # its name. Which of them another Blender does is not known here, so every reading has to stay inside
+            for name in map(unquote, {uri, uri.replace('\\', '/')}):
+                for reading in {name, os.path.normpath(name)}:
+                    real = os.path.realpath(os.path.join(folder, reading))
+                    if not os.path.normcase(real).startswith(root):
+                        raise ValueError(f'{os.path.basename(path)} points to a file outside its own folder ({uri[:200]}): not imported')
+
+
+def no_auto_run():
+    """Switches Blender's Auto Run Python Scripts off for the rest of this session, when it is on. It is not put back:
+    put back, a driver or script that came in with a pack's .blend and was missed would run at once. The saved
+    preferences are left as they were (the switch alone must not make Blender write them)."""
+    if not bpy.app.autoexec:
+        return
+    prefs = bpy.context.preferences
+    dirty = prefs.is_dirty
+    prefs.filepaths.use_scripts_auto_execute = False
+    prefs.is_dirty = dirty
+    if bpy.app.autoexec:  # started with --enable-autoexec, which wins over the preference
+        print('Asset Shelf: this Blender was started with --enable-autoexec, so Auto Run Python Scripts stays on')
+    else:
+        print('Asset Shelf: Auto Run Python Scripts is off for the rest of this Blender session, because a .blend from '
+              'the library came in (Preferences > Save & Load turns it back on)')
 
 
 def import_file(path):
@@ -53,34 +116,47 @@ def import_file(path):
     if ext == '.fbx':
         bpy.ops.import_scene.fbx(filepath=path)
     elif ext in ('.glb', '.gltf'):
+        check_gltf(path)
         bpy.ops.import_scene.gltf(filepath=path)
     elif ext == '.obj':
         bpy.ops.wm.obj_import(filepath=path)
     elif ext == '.blend':
-        # a pack's .blend may carry drivers or scripts: no auto-run while it comes in (preferences not saved)
-        prefs = bpy.context.preferences.filepaths
-        was = prefs.use_scripts_auto_execute
-        prefs.use_scripts_auto_execute = False
-        before = all_ids()
-        try:
-            with bpy.data.libraries.load(path, link=False) as (src, dst):
-                dst.objects = src.objects
-            # Python-expression drivers would still run later if auto-run is on in this Blender: drop every one that
-            # came in, on any new data block, its node tree and its shape keys
-            for idb in all_ids() - before:
-                for holder in filter(None, (idb, getattr(idb, 'node_tree', None), getattr(idb, 'shape_keys', None))):
-                    ad = getattr(holder, 'animation_data', None)
-                    for fc in list(ad.drivers) if ad else []:
-                        if fc.driver.type == 'SCRIPTED':
-                            ad.drivers.remove(fc)
-        finally:
-            prefs.use_scripts_auto_execute = was
-        for o in dst.objects:
-            if o is not None:
-                bpy.context.scene.collection.objects.link(o)
-                o.select_set(True)
+        # a pack's .blend may carry drivers or scripts: nothing of it may run, now or when the scene is opened again
+        no_auto_run()
+        for o in load_blend(path):
+            bpy.context.scene.collection.objects.link(o)
+            o.select_set(True)
     else:
         raise ValueError(f'cannot import {ext}')
+
+
+def load_blend(path):
+    """Brings the objects of a .blend into the open file and returns them, with nothing left that could run. Raises
+    ValueError, and leaves nothing behind, when the .blend links data from another .blend."""
+    before = all_ids()
+    with bpy.data.libraries.load(path, link=False) as (src, dst):
+        dst.objects = src.objects
+    new = all_ids() - before
+    # linked data stays in the file it is linked from, which can be any .blend of this computer: its text blocks and
+    # drivers can only be switched off in memory, and are read again as they were the next time the scene is opened
+    linked = sorted({os.path.basename(i.library.filepath) for i in new
+                     if i.library is not None and not isinstance(i, bpy.types.Library)})
+    if linked:
+        bpy.data.batch_remove(new)
+        raise ValueError(f'{os.path.basename(path)} links data from another .blend ({", ".join(linked[:3])}): not imported')
+    for idb in new:
+        # a text block marked Register runs when the file it sits in is opened: one can come in with an object (a
+        # custom property pointing at it is enough) and would run the next time the user opens their own scene
+        if isinstance(idb, bpy.types.Text):
+            idb.use_module = False
+        # Python-expression drivers run whenever auto-run is on: drop every one that came in, on any new data
+        # block, its node tree and its shape keys
+        for holder in filter(None, (idb, getattr(idb, 'node_tree', None), getattr(idb, 'shape_keys', None))):
+            ad = getattr(holder, 'animation_data', None)
+            for fc in list(ad.drivers) if ad else []:
+                if fc.driver.type == 'SCRIPTED':
+                    ad.drivers.remove(fc)
+    return [o for o in dst.objects if o is not None]
 
 
 def all_ids():
@@ -109,11 +185,42 @@ def words(s):
     return set(WORD.findall(s.lower())) - NOISE
 
 
+_checked = {}  # picture file -> why it is skipped (None: it is fine), for the import going on
+
+
+def too_big(path):
+    """Why this picture is not read into Blender, or None when it is fine; said once in the log. The pixel count comes
+    from the file's header, through OpenImageIO (Blender ships it); without it only the bytes are checked."""
+    if path not in _checked:
+        why = None
+        try:
+            size = os.path.getsize(path)
+            if size > MAX_PICTURE_BYTES:
+                why = f'{size >> 20} MB, over the {MAX_PICTURE_BYTES >> 20} MB limit'
+            else:
+                import OpenImageIO as oiio
+                head = oiio.ImageInput.open(path)
+                if head is not None:
+                    w, h = head.spec().width, head.spec().height
+                    head.close()
+                    if w * h > MAX_PICTURE_PIXELS:
+                        why = f'{w} x {h} pixels, over the limit of {MAX_PICTURE_PIXELS // 1000000} million'
+        except Exception:  # noqa: BLE001 - not there, not readable, no OpenImageIO: Blender deals with the file itself
+            pass
+        _checked[path] = why
+        if why:
+            print(f'asset shelf: skipped the picture {os.path.basename(path)}: {why}')
+    return _checked[path]
+
+
 def has_holes(img):
     """True when the image's alpha is transparent in more than 1% of its pixels (torn cloth, leaves, fences)."""
     try:
         import numpy as np
         if img is None or img.channels < 4 or img.size[0] == 0:
+            return False
+        if img.size[0] * img.size[1] > MAX_PICTURE_PIXELS:  # a picture that came with the model: not copied out whole
+            print(f'asset shelf: {img.name} is too large to look for holes in ({img.size[0]} x {img.size[1]} pixels)')
             return False
         px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
         img.pixels.foreach_get(px)
@@ -144,6 +251,10 @@ def wire(m, files, by_role, single, unreal, explicit=None):
         return (len(mw & words(name)), num, near['dir'] is not None and os.path.dirname(p) == near['dir'])
 
     def pick(role):
+        p = choose(role)
+        return None if p and too_big(p) else p
+
+    def choose(role):
         if explicit and role in explicit:
             return explicit[role]
         if explicit and explicit.get('only'):
@@ -262,6 +373,10 @@ def drop_outside_images(roots):
     return dropped
 
 
+def slashes(path):
+    return path.replace('\\', '/')
+
+
 def unity_map(files):
     """Unity's own materials for models unpacked from a .unitypackage: Asset Shelf writes materials.unity.json into the
     unity folder ({model path: {material: {role: path}}, "*": by material name}, paths relative to that folder). None
@@ -272,8 +387,9 @@ def unity_map(files):
         for _ in range(12):  # ponytail: a model sits at most this deep under its unity folder
             m = os.path.join(d, 'materials.unity.json')
             if os.path.isfile(m):
-                umap = json.load(open(m))
-                rel = os.path.relpath(os.path.abspath(f), d)
+                # a model's key has forward slashes whatever system wrote the map or reads it
+                umap = {slashes(k): v for k, v in json.load(open(m)).items()}
+                rel = slashes(os.path.relpath(os.path.abspath(f), d))
                 root = os.path.realpath(d) + os.sep
 
                 def inside(v):  # the map is from a stranger's package: only images under its own folder
@@ -302,7 +418,8 @@ def known_materials(files):
             m = os.path.join(d, 'materials.fix.json')
             if os.path.isfile(m):
                 root = os.path.realpath(d) + os.sep
-                for name, roles in json.load(open(m)).get(os.path.relpath(os.path.abspath(f), d), {}).items():
+                fixes = {slashes(k): v for k, v in json.load(open(m)).items()}  # keys as in unity_map
+                for name, roles in fixes.get(slashes(os.path.relpath(os.path.abspath(f), d)), {}).items():
                     for r, v in roles.items():
                         real = os.path.realpath(os.path.join(d, v)) if isinstance(v, str) else ''
                         if r in ('base', 'normal', 'rough') and real.startswith(root) and real.lower().endswith(IMAGES):
@@ -341,6 +458,7 @@ def _link_textures(objects, tex_dir, unreal, given):
     gets the textures whose names share its words (any, when there is only one material)."""
     if not tex_dir or not os.path.isdir(tex_dir):
         return {}
+    _checked.clear()
     files = [os.path.join(d, f) for d, _, fs in os.walk(tex_dir) for f in fs if f.lower().endswith(IMAGES)]
     by_name = {os.path.basename(p).lower(): p for p in files}
     by_role = {}
@@ -372,7 +490,7 @@ def _link_textures(objects, tex_dir, unreal, given):
                     same = [k for k in by_name if role_of(k) == role_of(want) and words(os.path.splitext(k)[0]) & words(os.path.splitext(want)[0])]
                     close = difflib.get_close_matches(want, same, n=1, cutoff=0.6)
                     hit = by_name[close[0]] if close else None
-                if hit:
+                if hit and not too_big(hit):
                     n.image.filepath = hit
                     n.image.reload()
             if unreal and n.type == 'NORMAL_MAP':
@@ -407,21 +525,34 @@ def run_job(path):
     return name, len(new)
 
 
+_stuck = set()  # jobs that could not be moved out of the outbox: left alone, not run again every second
+
+
 def poll():
     box = outbox()
     if os.path.isdir(box):
         for f in sorted(os.listdir(box)):
-            if not f.endswith('.json'):
+            if not f.endswith('.json') or f in _stuck:
                 continue
             path = os.path.join(box, f)
-            done = os.path.join(box, 'done')
-            os.makedirs(done, exist_ok=True)
+            to, why = os.path.join(box, 'done'), None
             try:
                 name, n = run_job(path)
                 print(f'Asset Shelf: imported {name} ({n} objects)')
             except Exception as e:  # a bad job must not stop the bridge
-                print(f'Asset Shelf: {f} failed: {e}')
-            os.replace(path, os.path.join(done, f))
+                # kept where the app and the user can find it, beside why it failed; back in the outbox it runs again
+                to, why = os.path.join(box, 'failed'), f'{e}\n\n{traceback.format_exc()}'
+                print(f'Asset Shelf: {f} failed: {e}. The job and {f[:-5]}.error.txt are in {to}; '
+                      f'move the .json back into {box} to try again')
+            try:
+                os.makedirs(to, exist_ok=True)
+                if why:
+                    with open(os.path.join(to, f[:-5] + '.error.txt'), 'w', encoding='utf-8') as t:
+                        t.write(why[:8000])
+                os.replace(path, os.path.join(to, f))
+            except OSError as e:  # raising here would end the timer, and with it the bridge
+                _stuck.add(f)
+                print(f'Asset Shelf: {f} could not be moved to {to}: {e}')
     return 1.0
 
 
