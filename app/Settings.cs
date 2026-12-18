@@ -10,7 +10,7 @@ public sealed class Settings
     public string Index { get; set; } = "";
     public string UnrealProject { get; set; } = "";
 
-    /// <summary>The split Send button's main target: Unreal, Blender, Unity or Groundwork (the last one used).</summary>
+    /// <summary>The split Send button's main target: Unreal, Blender, Unity, Groundwork or Godot (the last one used).</summary>
     public string LastSend { get; set; } = "Unreal";
 
     /// <summary>The inspector's width (240 to 520).</summary>
@@ -67,6 +67,9 @@ public sealed class Settings
 
     /// <summary>False: &lt;folder&gt;/&lt;pack&gt;/&lt;asset&gt;/. True: the pack's own folders under &lt;folder&gt;.</summary>
     public bool UnityMirrorPack { get; set; }
+
+    /// <summary>The Godot project to send to (the folder holding project.godot); assets go into assets/asset_shelf/ there.</summary>
+    public string GodotProject { get; set; } = "";
 
     public static string FilePath { get; set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "asset-shelf", "settings.json");
