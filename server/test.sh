@@ -16,6 +16,7 @@ start() { SHELF_DEV_LOGIN="$1" "${SHELF_BIN:-$root/server/ShelfServer/bin/Releas
 trap 'kill $spid 2>/dev/null' EXIT
 code() { curl -s -o "$s/out" -w '%{http_code}' "$@"; }
 want() { [[ "$1" == "$2" ]] || { echo "FAIL $3: got $1 want $2: $(cat "$s/out")"; exit 1; }; echo "ok $3"; }
+no() { echo "FAIL $1"; exit 1; }  # "x && echo ok" alone would carry on when x is false: set -e passes over it
 # storage sizes are measured on a background thread from the start: a file that cannot be read (counted as 0) and a
 # folder too deep to open (that area is given up for this round, with one line in the log) must not end the server
 mkdir -p "$s/store/maps/not.an.id/in" "$s/store/lfs"; echo x > "$s/store/maps/not.an.id/in/f"; chmod 444 "$s/store/maps/not.an.id/in"
@@ -27,7 +28,7 @@ want "$(code $u/team/server)" 200 sizes-survive-bad-files; grep -q '"measuredAt"
 chmod 755 "$s/store/maps/not.an.id/in"; rm -rf "$s/store/maps/not.an.id" "$s/store/lfs"
 want "$(code $u/team/whoami)" 200 whoami; grep -q '"role":"member"' "$s/out"
 want "$(code -H "Host: anything.example" $u/healthz)" 200 healthz; [[ "$(cat "$s/out")" == ok ]]
-grep -q "SHELF_LISTENING $port" "$s/log" && echo "ok ready-line"
+grep -q "SHELF_LISTENING $port" "$s/log" && echo "ok ready-line" || no "ready-line"
 want "$(code -H "Host: rebound.example:$port" -X DELETE -H 'X-Jatify: 1' $u/team/projects/game)" 421 other-host-refused; ! grep -q "127.0.0.1\|localhost\|$port" "$s/out" || { echo "FAIL the 421 answer names the server's hosts: $(cat "$s/out")"; exit 1; }
 want "$(code -H "Host: localhost:$port" $u/team/whoami)" 200 localhost-host
 want "$(code $u/team/projects)" 200 projects-none; grep -q '"projects":\[\]' "$s/out"
@@ -152,7 +153,7 @@ PY
 P="-H Content-Type:application/gzip"
 want "$(code -X POST $P --data-binary @"$s/a.playlog.gz" "$u/team/playlogs?game=zone&build=abc")" 201 playlog-sent
 plid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$s/out")
-python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["id"].startswith("zone/") and "-3fa9c1d2-" in d["id"] and d["counts"]["death"]==1 and d["counts"]["quest"]==1 and d["length"]==12.3 and d["ended"]=="quit" and d["map"]["version"]==2 and "sentBy" not in d, d' "$s/out" && echo "ok playlog-facts"
+python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["id"].startswith("zone/") and "-3fa9c1d2-" in d["id"] and d["counts"]["death"]==1 and d["counts"]["quest"]==1 and d["length"]==12.3 and d["ended"]=="quit" and d["map"]["version"]==2 and "sentBy" not in d, d' "$s/out" && echo "ok playlog-facts" || no "playlog-facts"
 want "$(code -X POST $P --data-binary @"$s/a.playlog.gz" "$u/team/playlogs?game=zone&build=abc")" 200 playlog-resent-kept-once; grep -q "\"$plid\"" "$s/out"
 want "$(code -X POST -H 'Content-Type: text/plain' --data-binary @"$s/a.playlog.gz" "$u/team/playlogs?game=zone&build=abc")" 415 playlog-plain-text-refused
 want "$(code -X POST --data-binary @"$s/z.zip" "$u/team/crashes?tool=t&version=1&os=linux")" 415 crash-form-post-refused
@@ -205,16 +206,16 @@ want "$(code $SG --data-binary @"$s/huge.zip" "$u/team/suggestions?tool=t&versio
 want "$(code $u/team/suggestions)" 403 suggestion-list-member
 pre() { curl -s -o /dev/null -D "$s/hdr" -w '%{http_code}' -X OPTIONS -H "Origin: $1" -H 'Access-Control-Request-Method: POST' "$u$2"; }
 want "$(pre "http://127.0.0.1:8780" /team/suggestions)" 204 suggestion-preflight-same-machine; grep -qi '^Access-Control-Allow-Origin: http://127.0.0.1:8780' "$s/hdr"
-pre "http://evil.example:8780" /team/suggestions >/dev/null; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok suggestion-preflight-other-site-refused"
-curl -s -o /dev/null -D "$s/hdr" -H 'Origin: http://127.0.0.1:8780' $u/team/whoami; grep -qi '^Access-Control-Allow-Origin: http://127.0.0.1:8780' "$s/hdr" && echo "ok whoami-readable-by-same-machine-page"
-pre "http://127.0.0.1:9999" /team/suggestions >/dev/null; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok preflight-other-port-refused"
+pre "http://evil.example:8780" /team/suggestions >/dev/null; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok suggestion-preflight-other-site-refused" || no "suggestion-preflight-other-site-refused"
+curl -s -o /dev/null -D "$s/hdr" -H 'Origin: http://127.0.0.1:8780' $u/team/whoami; grep -qi '^Access-Control-Allow-Origin: http://127.0.0.1:8780' "$s/hdr" && echo "ok whoami-readable-by-same-machine-page" || no "whoami-readable-by-same-machine-page"
+pre "http://127.0.0.1:9999" /team/suggestions >/dev/null; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok preflight-other-port-refused" || no "preflight-other-port-refused"
 for r in /library /library/P1/index/thumbs/a.png /maps /props; do curl -s -o /dev/null -D "$s/hdr" -H 'Origin: http://127.0.0.1:8780' "$u$r"; grep -qi '^Access-Control-Allow-Origin: http://127.0.0.1:8780' "$s/hdr" || { echo "FAIL page cannot read $r"; exit 1; }; done; echo "ok page-reads-library-index"
 for r in /library/P1/files /library/P1/files/unreal/Content/A.uasset /maps/abc/pack /team/projects /team/server; do curl -s -o /dev/null -D "$s/hdr" -H 'Origin: http://127.0.0.1:8780' "$u$r"; ! grep -qi '^Access-Control' "$s/hdr" || { echo "FAIL page can read $r"; exit 1; }; done; echo "ok page-cannot-read-files-or-zips"
-curl -s -o /dev/null -D "$s/hdr" -H 'Origin: http://evil.example' $u/team/whoami; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok whoami-not-readable-by-other-site"
-pre "http://127.0.0.1:8780" /team/crashes >/dev/null; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok preflight-only-for-suggestions"
-want "$(curl -s -o "$s/out" -D "$s/hdr" -w '%{http_code}' $SG -H 'Origin: http://127.0.0.1:8780' --data-binary @"$s/sg-ok.zip" "$u/team/suggestions?tool=questlog&version=0.3.0&os=web")" 201 suggestion-from-page; grep -qi '^Access-Control-Allow-Origin: http://127.0.0.1:8780' "$s/hdr" && echo "ok suggestion-page-reads-answer"
+curl -s -o /dev/null -D "$s/hdr" -H 'Origin: http://evil.example' $u/team/whoami; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok whoami-not-readable-by-other-site" || no "whoami-not-readable-by-other-site"
+pre "http://127.0.0.1:8780" /team/crashes >/dev/null; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok preflight-only-for-suggestions" || no "preflight-only-for-suggestions"
+want "$(curl -s -o "$s/out" -D "$s/hdr" -w '%{http_code}' $SG -H 'Origin: http://127.0.0.1:8780' --data-binary @"$s/sg-ok.zip" "$u/team/suggestions?tool=questlog&version=0.3.0&os=web")" 201 suggestion-from-page; grep -qi '^Access-Control-Allow-Origin: http://127.0.0.1:8780' "$s/hdr" && echo "ok suggestion-page-reads-answer" || no "suggestion-page-reads-answer"
 curl -s -o /dev/null -D "$s/hdr" -H 'Origin: http://localhost:8780' $u/team/whoami; ! grep -qi '^Access-Control' "$s/hdr" || { echo "FAIL a one-word name counts as Questlog's page"; exit 1; }; echo "ok whoami-not-readable-by-one-word-name"
-[[ $(ls "$s/store/suggestions/t" 2>/dev/null | wc -l) == 0 ]] && echo "ok suggestion-refused-not-kept"
+[[ $(ls "$s/store/suggestions/t" 2>/dev/null | wc -l) == 0 ]] && echo "ok suggestion-refused-not-kept" || no "suggestion-refused-not-kept"
 python3 -I -c 'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("p/picture.png","PNGDATA"); z.writestr("p/prop.propgen","{}")' "$s/p.zip"
 want "$(code -X PUT --data-binary @"$s/p.zip" "$u/props/p1?name=Crate")" 201 prop
 want "$(code $u/props/p1/picture)" 200 picture; [[ "$(cat "$s/out")" == PNGDATA ]]
@@ -240,14 +241,14 @@ cid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["id"
 want "$(code "$u/team/crashes/$cid")" 200 crash-download; cmp -s "$s/out" "$s/z.zip"
 want "$(code "$u/team/crashes/game-tool/..%2f..%2fteam.json")" 404 crash-traversal
 [[ "$cid" =~ ^game-tool/[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\.zip$ ]] && echo "ok crash-name-has-no-login" || { echo "FAIL crash id $cid"; exit 1; }
-grep -q '"login":"me@x"' "$s/store/crashes/$cid.json" && echo "ok crash-login-in-json"
+grep -q '"login":"me@x"' "$s/store/crashes/$cid.json" && echo "ok crash-login-in-json" || no "crash-login-in-json"
 want "$(code -X DELETE "$u/team/crashes/$cid")" 400 crash-delete-needs-header
 want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/crashes/$cid")" 200 crash-delete
-[[ ! -e "$s/store/crashes/$cid" && ! -e "$s/store/crashes/$cid.json" ]] && echo "ok crash-deleted-both"
+[[ ! -e "$s/store/crashes/$cid" && ! -e "$s/store/crashes/$cid.json" ]] && echo "ok crash-deleted-both" || no "crash-deleted-both"
 want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/crashes/$cid")" 404 crash-delete-again
 want "$(code $u/team/suggestions)" 200 suggestion-list-admin
-curl -s -o /dev/null -D "$s/hdr" -H 'Origin: http://127.0.0.1:8780' $u/team/suggestions; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok suggestion-list-not-readable-by-page"
-python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d if x["tool"]=="asset-shelf"][0]; assert len(d)==3 and r["text"]=="Two shots." and r["screenshots"]==["a.png","b.jpeg"] and r["login"]=="me@x" and r["version"]=="0.4.0", d; print(r["id"])' "$s/out" > "$s/sgid" && echo "ok suggestion-text-in-list"
+curl -s -o /dev/null -D "$s/hdr" -H 'Origin: http://127.0.0.1:8780' $u/team/suggestions; ! grep -qi '^Access-Control' "$s/hdr" && echo "ok suggestion-list-not-readable-by-page" || no "suggestion-list-not-readable-by-page"
+python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d if x["tool"]=="asset-shelf"][0]; assert len(d)==3 and r["text"]=="Two shots." and r["screenshots"]==["a.png","b.jpeg"] and r["login"]=="me@x" and r["version"]=="0.4.0", d; print(r["id"])' "$s/out" > "$s/sgid" && echo "ok suggestion-text-in-list" || no "suggestion-text-in-list"
 sgid=$(cat "$s/sgid")
 want "$(code "$u/team/suggestions/$sgid")" 200 suggestion-download; cmp -s "$s/out" "$s/sg-ok.zip"
 want "$(code -X DELETE -H 'X-Jatify: 1' "$u/team/suggestions/$sgid")" 200 suggestion-delete
@@ -262,7 +263,7 @@ want "$(code -X PUT $J -d '{"git":"https://example.com/n.git","setup":"tools/set
 want "$(code -X PUT -H 'Content-Type: application/json' -d '{"git":"https://example.com/n.git","setup":"s.sh"}' "$u/team/projects/x")" 400 project-needs-header
 want "$(code -X PUT -H 'X-Jatify: 1' -H 'Content-Type: text/plain' -d '{"git":"https://example.com/n.git","setup":"s.sh"}' "$u/team/projects/x")" 400 project-needs-json
 want "$(code $u/team/projects)" 200 project-list; grep -q '"name":"New 2"' "$s/out"; grep -q '"id":"game"' "$s/out"
-grep -q '"lfs": "game"' "$s/projects.json" && echo "ok project-file-keeps-lfs-name"
+grep -q '"lfs": "game"' "$s/projects.json" && echo "ok project-file-keeps-lfs-name" || no "project-file-keeps-lfs-name"
 grep -q '"bad id"' "$s/projects.json" && echo "ok project-file-keeps-hand-entries" || { echo "FAIL a hand-written entry was dropped"; exit 1; }
 # the id comes from the address: one that is only an id once trimmed or cut to 64 was saved as a second "game" row
 P='{"git":"https://example.com/n.git","setup":"setup.py"}'

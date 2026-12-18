@@ -264,7 +264,9 @@ def blend():
 files() if mode == 'files' else blend()
 print('CHECKS DONE', mode)
 PY
-cap=(); command -v systemd-run >/dev/null && cap=(systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0)
+# under a memory cap where systemd can give one: asked, not assumed, since systemd-run is also there in a shell that
+# has no user session (a CI runner, ssh without lingering), where every capped command would fail
+cap=(); command -v systemd-run >/dev/null && systemd-run --user --scope -q true 2>/dev/null && cap=(systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0)
 run() {  # one Blender, capped where it can be; its "ok" lines are shown, everything when it fails
   local out
   if out=$(${cap[@]+"${cap[@]}"} blender -b --factory-startup "${@:2}" --python-exit-code 1 -P "$s/check.py" -- "$root" "$s" "$1" 2>&1) \
