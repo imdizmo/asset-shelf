@@ -3,69 +3,244 @@
 
     index_raw.py --pack <pack>/raw --out <dir>
 
-Archives in <pack>/raw/<format>/ are unpacked beside themselves (<name>.zip -> <name>/), once. Each model file
-becomes one asset in <out>/index.json (same layout as the Unreal index), with a preview in <out>/thumbs/.
+Archives in <pack>/raw/<format>/ are unpacked beside themselves (<name>.zip -> <name>/), once; one that would unpack
+to more than the limits below is left packed and named in the log. Each model file becomes one asset in
+<out>/index.json (same layout as the Unreal index), with a preview in <out>/thumbs/.
 A folder of 2D pictures that belongs to no model (an interface kit, icons, sprites) is one asset too, pictured by a
 contact sheet (needs ImageMagick; .7z, .rar and split zips need 7z).
 """
-import argparse, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile, zipfile
+import argparse, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile, time, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = ('.fbx', '.glb', '.gltf', '.obj', '.blend')
 IMAGES = ('.png', '.jpg', '.jpeg', '.tga', '.tif', '.tiff', '.exr', '.webp')
 
+# What unpacking may put on the library's disk. Real packs stay far below these; a crafted archive (a few kilobytes
+# that unpack to terabytes, or to millions of files) is stopped by them instead of by a full disk.
+UNPACK_TOTAL = 128 << 30   # bytes: all the archives of one pack together, earlier runs' unpacking included
+UNPACK_ENTRY = 32 << 30    # bytes: one file of an archive
+UNPACK_ENTRIES = 500_000   # files and folders of one archive
+LISTING_LINE = 1 << 16     # bytes: one line of 7z's listing (a name and its key); a longer one is no real name
+# ImageMagick, per picture: past memory and map it works from files in its temporary folder, up to disk; a picture
+# that needs more (a small file can declare billions of pixels) gets no place on the sheet.
+MAGICK_LIMITS = (('memory', '1GiB'), ('map', '1GiB'), ('area', '128MP'), ('disk', '8GiB'))
 
-def unpack(raw):
+
+class OverBudget(Exception):
+    """An archive is larger than may be unpacked, by what it declares or by what really came out of it."""
+
+
+def unpack(raw, total=UNPACK_TOTAL, entry=UNPACK_ENTRY, entries=UNPACK_ENTRIES):
     """.zip with Python; .7z, .rar and split zips (.zip + .z01…) with 7z when it is installed. An archive that cannot
-    be read is reported and left alone. Symbolic links an archive brought along are removed."""
-    for d, _, files in os.walk(raw):
+    be read is reported and left alone. Symbolic links an archive brought along are removed.
+    An archive over the limits is skipped and nothing of it is kept. It is judged three times: by the sizes it
+    declares, before anything is written; while it is written (a declared size can be wrong); and by what is on disk
+    at the end. The total is the pack's, not one run's: what earlier runs unpacked is taken off it first, so a pack
+    that is indexed again and again (or an archive inside an archive, which waits for the next run) gets no more."""
+    archives, held, inside = [], set(), None
+    for d, _, files in os.walk(raw):  # top-down: a folder comes before what is in it
+        if not (inside and d.startswith(inside + os.sep)):
+            inside = d if d in held else None
         for f in files:
             src = os.path.join(d, f)
             dest, ext = os.path.splitext(src)
-            if ext.lower() not in ('.zip', '.7z', '.rar') or os.path.isdir(dest):
+            if ext.lower() not in ('.zip', '.7z', '.rar'):
                 continue
+            if not os.path.isdir(dest):
+                archives.append(src)
+            elif not inside:  # unpacked before; one inside another unpacked folder is counted with that one
+                held.add(dest)
+    left = total
+    if archives:  # nothing to unpack: nothing to measure either
+        for folder in held:
             try:
-                if ext.lower() == '.zip' and not os.path.exists(dest + '.z01'):
-                    with zipfile.ZipFile(src) as z:  # extractall drops absolute and '..' parts
-                        z.extractall(dest + '.part')
-                elif shutil.which('7z'):
-                    if not plain_archive(src):
-                        print('not unpacked (it holds links or paths that lead outside):', f)
-                        continue
-                    shutil.rmtree(dest + '.part', ignore_errors=True)  # a fresh folder: nothing in it to write through
-                    subprocess.run(['7z', 'x', '-aos', '-bd', '-o' + dest + '.part', src], check=True, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-                else:
-                    print('not unpacked (7z is not installed):', f)
+                left -= on_disk(folder, left, left, math.inf)[0]
+            except OverBudget:
+                left = 0
+                break
+            except OSError as e:  # the room that is left is not known: nothing more is unpacked this time
+                print(f'nothing unpacked: {os.path.relpath(folder, raw)} could not be measured ({type(e).__name__})')
+                return
+    for src in archives:
+        f = os.path.basename(src)
+        dest, ext = os.path.splitext(src)
+        if os.path.isdir(dest):  # a.zip beside a.7z: the first of them made the folder
+            continue
+        part = dest + '.part'
+        shutil.rmtree(part, ignore_errors=True)  # a fresh folder: nothing in it to write through
+        try:
+            if ext.lower() == '.zip' and not os.path.exists(dest + '.z01'):
+                unzip(src, part, left, entry, entries)
+            elif shutil.which('7z'):
+                declared = plain_archive(src, entries)
+                if declared is None:
+                    print('not unpacked (it holds links or paths that lead outside):', f)
                     continue
-            except Exception as e:
-                print(f'not unpacked: {f} ({type(e).__name__})')
-                shutil.rmtree(dest + '.part', ignore_errors=True)
+                fits(*declared, left, entry, entries)
+                un7z(src, part, left, entry, entries)
+            else:
+                print('not unpacked (7z is not installed):', f)
                 continue
-            if any(os.path.islink(os.path.join(dd, n)) for dd, ds, fs in os.walk(dest + '.part') for n in ds + fs):
-                print('not unpacked (it brought links along):', f)  # whatever the listing said: nothing of it is kept
-                shutil.rmtree(dest + '.part', ignore_errors=True)
-                continue
-            os.rename(dest + '.part', dest)
+            size, links = on_disk(part, left, entry, entries)
+        except OverBudget as e:
+            print(f'not unpacked (over the size limit: {e}):', f)
+            shutil.rmtree(part, ignore_errors=True)
+            continue
+        except Exception as e:
+            print(f'not unpacked: {f} ({type(e).__name__})')
+            shutil.rmtree(part, ignore_errors=True)
+            continue
+        if links:
+            print('not unpacked (it brought links along):', f)  # whatever the listing said: nothing of it is kept
+            shutil.rmtree(part, ignore_errors=True)
+            continue
+        left -= size
+        os.rename(part, dest)
 
 
-def plain_archive(src):
-    """True when 7z lists only ordinary files and folders with relative paths: an archive with a symbolic or hard link,
-    an absolute path or a '..' part could write outside its folder, and is refused."""
-    r = subprocess.run(['7z', 'l', '-slt', '-ba', src], capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)
-    text = r.stdout.replace('\r\n', '\n')
-    if r.returncode or re.search(r'[\x00-\x09\x0b-\x1f\x7f\x85\u2028\u2029]', text):
-        return False  # a control character in a name could fake a line of this listing
-    for line in text.split('\n'):
-        k, _, v = line.partition(' = ')
-        v = v.strip()
-        if k == 'Path' and (v.startswith(('/', '\\')) or re.match(r'[A-Za-z]:', v) or '..' in re.split(r'[\\/]', v)):
-            return False
-        if k in ('Symbolic Link', 'Hard Link') and v:
-            return False
-        mode = k == 'Attributes' and re.search(r'(?:^|\s)(\S)[rwxsStT-]{9}(?:\s|$)', v)
-        if mode and mode.group(1) not in '-d':
-            return False  # a Unix type other than file or folder: a link, a device, a pipe
-    return True
+def fits(count, size, biggest, left, entry, entries):
+    """Raises OverBudget when this many files and folders, this many bytes in all or a file this large is over the
+    limits (left: the bytes the pack may still take)."""
+    if count > entries:
+        raise OverBudget(f'more than {entries:,} files and folders')
+    def amount(n):
+        return f'{n / 2 ** 30:.1f} GiB' if n >= 2 ** 30 else f'{n:,} bytes'
+    if biggest > entry:
+        raise OverBudget(f'a file of more than {amount(entry)}')
+    if size > left:
+        raise OverBudget(f'more than the {amount(left)} this pack may still take')
+
+
+def on_disk(folder, left, entry, entries):
+    """What a folder really holds, links not followed: (bytes, whether a link is among it). Raises OverBudget as soon
+    as it is seen to be over the limits, so a huge tree is not walked to its end."""
+    count = size = 0
+    links = False
+    todo = [folder]
+    while todo:
+        with os.scandir(todo.pop()) as found:
+            for e in found:
+                count += 1
+                n = 0
+                if e.is_symlink():
+                    links = True
+                elif e.is_dir(follow_symlinks=False):
+                    todo.append(e.path)
+                else:
+                    n = e.stat(follow_symlinks=False).st_size
+                    size += n
+                fits(count, size, n, left, entry, entries)
+    return size, links
+
+
+def unzip(src, part, left, entry, entries):
+    """A .zip: the sizes it declares first, then its files."""
+    with zipfile.ZipFile(src) as z:
+        sizes = [i.file_size for i in z.infolist()]
+        fits(len(sizes), sum(sizes), max(sizes, default=0), left, entry, entries)
+        write_zip(z, part, left, entry, entries)
+
+
+def write_zip(z, part, left, entry, entries):
+    """Writes an open .zip into the new folder `part`, counting every byte and folder as it goes: what an archive
+    declares can be wrong. As extractall does, absolute and '..' parts of a name are dropped, so nothing lands
+    outside."""
+    root = os.path.abspath(part)
+    os.makedirs(root)
+    folders, count, size = set(), 0, 0
+    for i in z.infolist():
+        parts = [p for p in re.split(r'[\\/]', i.filename) if p not in ('', '.', '..')]
+        if os.name == 'nt':  # what Windows does not take in a name (a ':' could also name another drive)
+            parts = [q for q in (re.sub(r'[:<>|"?*]', '_', p).rstrip('. ') for p in parts) if q]
+        if not parts:
+            continue
+        dst = os.path.join(root, *parts)
+        folder = dst if i.is_dir() else os.path.dirname(dst)
+        count += not i.is_dir()
+        d = folder
+        while len(d) > len(root) and d not in folders:  # the folders a deep name brings along count too
+            folders.add(d)
+            d = os.path.dirname(d)
+        fits(count + len(folders), size, 0, left, entry, entries)
+        os.makedirs(folder, exist_ok=True)
+        if i.is_dir():
+            continue
+        with z.open(i) as data, open(dst, 'wb') as out:
+            n = 0
+            while chunk := data.read(1 << 20):
+                n += len(chunk)
+                size += len(chunk)
+                fits(count + len(folders), size, n, left, entry, entries)
+                out.write(chunk)
+
+
+def un7z(src, part, left, entry, entries, first=1):
+    """7z writes the files itself, so the folder is looked at while it works (first after `first` seconds): an
+    archive that turns out larger than it declared, or that declared nothing (a bare compressed stream has no size
+    in its listing), is stopped then, not by a full disk."""
+    p = subprocess.Popen(['7z', 'x', '-aos', '-bd', '-o' + part, src], stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    try:
+        pause = first
+        while True:
+            try:
+                if p.wait(timeout=pause):
+                    raise subprocess.CalledProcessError(p.returncode, '7z')
+                return
+            except subprocess.TimeoutExpired:
+                began = time.monotonic()
+                if os.path.isdir(part):
+                    on_disk(part, left, entry, entries)
+                pause = max(first, 20 * (time.monotonic() - began))  # looking takes a twentieth of the time at most
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def plain_archive(src, entries=UNPACK_ENTRIES):
+    """What 7z lists in an archive, as (entries, bytes in all, largest file), when it lists only ordinary files and
+    folders with relative paths; None for an archive with a symbolic or hard link, an absolute path or a '..' part,
+    which could write outside its folder and is refused. The listing is read line by line and given up at more than
+    `entries` (OverBudget): a crafted archive can list more than fits in memory."""
+    count = size = biggest = 0
+    p = subprocess.Popen(['7z', 'l', '-slt', '-ba', src], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    try:
+        for raw in iter(lambda: p.stdout.readline(LISTING_LINE), b''):
+            if not raw.endswith(b'\n') and len(raw) >= LISTING_LINE:
+                return None
+            line = re.sub(r'\r?\n$', '', raw.decode(errors='replace'))
+            if re.search(r'[\x00-\x1f\x7f\x85\u2028\u2029]', line):
+                return None  # a control character in a name could fake a line of this listing
+            k, _, v = line.partition(' = ')
+            v = v.strip()
+            if k == 'Path':
+                count += 1
+                if count > entries:
+                    raise OverBudget(f'more than {entries:,} files and folders')
+                if v.startswith(('/', '\\')) or re.match(r'[A-Za-z]:', v) or '..' in re.split(r'[\\/]', v):
+                    return None
+            if k in ('Symbolic Link', 'Hard Link') and v:
+                return None
+            mode = k == 'Attributes' and re.search(r'(?:^|\s)(\S)[rwxsStT-]{9}(?:\s|$)', v)
+            if mode and mode.group(1) not in '-d':
+                return None  # a Unix type other than file or folder: a link, a device, a pipe
+            if k == 'Size' and v.isdigit():
+                size += int(v)
+                biggest = max(biggest, int(v))
+        return None if p.wait() else (count, size, biggest)
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.stdout.close()
+        p.wait()
+
+
+def write_json(path, data):
+    """Whole or not at all: a run killed half-way leaves the file as it was, not half a file that then counts as
+    written."""
+    with open(path + '.part', 'w') as f:
+        json.dump(data, f, indent=1)
+    os.replace(path + '.part', path)
 
 
 def one_format(models):
@@ -124,6 +299,13 @@ def sheets(raw, out, images, models, size):
             near_model.add(d)
             d = os.path.dirname(d)
     magick = shutil.which('magick')  # ponytail: ImageMagick makes the sheets; without it the assets have no picture
+    tmp = None
+    if magick:
+        try:
+            tmp = scratch()
+        except OSError as e:  # a full or read-only home. Not the system's temporary folder instead: that can be memory
+            print(f'no contact sheets: no work folder under ~/.cache/asset-shelf ({type(e).__name__})')
+            magick = None
     found = []
     for d, pics in sorted(by_dir.items()):
         if d in near_model or os.path.dirname(d) in near_model or (not models and is_material(pics)):
@@ -133,34 +315,61 @@ def sheets(raw, out, images, models, size):
         a = {'path': rel, 'package': rel, 'name': ' / '.join(parts[-2:]) if len(parts) > 2 else parts[-1], 'class': 'Texture2D',
              'source': 'raw', 'format': 'pictures', 'tags': {'Pictures': str(len(pics))}, 'deps': [], 'soft': [], 'refs': []}
         thumb = os.path.join(out, 'thumbs', hashlib.md5(rel.encode()).hexdigest() + '.png')
-        if magick and sheet(magick, pics[::max(1, len(pics) // 16)][:16], thumb, size):
+        if magick and sheet(magick, pics[::max(1, len(pics) // 16)][:16], thumb, size, tmp):
             a['thumb'] = 'thumbs/' + os.path.basename(thumb)
         found.append(a)
     return found
 
 
-def sheet(magick, pics, thumb, size):
+def scratch():
+    """Where ImageMagick's temporary files go: a folder on disk under the app's cache (the system's temporary folder
+    is often memory). What a killed run left there more than a day ago is removed."""
+    root = os.path.join(os.path.expanduser('~'), '.cache', 'asset-shelf', 'tmp')
+    os.makedirs(root, exist_ok=True)
+    with os.scandir(root) as found:
+        for e in found:
+            try:
+                old = e.name.startswith('sheet-') and time.time() - e.stat(follow_symlinks=False).st_mtime > 86400
+            except OSError:  # another run took it away meanwhile
+                continue
+            if old:
+                shutil.rmtree(e.path, ignore_errors=True)
+    return root
+
+
+def sheet(magick, pics, thumb, size, root, limits=MAGICK_LIMITS):
     """One picture at a time is shrunk to a cell (a 10,000-pixel background must not sit in memory 16 times over),
-    then the cells are laid out in a square grid."""
+    then the cells are laid out in a square grid. The work files are in a folder of their own under `root`, gone
+    when the sheet is made or given up. A work folder that cannot be made or used (a full disk) costs the picture
+    and one line in the log, never the pack's index."""
     n = max(1, math.ceil(math.sqrt(len(pics))))
     cell = size // n
-    limits = ['-limit', 'memory', '1GiB', '-limit', 'map', '1GiB']
-    with tempfile.TemporaryDirectory() as tmp:
-        cells = []
-        for i, p in enumerate(pics):
-            c = os.path.join(tmp, f'{i:02d}.png')
-            coder = CODERS.get(os.path.splitext(p)[1].lower())
-            if not coder:
-                continue
-            # the decoder is named from the file's extension: ImageMagick must not guess one from the file's content
-            r = subprocess.run([magick, *limits, f'{coder}:{p}[0]', '-thumbnail', f'{cell}x{cell}', '-background', 'none', '-gravity', 'center',
-                                '-extent', f'{cell}x{cell}', c], capture_output=True, timeout=120)
-            if r.returncode == 0 and os.path.exists(c):
-                cells.append(c)
-        if not cells:
-            return False
-        r = subprocess.run([magick, 'montage', *cells, '-tile', f'{n}x{n}', '-geometry', '+0+0', '-background', '#777777', thumb], capture_output=True, timeout=120)
-        return r.returncode == 0 and os.path.exists(thumb)
+    limits = [x for kind, most in limits for x in ('-limit', kind, most)]
+    made = False
+    try:
+        with tempfile.TemporaryDirectory(prefix='sheet-', dir=root) as tmp:
+            env = dict(os.environ, MAGICK_TEMPORARY_PATH=tmp, TMPDIR=tmp)
+
+            def run(args):
+                try:
+                    return subprocess.run(args, capture_output=True, timeout=120, env=env).returncode == 0
+                except (subprocess.TimeoutExpired, OSError):  # too slow, or ImageMagick did not start: the picture
+                    return False                                # loses its place, not the pack its index
+            cells = []
+            for i, p in enumerate(pics):
+                c = os.path.join(tmp, f'{i:02d}.png')
+                coder = CODERS.get(os.path.splitext(p)[1].lower())
+                if not coder:
+                    continue
+                # the decoder is named from the file's extension: ImageMagick must not guess one from the file's content
+                if run([magick, *limits, f'{coder}:{p}[0]', '-thumbnail', f'{cell}x{cell}', '-background', 'none', '-gravity', 'center',
+                        '-extent', f'{cell}x{cell}', c]) and os.path.exists(c):
+                    cells.append(c)
+            made = bool(cells) and run([magick, 'montage', *limits, *cells, '-tile', f'{n}x{n}', '-geometry', '+0+0', '-background',
+                                        '#777777', thumb]) and os.path.exists(thumb)
+    except OSError as e:
+        print(f'contact sheet: trouble with the work folder under {root} ({type(e).__name__})')
+    return made
 
 
 def main():
@@ -225,17 +434,297 @@ def main():
             by_dir.setdefault(os.path.dirname(p), []).append(p)
         assets = materials(raw, out, [p for ps in by_dir.values() if is_material(ps) for p in ps])
     assets += sheets(raw, out, images, models, o.size)
-    json.dump({'source': 'raw', 'files_seen': seen, 'assets': assets}, open(os.path.join(out, 'index.json'), 'w'), indent=1)
+    write_json(os.path.join(out, 'index.json'), {'source': 'raw', 'files_seen': seen, 'assets': assets})
     for f in (job, res):
         if os.path.exists(f):
             os.remove(f)
     print(f'{len(assets)} raw assets, {sum("thumb" in a for a in assets)} pictures ->', out)
 
 
-if __name__ == '__main__':
-    main()
-
-
 def _check():
+    """Offline, with made-up archives and tiny limits, in a scratch folder on disk that is removed at the end."""
+    import bz2, contextlib, io, struct, zlib
     got = one_format(['a/Tree.fbx', 'b/Tree.obj', 'c/Tree.gltf', 'a/Rock.obj', 'x/Bush.FBX', 'y/Bush.fbx'])
     assert got == ['a/Rock.obj', 'a/Tree.fbx', 'x/Bush.FBX', 'y/Bush.fbx'], got
+    root = os.path.join(os.path.expanduser('~'), '.cache', 'asset-shelf', 'scratch', 'index-raw-check')
+    shutil.rmtree(root, ignore_errors=True)
+    skipped = []
+
+    def put(z, name, data):
+        i = zipfile.ZipInfo(name)
+        i.compress_type, i.external_attr = zipfile.ZIP_DEFLATED, 0o100644 << 16  # an ordinary file, as real archives say
+        z.writestr(i, data)
+
+    def case(name, entries, limits, seven=False):
+        """One archive in a pack of its own, unpacked with these limits: (the unpacked folder, what the log said).
+        seven: a .z01 beside the .zip makes it 7z's to unpack."""
+        raw = os.path.join(root, name, 'raw')
+        os.makedirs(raw)
+        with zipfile.ZipFile(os.path.join(raw, 'a.zip'), 'w') as z:
+            for n, data in entries:
+                put(z, n, data)
+        if seven:
+            open(os.path.join(raw, 'a.z01'), 'wb').close()
+        return run(raw, limits)
+
+    def run(raw, limits):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            unpack(raw, **limits)
+        assert not os.path.exists(os.path.join(raw, 'a.part')), 'what was unpacked of a refused archive must be removed'
+        return os.path.join(raw, 'a'), said.getvalue()
+
+    roomy = {'total': 10_000, 'entry': 1_000, 'entries': 5}
+    sevens = (False, True) if shutil.which('7z') else (False,)
+    if len(sevens) == 1:
+        skipped.append('7z is not installed: its unpacking was not checked')
+    # stand-ins that tell what was started: the writers (an archive refused by what it declares must never reach
+    # them), every program (none may be left running), and for one sheet ImageMagick itself
+    real = {'write_zip': write_zip, 'un7z': un7z, 'Popen': subprocess.Popen, 'run': subprocess.run, 'which': shutil.which}
+    home = {k: os.environ.get(k) for k in ('HOME', 'USERPROFILE')}
+    wrote, started = [], []
+
+    def writer(name):
+        def stand_in(*a, **k):
+            wrote.append(name)
+            return real[name](*a, **k)
+        return stand_in
+
+    def popen(*a, **k):
+        started.append(real['Popen'](*a, **k))
+        return started[-1]
+    globals().update(write_zip=writer('write_zip'), un7z=writer('un7z'))
+    subprocess.Popen = popen
+    try:
+        for seven in sevens:
+            t = '7' if seven else ''
+            del wrote[:]
+            dest, said = case('fits' + t, [('m/tree.fbx', b'x' * 900), ('m/tex/bark.png', b'y' * 900)], roomy, seven)
+            assert open(os.path.join(dest, 'm', 'tree.fbx'), 'rb').read() == b'x' * 900 and not said, said
+            assert wrote == ['un7z' if seven else 'write_zip'], wrote
+            for name, entries in (('entry', [('big.bin', b'x' * 1_001)]),
+                                  ('total', [(f'{i}.bin', b'x' * 900) for i in range(5)]),
+                                  ('count', [(f'{i}.txt', b'') for i in range(6)]),
+                                  ('deep', [('a/b/c/d/e/f.txt', b'')])):  # one entry, six files and folders
+                limits = dict(roomy, total=4_000) if name == 'total' else roomy
+                del wrote[:]
+                dest, said = case(name + t, entries, limits, seven)
+                assert not os.path.exists(dest) and 'over the size limit' in said, (name, seven, said)
+                # what an archive declares is judged first: nothing of it is written. Only the deep name declares
+                # less than it brings, and is caught while or after it is written
+                assert bool(wrote) == (name == 'deep'), (name, seven, wrote)
+            # a size that lies: 200,000 bytes declared as 10. Nothing past the limits may stay
+            raw = os.path.join(root, 'lie' + t, 'raw')
+            os.makedirs(raw)
+            with zipfile.ZipFile(os.path.join(raw, 'a.zip'), 'w') as z:
+                put(z, 'big.bin', b'\0' * 200_003)
+            data = open(os.path.join(raw, 'a.zip'), 'rb').read()
+            assert data.count(struct.pack('<I', 200_003)) == 2  # in the file's own header and in the directory
+            open(os.path.join(raw, 'a.zip'), 'wb').write(data.replace(struct.pack('<I', 200_003), struct.pack('<I', 10)))
+            if seven:
+                open(os.path.join(raw, 'a.z01'), 'wb').close()
+            if seven:
+                print('(next, 7z gives up on the archive with a false size)', flush=True)
+            dest, said = run(raw, roomy)
+            assert not os.path.exists(dest) or on_disk(dest, 1_000, 1_000, 5), said
+            # a name that tries to leave the folder: Python drops those parts, 7z's archives are refused whole
+            for name, bad in (('up' + t, '../../away'), ('rooted' + t, os.path.join(root, 'rooted' + t, 'away'))):
+                dest, said = case(name, [(bad, b'x'), ('in/ok.txt', b'x')], dict(roomy, entries=99), seven)
+                assert not os.path.exists(os.path.join(root, name, 'away')), 'written outside the folder'
+                assert os.path.exists(os.path.join(dest, 'in', 'ok.txt')) != seven and seven == ('lead outside' in said), said
+        # the pack's archives share the total: the second one does not fit any more
+        raw = os.path.join(root, 'shared', 'raw')
+        os.makedirs(raw)
+        for name in ('a', 'b'):
+            with zipfile.ZipFile(os.path.join(raw, name + '.zip'), 'w') as z:
+                put(z, 'x.bin', b'x' * 600)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            unpack(raw, total=1_000, entry=1_000, entries=5)
+        assert [n for n in os.listdir(raw) if '.' not in n] in (['a'], ['b']) and 'over the size limit' in said.getvalue(), os.listdir(raw)
+        # and so do the runs: indexing the pack again does not unpack what did not fit the first time
+        for again in range(2):
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                unpack(raw, total=1_000, entry=1_000, entries=5)
+            assert len([n for n in os.listdir(raw) if '.' not in n]) == 1 and 'over the size limit' in said.getvalue(), os.listdir(raw)
+        # an archive inside an archive waits for the next run, and finds the room the outer one left, no more
+        raw = os.path.join(root, 'nested', 'raw')
+        os.makedirs(raw)
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, 'w') as z:
+            put(z, 'x.bin', b'x' * 600)
+        with zipfile.ZipFile(os.path.join(raw, 'a.zip'), 'w') as z:
+            put(z, 'x.bin', b'x' * 600)
+            put(z, 'in/b.zip', inner.getvalue())
+        for again in range(2):
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                unpack(raw, total=1_000, entry=1_000, entries=5)
+            assert os.path.exists(os.path.join(raw, 'a', 'in', 'b.zip')) and not os.path.exists(os.path.join(raw, 'a', 'in', 'b')), again
+            assert ('over the size limit' in said.getvalue()) == (again == 1), said.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()):
+            unpack(raw, total=2_000, entry=1_000, entries=5)  # with room for both it is unpacked
+        assert os.path.getsize(os.path.join(raw, 'a', 'in', 'b', 'x.bin')) == 600
+        # what the inner one unpacked is counted once, with the outer folder: a third archive still fits. And two
+        # archives of one name make one folder (the second finds it there)
+        for name in ('c.zip', 'c.7z'):
+            with zipfile.ZipFile(os.path.join(raw, name), 'w') as z:
+                put(z, 'x.bin', b'x' * 600)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            unpack(raw, total=2_000, entry=1_000, entries=5)
+        assert os.path.getsize(os.path.join(raw, 'c', 'x.bin')) == 600 and 'over the size limit' not in said.getvalue(), said.getvalue()
+        assert not os.path.exists(os.path.join(raw, 'c.part'))
+        # what is really written counts, whatever was declared: the writers and the look at the disk stop on their own
+        raw = os.path.join(root, 'real')
+        os.makedirs(raw)
+        with zipfile.ZipFile(os.path.join(raw, 'a.zip'), 'w') as z:
+            put(z, 'big.bin', b'x' * 3_000)
+        for limits in ((1_000, 9_000, 5), (9_000, 1_000, 5)):
+            with zipfile.ZipFile(os.path.join(raw, 'a.zip')) as z:
+                try:
+                    write_zip(z, os.path.join(raw, 'w'), *limits)
+                    raise AssertionError('more was written than allowed')
+                except OverBudget:
+                    assert os.path.getsize(os.path.join(raw, 'w', 'big.bin')) <= 1_000
+            shutil.rmtree(os.path.join(raw, 'w'))
+        with zipfile.ZipFile(os.path.join(raw, 'deep.zip'), 'w') as z:
+            put(z, 'a/b/c/d/e/f.txt', b'')
+        with zipfile.ZipFile(os.path.join(raw, 'deep.zip')) as z:
+            try:
+                write_zip(z, os.path.join(raw, 'w'), 9_000, 9_000, 3)
+                raise AssertionError('more folders were made than allowed')
+            except OverBudget:
+                assert os.listdir(os.path.join(raw, 'w')) == []
+        if len(sevens) == 2:
+            un7z(os.path.join(raw, 'a.zip'), os.path.join(raw, 's'), 1_000, 1_000, 5)
+            for limits in ((1_000, 9_000, 5), (9_000, 1_000, 5), (9_000, 9_000, 0)):
+                try:
+                    on_disk(os.path.join(raw, 's'), *limits)
+                    raise AssertionError('more is on disk than allowed')
+                except OverBudget:
+                    pass
+            assert on_disk(os.path.join(raw, 's'), 9_000, 9_000, 5) == (3_000, False)
+            assert plain_archive(os.path.join(raw, 'a.zip')) == (1, 3_000, 3_000)
+            try:
+                plain_archive(os.path.join(raw, 'a.zip'), 0)
+                raise AssertionError('the listing was read past the limit')
+            except OverBudget:
+                pass
+            if os.name != 'nt':  # making a link there needs a right most accounts do not have
+                os.symlink('big.bin', os.path.join(raw, 's', 'link'))
+                assert on_disk(os.path.join(raw, 's'), 9_000, 9_000, 5) == (3_000, True)
+            # a name longer than one line of the listing is read: its end ('../x' here) would pass unseen as a line
+            # of its own, so the archive is refused
+            with zipfile.ZipFile(os.path.join(raw, 'long.zip'), 'w') as z:
+                put(z, 'a' * (LISTING_LINE - len('Path = ') - 1) + '/../x', b'x')
+            assert plain_archive(os.path.join(raw, 'long.zip')) is None
+            # an archive that declares no size at all: a bare bzip2 stream, 1 GiB of zeros in 3 KB. Only the look at
+            # the folder while 7z writes can stop it, and 7z must not be left running
+            src, part = os.path.join(raw, 'stream.7z'), os.path.join(raw, 'stream.part')
+            open(src, 'wb').write(bz2.compress(bytes(16 << 20)) * 64)
+            assert plain_archive(src) == (0, 0, 0)
+            try:
+                real['un7z'](src, part, 1 << 20, 1 << 20, 5, first=0.05)
+                raise AssertionError('7z wrote an archive larger than allowed to its end')
+            except OverBudget:
+                pass
+            assert on_disk(part, 1 << 30, 1 << 30, 5)[0] < 512 << 20, 'it was not stopped while it wrote'
+            shutil.rmtree(part)
+        assert all(p.poll() is not None for p in started), 'a program was left running'
+        # index.json: a write that stops half-way leaves the old one as it was
+        index = os.path.join(root, 'index.json')
+        write_json(index, {'assets': [1]})
+        try:
+            write_json(index, {'assets': list(range(1000)) + [object()]})
+            raise AssertionError('this cannot be written')
+        except TypeError:
+            assert os.path.getsize(index + '.part') > 1_000  # it did stop half-way
+        assert json.load(open(index)) == {'assets': [1]}
+        # every ImageMagick call, the montage too, carries the limits and works in a folder of its own under the
+        # given root (on disk), which is gone afterwards. ImageMagick itself is not needed for this
+        tmp = os.path.join(root, 'work')
+        os.makedirs(tmp)
+        calls = []
+
+        def magick(args, **k):
+            env = k.get('env') or {}
+            calls.append((args, env.get('MAGICK_TEMPORARY_PATH', ''), env.get('TMPDIR'), os.path.isdir(env.get('MAGICK_TEMPORARY_PATH', ''))))
+            open(args[-1], 'wb').close()
+            return subprocess.CompletedProcess(args, 0)
+        subprocess.run = magick
+        assert sheet('magick', ['x/a.png', 'x/b.jpg'], os.path.join(root, 'made.png'), 64, tmp)
+        subprocess.run = real['run']
+        assert len(calls) == 3 and calls[2][0][1] == 'montage', calls
+        for args, work, other, there in calls:
+            assert there and other == work and os.path.dirname(work) == tmp, (work, other, there)
+            for kind, most in MAGICK_LIMITS:
+                assert any(args[i:i + 3] == ['-limit', kind, most] for i in range(len(args))), (kind, args)
+        assert {k for k, _ in MAGICK_LIMITS} >= {'memory', 'map', 'area', 'disk'}
+        assert os.listdir(tmp) == [], os.listdir(tmp)
+        # no work folder (a full or read-only home): the pictures' folder is indexed without a picture, with one
+        # line in the log, and the system's temporary folder is not used instead
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            assert not sheet('magick', ['x/a.png'], os.path.join(root, 'none.png'), 64, os.path.join(root, 'no-such-folder'))
+        assert 'work folder' in said.getvalue() and not os.path.exists(os.path.join(root, 'none.png')), said.getvalue()
+        raw = os.path.join(root, 'pictures', 'raw')
+        os.makedirs(os.path.join(raw, 'icons'))
+        open(os.path.join(root, 'pictures', 'not-a-folder'), 'wb').close()
+        calls, said = [], io.StringIO()
+        shutil.which, subprocess.run = (lambda name: 'magick'), magick
+        os.environ.update(HOME=os.path.join(root, 'pictures', 'not-a-folder'), USERPROFILE=os.path.join(root, 'pictures', 'not-a-folder'))
+        try:
+            with contextlib.redirect_stdout(said):
+                got = sheets(raw, os.path.join(root, 'pictures', 'out'), [os.path.join(raw, 'icons', 'a.png')], [], 64)
+        finally:
+            shutil.which, subprocess.run = real['which'], real['run']
+            for k, v in home.items():
+                os.environ.pop(k) if v is None else os.environ.update({k: v})
+        assert [a['path'] for a in got] == ['icons'] and 'thumb' not in got[0] and not calls, (got, calls)
+        assert said.getvalue().count('\n') == 1 and 'work folder' in said.getvalue(), said.getvalue()
+        # a contact sheet: a picture that needs more than the limits gets none, and no work file stays behind
+        if shutil.which('magick'):
+            def png(path, side):
+                def chunk(kind, data):
+                    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+                rows = (b'\0' + bytes((side + 7) // 8)) * side
+                open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', side, side, 1, 0, 0, 0, 0))
+                                       + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+            png(os.path.join(root, 'small.png'), 64)
+            png(os.path.join(root, 'huge.png'), 6000)
+            tmp = os.path.join(root, 'tmp')
+            os.makedirs(tmp)
+            tight = (('memory', '1MiB'), ('map', '1MiB'), ('area', '1MP'), ('disk', '10MiB'))
+            assert sheet(shutil.which('magick'), [os.path.join(root, 'small.png')], os.path.join(root, 'sheet.png'), 64, tmp, tight)
+            assert not sheet(shutil.which('magick'), [os.path.join(root, 'huge.png')], os.path.join(root, 'none.png'), 64, tmp, tight)
+            assert os.listdir(tmp) == [], os.listdir(tmp)
+        else:
+            skipped.append('ImageMagick is not installed: the contact sheet was not checked')
+        # the work folder is on disk under the app's cache, and what a killed run left there a while ago goes
+        tmp = scratch()
+        assert os.path.dirname(tmp) == os.path.join(os.path.expanduser('~'), '.cache', 'asset-shelf')
+        left, fresh = os.path.join(tmp, 'sheet-check-left'), os.path.join(tmp, 'sheet-check-fresh')
+        try:
+            os.makedirs(os.path.join(left, 'x'), exist_ok=True)
+            os.makedirs(fresh, exist_ok=True)
+            os.utime(left, (time.time() - 2 * 86400,) * 2)
+            scratch()
+            assert not os.path.exists(left) and os.path.exists(fresh)
+        finally:
+            shutil.rmtree(left, ignore_errors=True)
+            shutil.rmtree(fresh, ignore_errors=True)
+    finally:
+        globals().update(write_zip=real['write_zip'], un7z=real['un7z'])
+        subprocess.Popen, subprocess.run, shutil.which = real['Popen'], real['run'], real['which']
+        for p in started:  # whatever a failed check left running must not go on writing
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        shutil.rmtree(root, ignore_errors=True)
+    print('index_raw.py: ok' + ''.join(f' ({s})' for s in skipped))
+
+
+if __name__ == '__main__':
+    _check() if '--self-check' in sys.argv[1:] else main()
