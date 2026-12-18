@@ -431,7 +431,7 @@ public static class Cli
                 id = Id(item), name = item.Name, kind = item.Kind, @class = item.Class, raw = item.Raw, pack = item.Pack.Title, packId = item.Pack.Id,
                 licence = LicenceOf(item.Pack), credit = p?.Licence.Credit ?? "", conditions = p?.Licence.Conditions ?? [],
                 original = p?.Source.Originals.GetValueOrDefault(item.Path) ?? (Provenance.IsAggregator(p) ? "not recorded" : null),
-                picture = item.Thumb, sound = item.Sound, info = item.Info, needs = needs.Count, safety = Safety.Of(item.Pack)?.Level ?? "not scanned",
+                picture = item.Thumb, sound = item.Sound, info = item.Info, needs = needs.Count, safety = SafetyOf(item.Pack),
                 formats = Formats(item),
             };
             Print(o, json);
@@ -444,7 +444,7 @@ public static class Cli
             var o = new
             {
                 id = pack.Id, title = pack.Title, licence = LicenceOf(pack), source = p?.Source.Url ?? pack.Url, creator = p?.Source.Creator ?? pack.Seller,
-                aggregator = Provenance.IsAggregator(p), assets = pack.AssetCount, engine = pack.Engine, safety = Safety.Of(pack)?.Level ?? "not scanned",
+                aggregator = Provenance.IsAggregator(p), assets = pack.AssetCount, engine = pack.Engine, safety = SafetyOf(pack),
                 kinds = lib.Items.Where(i => i.Pack == pack).GroupBy(i => i.Kind).ToDictionary(g => g.Key, g => g.Count()),
                 cover = pack.Cover, description = pack.Description,
             };
@@ -454,6 +454,10 @@ public static class Cli
 
         throw new InvalidOperationException($"No pack or asset {id} (an asset id is <pack id>/<asset path>, as search prints it).");
     }
+
+    /// <summary>The pack's verdict for show: ok, review or danger; "incomplete" when its scan could not see all of the
+    /// pack or is not final (pull refuses it like a pack that was never scanned); "not scanned" when there is none.</summary>
+    private static string SafetyOf(Pack pack) => Safety.Of(pack)?.Level ?? (Safety.Unfinished(pack) ? "incomplete" : "not scanned");
 
     private static string[] Formats(Item i) => i.Raw ? ["raw"] : i.Kind is "Mesh" or "Character" or "Animation" ? ["model", "unreal"] : ["unreal"];
 
@@ -527,7 +531,10 @@ public static class Cli
         {
             if (Safety.Of(item.Pack) is null)
             {
-                throw new InvalidOperationException($"{T(item.Pack.Title)} was never checked for code (no safety scan result for this pack). {HowToScan(item.Pack)}; --force pulls anyway.");
+                // a scan that could not see all of the pack is no verdict either: what it did not see is unscanned
+                throw new InvalidOperationException(Safety.Unfinished(item.Pack)
+                    ? $"{T(item.Pack.Title)} was not checked for code all the way (its safety scan could not read all of the pack, or is not finished). {HowToScan(item.Pack)}; --force pulls anyway."
+                    : $"{T(item.Pack.Title)} was never checked for code (no safety scan result for this pack). {HowToScan(item.Pack)}; --force pulls anyway.");
             }
 
             if (Safety.Lines(item.Pack).Where(l => l.Blocking).Select(l => l.Text).ToList() is { Count: > 0 } risky)
@@ -538,6 +545,14 @@ public static class Cli
 
         to = Path.GetFullPath(to);
         Directory.CreateDirectory(to);
+        // the list of what was pulled gets a line at the end: like the files, never through a link (seen before
+        // anything is copied, so a refusal leaves the folder as it was)
+        string list = Path.Combine(to, "AssetShelf.provenance.jsonl");
+        if (LinkOnTheWay(to, list) is { } linked)
+        {
+            throw new InvalidOperationException(ThroughLink(linked));
+        }
+
         var needs = Library.Needs(item);
         if (Team.Base is not null)
         {
@@ -553,7 +568,7 @@ public static class Cli
         };
 
         // where it came from and under which licence, next to it: a line per pull, and the licence text once per pack
-        await File.AppendAllTextAsync(Path.Combine(to, "AssetShelf.provenance.jsonl"), Provenance.Line(item, item.Pack.Provenance, "shelf pull") + "\n");
+        await File.AppendAllTextAsync(list, Provenance.Line(item, item.Pack.Provenance, "shelf pull") + "\n");
         // the licence text as recorded: a real file in the pack's index (or the library's licences/), with its checksum
         if (item.Pack.Provenance?.Licence.Copies.LastOrDefault(c => c.Kind == "licence") is { } copy && Provenance.CopyPath(copy, item.Pack.IndexDir, LibraryRoot) is { } licenceFile
             && (RealInside(item.Pack.IndexDir, licenceFile) || RealInside(Path.Combine(LibraryRoot, "licences"), licenceFile))
@@ -592,10 +607,11 @@ public static class Cli
     private static readonly HashSet<string> RawPictures = new(StringComparer.OrdinalIgnoreCase)
         { ".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".exr", ".webp", ".bmp", ".psd", ".hdr", ".dds", ".ktx2" };
 
-    // files that only mean something beside their model: a glTF's buffers, an OBJ's material list
+    // files that only mean something with their model: a glTF's buffers, an OBJ's material list. Taken when the model
+    // is in the same folder or in one above it (a glTF names its buffers by path: buffers/scene.bin)
     private static readonly Dictionary<string, string> RawBeside = new(StringComparer.OrdinalIgnoreCase) { [".bin"] = ".gltf", [".mtl"] = ".obj" };
 
-    private const string LeftOutWhy = "not a model, a picture, or a glTF's .bin or an OBJ's .mtl beside it: scripts and everything else stay in the library";
+    private const string LeftOutWhy = "not a model, a picture, or a glTF's .bin or an OBJ's .mtl beside or under it: scripts and everything else stay in the library";
 
     /// <summary>The files a pull did not copy: how many, and the first few by name (the same ones on every run; a
     /// pack can hold any number of them).</summary>
@@ -640,17 +656,27 @@ public static class Cli
                 return true;
             }
 
-            if (!RawBeside.TryGetValue(ext, out string? model) || Path.GetDirectoryName(f) is not { } dir || !Directory.Exists(dir))
+            if (!RawBeside.TryGetValue(ext, out string? model))
             {
                 return false;
             }
 
-            if (!kinds.TryGetValue(dir, out HashSet<string>? there))
+            // its own folder, then each folder above it up to the top folder that is copied: a buffer in a subfolder
+            // of its glTF's folder belongs to the model, and without it the model arrives with no geometry
+            for (string? dir = Path.GetDirectoryName(f); dir is not null && dir.Length >= top.Length && Directory.Exists(dir); dir = Path.GetDirectoryName(dir))
             {
-                kinds[dir] = there = Directory.EnumerateFiles(dir).Select(Path.GetExtension).ToHashSet(StringComparer.OrdinalIgnoreCase)!;
+                if (!kinds.TryGetValue(dir, out HashSet<string>? there))
+                {
+                    kinds[dir] = there = Directory.EnumerateFiles(dir).Select(Path.GetExtension).ToHashSet(StringComparer.OrdinalIgnoreCase)!;
+                }
+
+                if (there.Contains(model))
+                {
+                    return true;
+                }
             }
 
-            return there.Contains(model);
+            return false;
         }
 
         // never a link (followed out of the pack), never outside the pack or the target, never over a file already there
@@ -685,6 +711,16 @@ public static class Cli
         if (plan.Copy.FirstOrDefault(c => !Inside(content, c.Dst) || !RealInside(items.First().Pack.FilesDir, c.Src)) is { Src: not null } bad)
         {
             throw new InvalidOperationException($"{T(bad.Src)} would not stay inside the pack and the project's Content: nothing copied.");
+        }
+
+        // Sender.ToUnreal copies each file to "<name>.part" and renames it: a link under either name, or a linked
+        // folder on the way, would take the copy out of the project
+        foreach (var c in plan.Copy)
+        {
+            if ((LinkOnTheWay(project, c.Dst) ?? LinkOnTheWay(project, c.Dst + ".part")) is { } link)
+            {
+                throw new InvalidOperationException(ThroughLink(link));
+            }
         }
 
         Sender.ToUnreal(plan);
@@ -742,35 +778,101 @@ public static class Cli
             return false;
         }
 
+        return LinkOnTheWay(root, file) is null;
+    }
+
+    /// <summary>The first link on the way from <paramref name="root"/> down to <paramref name="path"/> (the path
+    /// itself included, the root not: that is the folder the user named), or null. Parts that are not there yet are
+    /// no links.</summary>
+    private static string? LinkOnTheWay(string root, string path)
+    {
         string r = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        for (string? d = Path.GetFullPath(file); d is not null && d.Length > r.Length; d = Path.GetDirectoryName(d))
+        for (string? d = Path.GetFullPath(path); d is not null && d.Length > r.Length; d = Path.GetDirectoryName(d))
         {
+            // a link to nothing is neither a file nor a folder that exists, and still a link
             FileSystemInfo fi = File.Exists(d) ? new FileInfo(d) : new DirectoryInfo(d);
             if (fi.LinkTarget is not null)
             {
-                return false;
+                return d;
             }
         }
 
-        return true;
+        return null;
     }
+
+    private static string ThroughLink(string link) =>
+        $"{T(link)} in the target folder is a link: nothing is written through it (the files would land wherever it points). Remove it, or pull into another folder.";
 
     private static readonly EnumerationOptions NoLinks = new() { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
 
+    // per target folder, the .part files that were in it when this run first wrote there
+    private static readonly Dictionary<string, List<string>> Leftovers = new(StringComparer.Ordinal);
+
     /// <summary>Copies <paramref name="src"/> to <paramref name="dest"/> when the source is a real file inside
-    /// <paramref name="from"/>, the destination is inside <paramref name="to"/>, and nothing is there yet.</summary>
+    /// <paramref name="from"/>, the destination is inside <paramref name="to"/>, and nothing is there yet. A link in
+    /// the target, at the destination or in a folder on the way to it, stops the pull: nothing is written through it.</summary>
     private static bool CopyInside(string from, string src, string to, string dest)
     {
-        if (!RealInside(from, src) || !Inside(to, dest) || File.Exists(dest))
+        if (!RealInside(from, src) || !Inside(to, dest))
         {
             return false;
         }
 
-        Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-        // through a .part file (as Send to Unreal copies): a pull that is stopped half-way never leaves a cut-off file
-        // under the real name, which the next pull would take for done
-        File.Copy(src, dest + ".part", overwrite: true);
-        File.Move(dest + ".part", dest);
+        // before a folder is made or a byte is written: the target is a project other things wrote into
+        if (LinkOnTheWay(to, dest) is { } link)
+        {
+            throw new InvalidOperationException(ThroughLink(link));
+        }
+
+        if (File.Exists(dest))
+        {
+            return false;
+        }
+
+        string dir = Path.GetDirectoryName(dest)!, name = Path.GetFileName(dest);
+        Directory.CreateDirectory(dir);
+        // what a pull of this file that was stopped half-way left behind: "<name>.<twelve random characters>.part"
+        // (deleting takes a link itself, never what it points at). The folder is listed once, not for every file.
+        if (!Leftovers.TryGetValue(dir, out List<string>? parts))
+        {
+            Leftovers[dir] = parts = [.. Directory.EnumerateFiles(dir).Select(Path.GetFileName).OfType<string>().Where(n => n.EndsWith(".part", StringComparison.Ordinal))];
+        }
+
+        foreach (string old in parts.Where(n => n.Length == name.Length + 18 && n.StartsWith(name + ".", StringComparison.Ordinal)))
+        {
+            File.Delete(Path.Combine(dir, old));
+        }
+
+        // through a .part file: a pull that is stopped half-way never leaves a cut-off file under the real name, which
+        // the next pull would take for done. The .part file is made here and only here (CreateNew fails on anything
+        // already there, a link included, instead of writing into it) under a name nobody can have put there before.
+        string part = Path.Combine(dir, $"{name}.{Path.GetRandomFileName()}.part");
+        if (System.Text.Encoding.UTF8.GetByteCount(Path.GetFileName(part)) > 255)
+        {
+            part = Path.Combine(dir, Path.GetRandomFileName() + ".part");  // a name at the file system's limit
+        }
+
+        try
+        {
+            using (FileStream input = File.OpenRead(src))
+            using (var output = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                input.CopyTo(output, 1 << 20);
+            }
+
+            File.Move(part, dest);  // not over a file that appeared meanwhile
+        }
+        catch (IOException) when (File.Exists(dest))
+        {
+            File.Delete(part);
+            return false;
+        }
+        catch
+        {
+            File.Delete(part);
+            throw;
+        }
+
         return true;
     }
 

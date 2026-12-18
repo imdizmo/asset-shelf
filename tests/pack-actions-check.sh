@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # The pack actions' check (needs dotnet): the removed list in a made-up library (an itch.io pack's game id, a removal
-# that could not delete everything and "Delete again"), and how the app reads what tools/verify_pack.py prints.
+# that could not delete everything and "Delete again"), how the app reads what tools/verify_pack.py prints, and a
+# pack's safety verdict as the app keeps it: read again when safety.json changes (a scan, a sync, an index run), taken
+# away when the pack's files are replaced, and only a finished scan counting as a verdict.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 command -v dotnet >/dev/null || { echo "skipped: dotnet is not installed"; exit 0; }
-s="${HOME}/.cache/asset-shelf/scratch/pack-actions-check"
+s="${SCRATCH:-${HOME}/.cache/asset-shelf/scratch}/pack-actions-check"
 rm -rf "${s:?}"; mkdir -p "$s"
 # nothing left running after the check and nothing sent: no compile server, no build node, and not the Avalonia
 # build step's usage collector (it goes to the network and stays for a while)

@@ -1,5 +1,7 @@
 // Checks the parts of the pack actions that need no window: the removed list (an itch.io pack's game id, a removal
-// that left files behind and "Delete again") and how the app reads what tools/verify_pack.py prints.
+// that left files behind and "Delete again"), how the app reads what tools/verify_pack.py prints, and a pack's safety
+// verdict as the app keeps it (read again when safety.json changes, taken away when the pack's files are replaced, and
+// only a finished scan counting as one).
 // Run: tests/pack-actions-check.sh (it passes a scratch folder, made empty).
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -99,6 +101,69 @@ Check(lines[^1].Contains("no repair yet", StringComparison.Ordinal) && lines[^1]
 Check(!ok && lines[0].Contains("could not be compared", StringComparison.Ordinal) && lines[0].Contains("FileNotFoundError", StringComparison.Ordinal), "a run that could not read the manifest is not a match");
 Check(!PackVerify.Report(0, []).Ok && !PackVerify.Report(-1, []).Ok, "nor is a run that printed nothing");
 Check(!PackVerify.Report(1, ["Crates_abc123: 5 ok, 0 missing, 0 wrong size, 0 wrong hash"]).Ok, "nor one that counted no fault but failed");
+
+// a pack's safety verdict while the app stays open: what was read is kept only as long as safety.json is what it was
+string verdictFile = Path.Combine(s.Index, "Seen_1", "safety.json");
+Directory.CreateDirectory(Path.Combine(s.Index, "Seen_1"));
+var seen = new Pack { Id = "Seen_1", Title = "Seen", FilesDir = Path.Combine(s.Packs, "Seen_1"), IndexDir = Path.Combine(s.Index, "Seen_1") };
+void Verdict(string? json)
+{
+    if (json is null)
+    {
+        File.Delete(verdictFile);
+    }
+    else
+    {
+        File.WriteAllText(verdictFile, json);
+    }
+}
+
+Check(Safety.Of(seen) is null && !Safety.Unfinished(seen), "a pack with no scan result is not checked");
+Verdict("""{"level":"ok","findings":[],"complete":true}""");
+Check(Safety.Of(seen) is { Level: "ok" } && Safety.Lines(seen, orNotChecked: true).Count == 0, "a scan that ran after the pack was looked at is read (an index run, a sync)");
+Verdict("""{"level":"danger","complete":true,"findings":[{"level":"danger","rule":"Program","path":"raw/setup.sh","detail":""}]}""");
+Check(Safety.Of(seen) is { Level: "danger", Findings.Count: 1 } && Safety.Lines(seen).Any(l => l.Blocking), "a new build that turned danger does not keep the old ok");
+Verdict(null);
+Check(Safety.Of(seen) is null && Safety.Lines(seen, orNotChecked: true) is [(Safety.NotChecked, false)], "a verdict that was taken away is gone at once");
+
+// only a finished scan is a verdict: one that could not see all of the pack, one marked as not final and one with a
+// mark this version does not know all read as not checked
+foreach (string half in new[]
+{
+    """{"level":"review","complete":false,"findings":[{"level":"review","rule":"Folder that could not be read","path":"raw/a","detail":""}]}""",
+    """{"level":"ok","complete":false,"findings":[]}""", """{"level":"ok","complete":null,"findings":[]}""", """{"level":"ok","complete":1,"findings":[]}""",
+    """{"level":"ok","complete":true,"provisional":true,"findings":[]}""", """{"level":"ok","complete":true,"stage":"before unpacking","findings":[]}""",
+})
+{
+    Verdict(half);
+    Check(Safety.Of(seen) is null && Safety.Unfinished(seen) && Safety.Lines(seen, orNotChecked: true) is [(Safety.NotChecked, false)], $"not a finished verdict: {half}");
+}
+
+foreach (string whole in new[] { """{"level":"ok","findings":[]}""", """{"level":"review","complete":true,"provisional":false,"findings":[]}""" })
+{
+    Verdict(whole);
+    Check(Safety.Of(seen) is not null && !Safety.Unfinished(seen), $"a finished verdict: {whole}");
+}
+
+// a sync replaced a pack's files: its verdict goes, and nothing else does
+Directory.CreateDirectory(Path.Combine(s.Index, "Other_2"));
+File.WriteAllText(Path.Combine(s.Index, "Other_2", "safety.json"), """{"level":"ok","findings":[]}""");
+File.WriteAllText(Path.Combine(s.Index, "safety.json"), "not a pack's");
+Safety.Withdraw(s.Index, ["Seen_1", "New_3", "", ".", "..", "../index/Other_2", "Other_2/", Path.Combine(s.Index, "Other_2")]);
+Check(!File.Exists(verdictFile) && Safety.Of(seen) is null, "the verdict of a pack whose files were replaced is taken away, and the pack reads as not checked");
+Check(File.Exists(Path.Combine(s.Index, "Other_2", "safety.json")) && File.Exists(Path.Combine(s.Index, "safety.json")), "only by a pack's folder name: a path or an empty name takes nothing away");
+
+// more packs than are kept at once: each still reads its own file
+for (int i = 0; i < 600; i++)
+{
+    string dir = Path.Combine(s.Index, $"Many_{i}");
+    Directory.CreateDirectory(dir);
+    File.WriteAllText(Path.Combine(dir, "safety.json"), i % 2 == 0 ? """{"level":"ok","findings":[]}""" : """{"level":"review","findings":[]}""");
+}
+
+Check(Enumerable.Range(0, 600).All(i => Safety.Of(new Pack { Id = $"Many_{i}", Title = "m", FilesDir = "", IndexDir = Path.Combine(s.Index, $"Many_{i}") })?.Level == (i % 2 == 0 ? "ok" : "review"))
+    && Enumerable.Range(0, 600).All(i => Safety.Of(new Pack { Id = $"Many_{i}", Title = "m", FilesDir = "", IndexDir = Path.Combine(s.Index, $"Many_{i}") })?.Level == (i % 2 == 0 ? "ok" : "review")),
+    "verdicts of more packs than are kept at once are each read from their own file");
 Console.WriteLine("all passed");
 
 static void Check(bool ok, string what)
