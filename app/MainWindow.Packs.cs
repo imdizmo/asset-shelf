@@ -77,7 +77,13 @@ public sealed partial class MainWindow
             return;
         }
 
-        _syncing = true;
+        // the scan writes the pack's verdict into the index: the library is held like for any other job that changes
+        // it, so an index run of another copy of the app (or of a tool) and this scan never write the same file
+        if (!await BeginJobAsync("checking a pack", stop: false))
+        {
+            return;  // someone else is changing the library: the status says who
+        }
+
         try
         {
             Busy(null);
@@ -87,7 +93,8 @@ public sealed partial class MainWindow
             {
                 // as when indexing: the old verdict must not outlive a scan that fails
                 await Task.Run(() => File.Delete(Path.Combine(index, "safety.json")));
-                exit = await FabSync.RunAsync(_settings, "safety_scan.py", [files, index], _ => { });
+                // JobToken: closing the app ends the scan with it (a pack without a verdict shows as not checked)
+                exit = await FabSync.RunAsync(_settings, "safety_scan.py", [files, index], _ => { }, cancel: JobToken);
             }
 
             Safety.Forget(p);
@@ -107,8 +114,7 @@ public sealed partial class MainWindow
         }
         finally
         {
-            _syncing = false;
-            Idle();
+            EndJob();
         }
     }
 
@@ -223,15 +229,23 @@ public sealed partial class MainWindow
             return;
         }
 
-        _syncing = true;
+        // one hold on the library for the copy and the index run after it: both tools pass under it (SHELF_LOCK_PID),
+        // and no other writer gets in between the two
+        if (!await BeginJobAsync(inbox ? "adding what is in the inbox" : "adding a pack", stop: false))
+        {
+            return;  // someone else is changing the library: the status says who
+        }
+
         string work = Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, "add");
         string changed = Path.Combine(work, "changed.txt");
         string last = "", fail = "", indexed = "";
         int fails = 0;
+        bool indexing = false;
         void Line(string l)
         {
             string t = PackLine(l);
-            if (t.StartsWith("FAIL ", StringComparison.Ordinal))
+            // add_pack.py's "FAIL <name>: <why>"; the indexer's "FAIL  <pack folder> 12s" is a pack that was added
+            if (!indexing && t.StartsWith("FAIL ", StringComparison.Ordinal))
             {
                 fail = t[5..];
                 fails++;
@@ -258,6 +272,8 @@ public sealed partial class MainWindow
             using (Log.Time("library", "add packs"))
             {
                 string[] args = ["--packs", _settings.Packs, "--index", _settings.Index, "--changed", changed, .. inbox ? ["--inbox"] : (string[])["--", .. sources]];
+                // without JobToken: a copy cut off by the app closing would leave half a pack folder behind; left
+                // to finish, the pack is whole and File > Index new packs takes it
                 exit = await FabSync.RunAsync(_settings, "add_pack.py", args, Line);
             }
 
@@ -271,10 +287,11 @@ public sealed partial class MainWindow
                 return;
             }
 
+            indexing = true;
             using (Log.Time("library", $"index {slugs.Length} added packs"))
             {
                 await FabSync.RunAsync(_settings, "index_library.py", ["--kind", "raw", "--redo", changed, "--order", changed, "--limit", $"{slugs.Length}",
-                    "--packs", _settings.Packs, "--index", _settings.Index], Line, "6G");
+                    "--packs", _settings.Packs, "--index", _settings.Index], Line, "6G", cancel: JobToken);  // an index run can be cut off and started again
             }
 
             await ReloadAsync();
@@ -291,8 +308,7 @@ public sealed partial class MainWindow
         }
         finally
         {
-            _syncing = false;
-            Idle();
+            EndJob();
         }
     }
 
@@ -307,7 +323,11 @@ public sealed partial class MainWindow
             return _canIndex ? "a sync or an index run is going, try again when it is done" : "a shared library is changed by its owner";
         }
 
-        _syncing = true;
+        if (!await BeginJobAsync("removing a pack", stop: false))
+        {
+            return _status.Text ?? "the library is in use, try again when that is done";  // the status says who holds it
+        }
+
         try
         {
             bool shown = Directory.Exists(Path.Combine(_settings.Index, folder));
@@ -327,7 +347,7 @@ public sealed partial class MainWindow
         }
         finally
         {
-            _syncing = false;
+            EndJob();
         }
     }
 }
