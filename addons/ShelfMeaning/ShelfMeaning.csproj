@@ -15,6 +15,10 @@
     <Compile Include="../../app/Library.cs;../../app/Sorting.cs;../../app/Projects.cs;../../app/Provenance.cs;../../app/Settings.cs;../../app/Team.cs;../../app/Log.cs;../../cli/Shelf/Shelves.cs" LinkBase="shared" />
   </ItemGroup>
   <ItemGroup>
+    <!-- the labels for automatic tags travel inside the program -->
+    <EmbeddedResource Include="labels.txt" LogicalName="labels.txt" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.32.0" />
     <PackageReference Include="Microsoft.ML.Tokenizers" Version="3.0.0" />
     <PackageReference Include="SkiaSharp" Version="3.119.4" />

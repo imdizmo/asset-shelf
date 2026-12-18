@@ -62,6 +62,10 @@ public sealed class Item
     public IReadOnlyList<string> Deps { get; init; } = [];
     public IReadOnlyList<string> Refs { get; init; } = [];
     public HashSet<string> Tags { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The tags among <see cref="Tags"/> that were guessed from the asset's picture (tags-auto.json, written
+    /// by the shelf-meaning add-on) and not read from its name, folders or store page: a list can leave them out.</summary>
+    public IReadOnlyList<string> AutoTags { get; set; } = [];
     public string SearchText { get; set; } = "";
 
     /// <summary>The views the asset belongs in (Sorting.Views keys); for logic the game features its name fits; for a clip
@@ -208,8 +212,72 @@ public sealed partial class Library
         }
 
         ReadSounds(dir, pack);
+        ReadAutoTags(dir, pack, items);
         Sorting.Sort(pack, items);
         return (pack, items);
+    }
+
+    /// <summary>index/&lt;pack&gt;/tags-auto.json, when the shelf-meaning add-on guessed tags from the pack's pictures
+    /// ("assets": asset path to its labels with scores): the labels onto the items' tags and search text, marked as
+    /// automatic. A label the asset already has as a real tag stays a real tag. Only the words are kept: the scores
+    /// and the vectors they came from stay on disk.</summary>
+    private static void ReadAutoTags(string dir, Pack pack, List<Item> items)
+    {
+        const int most = 8, longest = 40;  // per asset, and per label: a damaged file cannot flood the tag list
+        string file = System.IO.Path.Combine(dir, "tags-auto.json");
+        if (!File.Exists(file))
+        {
+            return;
+        }
+
+        try
+        {
+            using JsonDocument d = JsonDocument.Parse(File.ReadAllBytes(file));
+            var byPath = new Dictionary<string, Item>(items.Count, StringComparer.Ordinal);
+            foreach (Item i in items)
+            {
+                byPath[i.Path] = i;
+            }
+
+            var words = new Dictionary<string, string>(StringComparer.Ordinal);  // one string per label, shared by the pack's assets
+            foreach (JsonProperty a in d.RootElement.GetProperty("assets").EnumerateObject())
+            {
+                if (!byPath.TryGetValue(a.Name, out Item? item))
+                {
+                    continue;
+                }
+
+                var auto = new List<string>();
+                foreach (JsonProperty l in a.Value.EnumerateObject())
+                {
+                    string label = l.Name.Trim().ToLowerInvariant();
+                    if (label.Length == 0 || label.Length > longest || auto.Count >= most)
+                    {
+                        continue;
+                    }
+
+                    if (!words.TryGetValue(label, out string? word))
+                    {
+                        words[label] = word = label;
+                    }
+
+                    if (item.Tags.Add(word))
+                    {
+                        auto.Add(word);
+                        item.SearchText += " " + word;
+                    }
+                }
+
+                if (auto.Count > 0)
+                {
+                    item.AutoTags = [.. auto];
+                }
+            }
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException or IOException)
+        {
+            Log.Write("library", $"{pack.Id}: tags-auto.json not read ({e.Message})");
+        }
     }
 
     /// <summary>index/&lt;pack&gt;/sounds.json, when the pack's sounds were measured: their facts onto the items.</summary>

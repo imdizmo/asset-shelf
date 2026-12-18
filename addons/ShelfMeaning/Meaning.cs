@@ -67,8 +67,7 @@ public static class Meaning
     // ---- pictures ----
 
     /// <summary>The vector file of a pack (float16, Dim per asset) and its list of asset paths in the same order.</summary>
-    private static (string Vectors, string Items) Store(Pack pack) =>
-        (Path.Combine(pack.IndexDir, $"meaning-{Model}.f16"), Path.Combine(pack.IndexDir, $"meaning-{Model}.json"));
+    private static (string Vectors, string Items) Store(Pack pack) => AutoTags.Store(pack.IndexDir, Model);
 
     /// <summary>Gives every asset of these packs with a picture a vector. A pack already done for the same assets is
     /// skipped. Returns how many pictures were read.</summary>
@@ -171,41 +170,60 @@ public static class Meaning
 
     /// <summary>A description as a vector: lower-cased (SigLIP 2 was trained so), Gemma's tokens with the end mark,
     /// padded to 64.</summary>
-    public static async Task<float[]> TextAsync(string text)
+    public static async Task<float[]> TextAsync(string text) => (await TextsAsync([text]))[0];
+
+    /// <summary>Several descriptions as vectors, in their order; the text model is loaded once for all of them and
+    /// let go before this returns.</summary>
+    public static async Task<float[][]> TextsAsync(IReadOnlyList<string> texts)
     {
         await EnsureModelAsync();
         await using FileStream model = File.OpenRead(Path.Combine(ModelDir, "tokenizer.model"));
         var tokenizer = LlamaTokenizer.Create(model, addBeginOfSentence: false, addEndOfSentence: true);
-        long[] ids = [.. tokenizer.EncodeToIds(text.ToLowerInvariant()).Take(TextLength - 1).Select(i => (long)i)];
-        if (ids.Length == 0 || ids[^1] != 1)
-        {
-            ids = [.. ids, 1];  // Gemma's end of sentence
-        }
-
-        var input = new DenseTensor<long>([1, TextLength]);
-        for (int i = 0; i < ids.Length && i < TextLength; i++)
-        {
-            input[0, i] = ids[i];
-        }
-
         using var session = new InferenceSession(Path.Combine(ModelDir, "onnx", "text_model.onnx"), Options());
-        using var results = session.Run([NamedOnnxValue.CreateFromTensor(session.InputMetadata.Keys.First(), input)]);
-        Tensor<float> output = Pooled(results);
-        var v = new float[Dim];
-        double norm = 0;
-        for (int d = 0; d < Dim; d++)
+        string name = session.InputMetadata.Keys.First();
+        var vectors = new float[texts.Count][];
+        const int batch = 16;
+        for (int s = 0; s < texts.Count; s += batch)
         {
-            v[d] = output[0, d];
-            norm += v[d] * v[d];
+            int count = Math.Min(batch, texts.Count - s);
+            var input = new DenseTensor<long>([count, TextLength]);
+            for (int b = 0; b < count; b++)
+            {
+                long[] ids = [.. tokenizer.EncodeToIds(texts[s + b].ToLowerInvariant()).Take(TextLength - 1).Select(i => (long)i)];
+                if (ids.Length == 0 || ids[^1] != 1)
+                {
+                    ids = [.. ids, 1];  // Gemma's end of sentence
+                }
+
+                for (int i = 0; i < ids.Length && i < TextLength; i++)
+                {
+                    input[b, i] = ids[i];
+                }
+            }
+
+            using var results = session.Run([NamedOnnxValue.CreateFromTensor(name, input)]);
+            Tensor<float> output = Pooled(results);
+            for (int b = 0; b < count; b++)
+            {
+                var v = new float[Dim];
+                double norm = 0;
+                for (int d = 0; d < Dim; d++)
+                {
+                    v[d] = output[b, d];
+                    norm += v[d] * v[d];
+                }
+
+                float inv = (float)(1 / Math.Sqrt(Math.Max(norm, 1e-12)));
+                for (int d = 0; d < Dim; d++)
+                {
+                    v[d] *= inv;
+                }
+
+                vectors[s + b] = v;
+            }
         }
 
-        float inv = (float)(1 / Math.Sqrt(Math.Max(norm, 1e-12)));
-        for (int d = 0; d < Dim; d++)
-        {
-            v[d] *= inv;
-        }
-
-        return v;
+        return vectors;
     }
 
     /// <summary>The token ids a description becomes (for the check against the reference tokenizer).</summary>
