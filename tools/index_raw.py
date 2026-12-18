@@ -22,9 +22,10 @@ UNPACK_ENTRY = 32 << 30    # bytes: one file of an archive
 UNPACK_ENTRIES = 500_000   # files and folders of one archive
 LISTING_LINE = 1 << 16     # bytes: one line of 7z's listing (a name and its key); a longer one is no real name
 # 7z writes an archive's files itself, so it is watched while it does: the folder is measured every LOOK_EVERY seconds
-# at the latest, and between two measurings the disk's free space is read every second. 7z is stopped without a
-# measuring when the free space has fallen by more than the pack may still take plus UNPACK_MARGIN (other programs
-# write to the disk too, and many small files take more room than their sizes add up to).
+# at the latest, and the disk's free space is read every second, between two measurings and during one (a large
+# folder on a slow share takes long to measure). 7z is stopped without a measuring when the free space has fallen by
+# more than the pack may still take plus UNPACK_MARGIN (other programs write to the disk too, and many small files
+# take more room than their sizes add up to).
 LOOK_EVERY = 5             # seconds
 UNPACK_MARGIN = 4 << 30    # bytes
 # ImageMagick, per picture: past memory and map it works from files in its temporary folder, up to disk; a picture
@@ -117,12 +118,14 @@ def fits(count, size, biggest, left, entry, entries):
         raise OverBudget(f'more than the {amount(left)} this pack may still take')
 
 
-def on_disk(folder, left, entry, entries):
+def on_disk(folder, left, entry, entries, meanwhile=None):
     """What a folder really holds, links not followed: (bytes, whether a link is among it). Raises OverBudget as soon
-    as it is seen to be over the limits, so a huge tree is not walked to its end."""
+    as it is seen to be over the limits, so a huge tree is not walked to its end. meanwhile is called once a second
+    for as long as the walk goes on: what its caller must not leave undone for the length of a walk."""
     count = size = 0
     links = False
     todo = [folder]
+    called = time.monotonic()
     while todo:
         with os.scandir(todo.pop()) as found:
             for e in found:
@@ -136,6 +139,9 @@ def on_disk(folder, left, entry, entries):
                     n = e.stat(follow_symlinks=False).st_size
                     size += n
                 fits(count, size, n, left, entry, entries)
+                if meanwhile and time.monotonic() - called >= 1:
+                    meanwhile()
+                    called = time.monotonic()
     return size, links
 
 
@@ -193,10 +199,15 @@ def un7z(src, part, left, entry, entries, first=1, most=LOOK_EVERY, margin=UNPAC
     archive that turns out larger than it declared, or that declared nothing (a bare compressed stream has no size
     in its listing), is stopped then, not by a full disk. A look walks the whole folder, which takes long on a large
     one: the wait for the next look grows with the time the last one took, up to `most` seconds and no further, and
-    in between the disk's free space is read once a second, which costs nothing: fallen by more than `left` and
-    `margin` since 7z started, it stops 7z at once."""
+    all the while, between the looks and during each, the disk's free space is read once a second, which costs
+    nothing: fallen by more than `left` and `margin` since 7z started, it stops 7z at once."""
     where = os.path.dirname(os.path.abspath(part))
     before = free(where)
+
+    def filling():
+        now = free(where)
+        if before is not None and now is not None and before - now > left + margin:
+            raise OverBudget('the disk filled up faster than this pack may take')
     p = subprocess.Popen(['7z', 'x', '-aos', '-bd', '-o' + part, src], stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     try:
         pause, looked = first, time.monotonic()
@@ -207,14 +218,12 @@ def un7z(src, part, left, entry, entries, first=1, most=LOOK_EVERY, margin=UNPAC
                 return
             except subprocess.TimeoutExpired:
                 pass
-            now = free(where)
-            if before is not None and now is not None and before - now > left + margin:
-                raise OverBudget('the disk filled up faster than this pack may take')
+            filling()
             if time.monotonic() - looked < pause:
                 continue
             began = time.monotonic()
             if os.path.isdir(part):
-                on_disk(part, left, entry, entries)
+                on_disk(part, left, entry, entries, filling)  # a look can take longer than 7z may go unwatched
             looked = time.monotonic()
             # looking takes a twentieth of the time, unless that would leave 7z unwatched for longer than `most`
             pause = min(most, max(first, 20 * (looked - began)))
@@ -667,7 +676,7 @@ def _check():
             started.append(real['Popen']([sys.executable, '-I', '-c', 'import time; time.sleep(300)'], stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL))
             return started[-1]
 
-        def slow_look(folder, left, entry, entries):
+        def slow_look(folder, left, entry, entries, meanwhile=None):
             looks.append(time.monotonic())
             time.sleep(0.2)
             if len(looks) == 3:
@@ -703,9 +712,41 @@ def _check():
             # a disk that does not tell its free space: the looks alone stop it, as before
             os.makedirs(watched)
             stopped('the third look', margin=0, free=lambda folder: None)
+            # The free space is read during a look as well. Here the real look walks a folder that takes half a
+            # second a file to read, and the free space falls as the walk begins: 7z is stopped from inside the walk,
+            # a second into it. Read only between the looks, the fall was not seen before the walk had come to its end.
+            globals().update(on_disk=look)
+            for i in range(5):
+                open(os.path.join(watched, f'{i}.bin'), 'wb').close()
+            walked, scandir = [], os.scandir
+
+            class slow_scandir:
+                def __init__(self, folder):
+                    self.found = scandir(folder)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    self.found.close()
+
+                def __iter__(self):
+                    for e in self.found:
+                        walked.append(e.name)
+                        time.sleep(0.5)
+                        yield e
+            os.scandir = slow_scandir
+            try:
+                stopped('the disk filled up', margin=1_000, free=lambda folder: 0 if walked else 10_000)
+            finally:
+                os.scandir = scandir
+            assert 2 <= len(walked) < 5, walked  # two files take the first second; the walk did not get to the fifth
         finally:
             subprocess.Popen = popen
             globals().update(on_disk=look)
+        # the walk calls back once a second at the most, and a quick one not at all
+        ticks = []
+        assert on_disk(watched, 1_000, 1_000, 50, lambda: ticks.append(1)) == (0, False) and not ticks
         assert free_bytes(os.path.join(root, 'no-such-folder')) is None and free_bytes(root) > 0
         assert all(p.poll() is not None for p in started), 'a program was left running'
         # index.json: a write that stops half-way leaves the old one as it was
