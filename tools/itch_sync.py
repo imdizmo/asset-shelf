@@ -21,7 +21,7 @@ what changed; files from before it existed are recognised by name and size. Ever
 itch.io gives. The store page (cover, screenshots, licence words) goes to <index>/<pack>/pack.json. A game is known by
 the id in its itch.json: when its creator renames it, it stays in the folder it has.
 """
-import contextlib, html, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.parse, urllib.request
+import contextlib, gzip, html, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.parse, urllib.request, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
 from library_lock import Busy, held
@@ -37,6 +37,7 @@ MAX_DOWNLOAD = 64 << 30  # one upload, when itch.io gives no size for it (it giv
 UNPACK_TOTAL = 64 << 30  # everything inside one .unitypackage, unpacked
 UNPACK_ENTRY = 8 << 30   # one entry of it
 UNPACK_COUNT = 400000    # its entries (four to an asset)
+UNPACK_HEADER = 1 << 20  # one extended header in it (a long name, pax records): the tar reader holds those in memory
 PATHNAME_MAX = 4096      # an asset's path inside it: a path is short
 FREE_MARGIN = 1 << 30    # left free on a disk after a download
 
@@ -233,10 +234,19 @@ def known(packs, g, keep):
     try:
         with open(rp, encoding='utf-8') as f:
             rec = json.load(f)
-        if isinstance(rec, dict) and isinstance(rec.get('files'), dict):
+        if isinstance(rec, dict) and isinstance(rec.get('files'), dict) and all(isinstance(v, dict) for v in rec['files'].values()):
             return rec
-    except (OSError, ValueError):
-        pass  # none yet, or one cut short by a crash: built again from the files
+        why = 'not a record of files'
+    except FileNotFoundError:
+        why = None  # none yet: built from the files below
+    except (OSError, ValueError) as e:
+        why = type(e).__name__
+    if why:
+        # A record that is there but cannot be read (cut short, a passing error of the network share) is not rebuilt
+        # from the files: that would stamp them with the MD5 itch.io gives today and hide an update for good. With
+        # nothing known, the pack counts as updated and its files are fetched and checked again.
+        log(f"  {g['game']['title']}: its itch.json cannot be read ({why}), its files will be fetched again")
+        return {'game': g['game']['id'], 'files': {}}
     raw = os.path.join(packs, g['slug'], 'raw')
     if not os.path.isdir(raw):
         return None
@@ -382,22 +392,50 @@ def unity_materials(paths, mats, metas, prefabs=None):
     return out
 
 
+class Entry(tarfile.TarInfo):
+    """The limits tarfile needs before from_unitypackage's loop sees an entry: it reads an extended header (pax
+    records, a GNU long name) and a sparse file's map whole into memory, whatever size the package claims for them.
+    Headers are capped; sparse files, which no Unity package holds, are refused."""
+
+    def _proc_member(self, t):
+        if self.type == tarfile.GNUTYPE_SPARSE:
+            self._proc_gnusparse_10(t)  # refused like its pax form below
+        if self.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+            size = self.size
+            if self.type == tarfile.XGLTYPE:  # a global header stays for the rest of the archive: they share one allowance
+                size = t.global_headers = getattr(t, 'global_headers', 0) + self.size
+            if size > UNPACK_HEADER:
+                raise RuntimeError(f'{os.path.basename(t.name)}: past the unpacking limit ({UNPACK_HEADER >> 10} KB for an extended header)')
+        return super()._proc_member(t)
+
+    def _proc_gnusparse_10(self, *a):  # the map of a sparse file in pax form: read from the archive without end
+        raise RuntimeError(f'{os.path.basename(a[-1].name)}: a sparse file inside, which a Unity package does not have')
+
+
 def from_unitypackage(pkg, dest):
     """Models and textures out of a .unitypackage (a tar.gz of <guid>/asset + <guid>/pathname), streamed; each asset
     parked under its guid until its path is known. Paths outside dest are refused. Unity's material links (which
     texture each model uses) go to <dest>/materials.unity.json. Returns how many files it put in place; a package
-    past the unpacking limits (UNPACK_*) stops with an error."""
+    past the unpacking limits (UNPACK_*), cut short or damaged stops with an error."""
+    try:
+        return unpack(pkg, dest)
+    except (EOFError, gzip.BadGzipFile, zlib.error, tarfile.TarError) as e:
+        raise RuntimeError(f'{os.path.basename(pkg)}: not a whole Unity package, cut short or damaged ({e})') from e
+
+
+def unpack(pkg, dest):
     park, paths, mats, metas, prefabs = os.path.join(dest, '.guid'), {}, {}, {}, {}
     kept, KEEP, MAXN = 0, 64 << 20, 50000  # a package is a stranger's file: what is held in memory has a total cap
     seen = total = 0
     os.makedirs(park, exist_ok=True)
-    with tarfile.open(pkg, 'r|gz') as t:
+    past = RuntimeError(f'{os.path.basename(pkg)}: past the unpacking limit ({UNPACK_COUNT} entries, '
+                        f'{UNPACK_ENTRY / 2 ** 30:g} GB for one, {UNPACK_TOTAL / 2 ** 30:g} GB in all)')
+    with gzip.open(pkg) as z, tarfile.open(pkg, 'r|', z, tarinfo=Entry) as t:
         for m in t:
             t.members.clear()  # tarfile keeps every entry it has read: over a large package that is memory for nothing
             seen, total = seen + 1, total + m.size
             if seen > UNPACK_COUNT or m.size > UNPACK_ENTRY or total > UNPACK_TOTAL:
-                raise RuntimeError(f'{os.path.basename(pkg)}: past the unpacking limit ({UNPACK_COUNT} entries, '
-                                   f'{UNPACK_ENTRY / 2 ** 30:g} GB for one, {UNPACK_TOTAL / 2 ** 30:g} GB in all)')
+                raise past
             parts = m.name.strip('./').split('/')
             if len(parts) != 2 or not m.isfile():
                 continue
@@ -428,6 +466,12 @@ def from_unitypackage(pkg, dest):
                             kept += len(data)
                     else:
                         shutil.copyfileobj(src, f)
+        # tarfile ends without a word where a package cut short stops in a header, so a download nobody could check
+        # (no MD5, no size) would pass with files missing. The gzip stream is read to its end: a short one raises.
+        while (b := z.read(1 << 20)):
+            total += len(b)
+            if total > UNPACK_TOTAL:
+                raise past
     root, placed = os.path.realpath(dest), 0
     for guid, path in paths.items():
         if '\0' in path:
@@ -674,8 +718,8 @@ def sync(args, opt):
 
 def _check():
     """The tool against stand-ins for itch.io, curl and the disk, in a made-up library: the redirect rule, renamed
-    games, the unpacking and download limits, the swap of a Unity copy under failures, the disk space check, the
-    lock and the failure report."""
+    games, a record that cannot be read, the unpacking and download limits, packages cut short, the swap of a Unity
+    copy under failures, the disk space check, the lock and the failure report."""
     import email.message, hashlib, io, tempfile, urllib.response
     g = globals()
     saved = {k: g[k] for k in ('STAGE', 'UNPACK_TOTAL', 'UNPACK_ENTRY', 'UNPACK_COUNT', 'curl', 'download_url', 'store_page',
@@ -699,10 +743,15 @@ def _check():
         return {'game': {'id': gid, 'title': title, 'url': 'https://maker.itch.io/x'}, 'key': None, 'acquired': '', 'creator': 'Maker',
                 'uploads': list(uploads), 'slug': f'itch_Maker_{short(title)}_{gid}'}
 
-    def package(*files):
-        """A .unitypackage: <guid>/asset and <guid>/pathname for each (path, bytes)."""
+    def package(*files, before=()):
+        """A .unitypackage: <guid>/asset and <guid>/pathname for each (path, bytes), after the entries of the tar
+        format's own kinds in before, each a (type, bytes)."""
         out = io.BytesIO()
         with tarfile.open(fileobj=out, mode='w:gz') as t:
+            for kind, b in before:
+                m = tarfile.TarInfo('x')
+                m.type, m.size = kind, len(b)
+                t.addfile(m, io.BytesIO(b))
             for i, (path, data) in enumerate(files):
                 for kind, b in (('asset', data), ('pathname', path.encode())):
                     m = tarfile.TarInfo(f'{i:032x}/{kind}')
@@ -752,7 +801,7 @@ def _check():
             api_open(ask(), f)
             assert f.seen[1] == (API + '/moved', 'Bearer secret'), f.seen
 
-            # JSON is there whole or not at all; a record cut short earlier is built again from the files
+            # JSON is there whole or not at all
             p = os.path.join(tmp, 'x.json')
             write_json(p, {'a': 1})
             fails('TypeError', write_whole, p, 123)
@@ -763,9 +812,18 @@ def _check():
             old = os.path.join(packs, 'itch_Maker_Old_Name_7')
             os.makedirs(os.path.join(old, 'raw', 'fbx'))
             open(os.path.join(old, 'raw', 'fbx', 'crates_fbx.zip'), 'wb').write(b'first build')
-            open(os.path.join(old, 'itch.json'), 'w').write('{"game": 7, "fil')  # cut short
-            assert known(packs, dict(game(7, 'x'), slug='itch_Maker_Old_Name_7'), [(zip1, 'fbx')])['files']['70']['md5'] == zip1['md5_hash']
-            assert json.load(open(os.path.join(old, 'itch.json')))['game'] == 7
+            # A record that is there but cannot be read does not become "has today's version": the pack counts as
+            # updated and the record is left alone. Only a pack without one gets it built from its files.
+            was = dict(game(7, 'Old Name', zip1), slug='itch_Maker_Old_Name_7')
+            for bad in ('{"game": 7, "fil', '[]', '{"game": 7, "files": {"70": "x"}}'):
+                open(os.path.join(old, 'itch.json'), 'w').write(bad)
+                assert known(packs, was, [(zip1, 'fbx')]) == {'game': 7, 'files': {}} and 'cannot be read' in said.pop(), bad
+                assert [r['slug'] for r in plan([was], packs)['updated']] == ['itch_Maker_Old_Name_7'] and not plan([was], packs)['same']
+                assert open(os.path.join(old, 'itch.json')).read() == bad
+            del said[:]
+            os.remove(os.path.join(old, 'itch.json'))
+            assert known(packs, was, [(zip1, 'fbx')])['files']['70']['md5'] == zip1['md5_hash']
+            assert json.load(open(os.path.join(old, 'itch.json')))['game'] == 7 and plan([was], packs)['same']
             json.dump({'itch_Maker_Gone_8': {'title': 'Gone', 'game': 8, 'removed': '2026-01-01'}}, open(os.path.join(packs, 'removed.json'), 'w'))
             games = settle([game(7, 'New Name', zip1), game(8, 'Gone Deluxe', upload(80, 'gone_fbx.zip', b'x')), game(9, 'Fresh', upload(90, 'fresh_fbx.zip', b'y'))], packs)
             assert [x['slug'] for x in games] == ['itch_Maker_Old_Name_7', 'itch_Maker_Gone_Deluxe_8', 'itch_Maker_Fresh_9'] and 'renamed' in said[0], said
@@ -803,6 +861,17 @@ def _check():
                 g[limit] = low
                 fails('unpacking limit', from_unitypackage, os.path.join(tmp, 'good.unitypackage'), un + '2')
                 g[limit] = saved[limit]
+            # What the tar reader itself would hold in memory, before the loop above sees an entry, has limits too: one
+            # extended header, the global headers together, a sparse file's map.
+            big, sparse10 = bytes(UNPACK_HEADER + 1), b'22 GNU.sparse.major=1\n22 GNU.sparse.minor=0\n'
+            for what, before in (('extended header', [(tarfile.XHDTYPE, big)]), ('extended header', [(tarfile.GNUTYPE_LONGNAME, big)]),
+                                 ('extended header', [(tarfile.XGLTYPE, big[:len(big) // 2 + 1])] * 2),
+                                 ('sparse file', [(tarfile.GNUTYPE_SPARSE, b'')]), ('sparse file', [(tarfile.XHDTYPE, sparse10)])):
+                open(os.path.join(tmp, 'odd.unitypackage'), 'wb').write(package(('Assets/a.fbx', b'mesh'), before=before))
+                fails(what, from_unitypackage, os.path.join(tmp, 'odd.unitypackage'), un + '2')
+            open(os.path.join(tmp, 'odd.unitypackage'), 'wb').write(package(('Assets/a.fbx', b'mesh'), before=[(tarfile.XHDTYPE, b'16 comment=fine\n')]))
+            shutil.rmtree(un + '2')
+            assert from_unitypackage(os.path.join(tmp, 'odd.unitypackage'), un + '2') == 1  # an ordinary one is read
             shutil.rmtree(un + '2')
 
             # a Unity copy is swapped only for a whole new one: every failure on the way leaves the old copy as it was
@@ -817,8 +886,12 @@ def _check():
                 assert json.load(open(os.path.join(pk, 'itch.json')))['files']['50']['md5'] == 'before', why
                 assert not os.path.exists(STAGE) or os.listdir(STAGE) == [], why
             trees = lambda data: game(5, 'Trees', upload(50, 'trees.unitypackage', data))
-            fails('', download, trees(good[:len(good) // 2]), packs, index)  # cut short on the way
-            untouched('a package cut short')
+            # A package cut short on the way, with no MD5 and no size from itch.io to notice it by: refused wherever
+            # the cut falls (tarfile alone ends without a word when it falls in a header).
+            many = package(*((f'Assets/m{i}.fbx', hashlib.md5(b'%d' % i).digest() + bytes(600)) for i in range(8)))
+            for cut in range(len(many)):
+                fails('cut short or damaged', download, game(5, 'Trees', upload(50, 'trees.unitypackage', many[:cut], size=None, md5_hash=None)), packs, index)
+                untouched(f'a package cut short at {cut} of {len(many)}')
             fails('no models or textures', download, trees(package(('Assets/run.cs', b'code'))), packs, index)
             untouched('an empty package')
             g['UNPACK_COUNT'] = 3
