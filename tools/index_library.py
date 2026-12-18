@@ -10,11 +10,16 @@ state is the index folder itself (a pack is done when <index>/<pack>/index.json 
 started again at any time.
 
 Each pack is looked through by safety_scan.py before an indexer opens it, and a raw pack once more after it:
-index_raw.py unpacks the pack's archives, and the verdict has to cover what they held. With --unreal the editor runs
-what a pack brings, so a pack the scan rates "danger", or could not look through completely, is not indexed that way.
+index_raw.py unpacks the pack's archives, and the verdict has to cover what they held. So a raw pack's verdict
+(<index>/<pack>/safety.json) is written by the scan after unpacking alone; what the scan before it found goes to the
+pack's log, and a run that ends between the two leaves the pack without a verdict: not checked. With --unreal the
+editor runs what a pack brings, so a pack the scan rates "danger", or could not look through completely, is not
+indexed that way.
 Pack folders on the library's removed list (removed.json) are left alone. The run holds the library's lock
-(library_lock.py): when another job is writing to the library it says so and ends with exit code 3. A run that is
-stopped (SIGTERM) stops the indexer it started before it gives the lock back.
+(library_lock.py): when another job is writing to the library it says so and ends with exit code 3. Nothing an
+indexer started is left running when the run goes on to the next pack or ends, also when it is stopped (SIGTERM,
+Ctrl+C, or a hangup: its terminal closed, its ssh session dropped): the lock is only given back after that. Started
+with nohup, the run goes on through a hangup, as nohup means it to.
 """
 import argparse, contextlib, json, os, shutil, signal, subprocess, sys, time
 
@@ -27,6 +32,10 @@ from removed import removed  # noqa: E402
 _PACKAGED = os.path.join(HERE, 'ShelfIndex', 'ShelfIndex.exe' if sys.platform.startswith('win') else 'ShelfIndex')
 SHELF_INDEX_CMD = [_PACKAGED] if os.path.isfile(_PACKAGED) else ['dotnet', os.path.join(HERE, 'ShelfIndex', 'bin', 'Release', 'net10.0', 'ShelfIndex.dll')]
 DDC_LIMIT = 30e9
+GRACE = 60  # seconds an indexer and what it started get to end by themselves, once told to, before they are ended
+# what stops a run. A hangup is one of them (there is none on Windows): the indexers run in a session of their own, so
+# it reaches this program alone, and left to itself it would end the run on the spot with its indexer still writing
+STOPS = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None)) if s is not None]
 
 
 def cut_short(index):
@@ -47,23 +56,70 @@ def dir_size(p):
 
 
 def run(cmd, log, timeout):
-    """Runs cmd in its own process group, so a timeout also stops the editor or Blender it started. However this
-    returns (a timeout, or the run itself being stopped), nothing of cmd is left running: the library lock must not
-    be given back while an indexer still writes."""
-    p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    """Runs cmd in its own process group, so that the editor or Blender it started can be stopped with it. However
+    this returns (cmd ended, a timeout, or the run itself being stopped), nothing of cmd is left running: the library
+    lock must not be given back, nor the pack scanned, while something of an indexer still writes."""
+    global _in_run
+    # From here to the end a stop does not cut in wherever it happens to arrive (between starting the process and
+    # having it in hand, or in the middle of ending it, nobody would end what is left): stopped() only notes it,
+    # and it is acted on below, once the group is gone.
+    _in_run = True
+    p = None
     try:
-        return p.wait(timeout=timeout) == 0
-    except subprocess.TimeoutExpired:
-        log.write(f'\nTIMEOUT after {timeout}s\n')
-        return False
-    finally:
-        if p.poll() is None:
-            os.killpg(p.pid, signal.SIGTERM)
+        p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        until = time.monotonic() + timeout
+        while not _stop_asked:
             try:
-                p.wait(timeout=60)
+                return p.wait(timeout=0.2) == 0
             except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGKILL)
-                p.wait()
+                if time.monotonic() > until:
+                    log.write(f'\nTIMEOUT after {timeout}s\n')
+                    return False
+    finally:
+        if p is not None:
+            end_group(p, log)
+        _in_run = False
+        if _stop_asked:
+            sys.exit(_stop_asked)
+
+
+def end_group(p, log):
+    """Ends what is left of the process group that p leads, and returns when no member is left. The group is asked
+    even when p itself has ended: an indexer that is gone can leave the Blender or editor it started behind. What
+    has not ended GRACE seconds after it was told to is ended by force."""
+    if not hasattr(os, 'killpg'):  # Windows has no process groups: only the indexer itself can be ended from here
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        return
+
+    def tell(sig):
+        """Sends sig to every member (0: only asks whether there is one); False when none is left."""
+        p.poll()  # collects the indexer once it has ended: until then it still counts as a member
+        try:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass  # there, but not ours to signal
+        return True
+
+    def left(seconds):
+        until = time.monotonic() + seconds
+        while tell(0):
+            if time.monotonic() > until:
+                return True
+            time.sleep(0.05)
+        return False
+
+    if not tell(signal.SIGTERM) or not left(GRACE):
+        return
+    log.write(f'\nstill running {GRACE}s after it was told to end: ended by force\n')
+    # what is still listed a while after this has ended and only waits for its parent to collect it (it writes
+    # nothing), or is beyond anyone's reach: waiting longer would not change it
+    if tell(signal.SIGKILL) and left(10):
+        print('   something an indexer started could not be ended (see the pack\'s log)', flush=True)
+        log.write('\nsome of it is still listed after being ended by force\n')
 
 
 def scan(src, out, log):
@@ -75,9 +131,19 @@ def scan(src, out, log):
     print('   safety scan failed: the pack shows as not checked', flush=True)
 
 
-def stopped(*_):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # one is enough: a second must not cut the clean-up short
-    sys.exit(143)
+_in_run = False  # run() has, or is about to have, a process to end before the run may end
+_stop_asked = 0  # the exit code of a stop that arrived meanwhile
+
+
+def stopped(sig=signal.SIGTERM, *_):
+    """Ends the run through its finally blocks, with the exit code a shell gives for the signal (143, 130, 129).
+    While run() is at work it does so itself, after it has ended what it started."""
+    global _stop_asked
+    for one in STOPS:
+        signal.signal(one, signal.SIG_IGN)  # one is enough: a second must not cut the clean-up short
+    _stop_asked = 128 + sig
+    if not _in_run:
+        sys.exit(_stop_asked)
 
 
 def main():
@@ -99,7 +165,10 @@ def main():
     o = a.parse_args()
     # stopped by its unit or by hand: leave through the finally blocks, so the indexer is stopped (run) and then
     # the library lock is given back
-    signal.signal(signal.SIGTERM, stopped)
+    for sig in STOPS:
+        # (a hangup the run was started to ignore stays ignored: that is what nohup does)
+        if sig in (signal.SIGTERM, signal.SIGINT) or signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, stopped)
     try:
         with held(o.packs, 'measuring sounds' if o.sounds else 'index'):
             work(o)
@@ -159,8 +228,15 @@ def work(o):
         os.makedirs(os.path.dirname(log), exist_ok=True)
         print(time.strftime('%H:%M:%S'), 'START', n, 'unreal' if ue else 'raw', flush=True)
         with open(log, 'w') as f:
-            # anything in the pack that can run code, before an indexer opens it: cheap (names and small text files)
-            scan(src, out, f)
+            # anything in the pack that can run code, before an indexer opens it: cheap (names and small text files).
+            # For a raw pack this is not its verdict yet (the indexer unpacks its archives, and the scan after that
+            # gives it): what is found now is in the log, and the result file goes to a folder that is thrown away.
+            # Were it written to the index, a run that ended before the second scan would leave it there as final.
+            first = out if ue else os.path.join(os.path.dirname(log), n + '.before-unpack')
+            scan(src, first, f)
+            if not ue:
+                shutil.rmtree(first, ignore_errors=True)
+                os.makedirs(out, exist_ok=True)  # the pack's index folder is there for the indexer, as it was before
             why = unreal_refusal(out) if ue and o.unreal else ''
             if ue and not o.unreal:
                 ok = run([*SHELF_INDEX_CMD, '--pack', os.path.join(src, 'unreal'), '--out', out], f, o.timeout)
