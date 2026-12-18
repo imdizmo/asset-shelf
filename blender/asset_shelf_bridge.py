@@ -46,21 +46,63 @@ PACKED = {'orm': {'G': 'Roughness', 'B': 'Metallic'}, 'mra': {'R': 'Metallic', '
           **{f'rough_{c.lower()}': {c: 'Roughness'} for c in 'RGB'}, **{f'metal_{c.lower()}': {c: 'Metallic'} for c in 'RGB'}}
 WORD = re.compile(r'[a-z]{3,}')
 NOISE = {'mat', 'material', 'inst', 'instance', 'tex', 'texture', 'master'}
-# a matched picture is read whole into memory: one over either limit is skipped. The pixel limit is an 8K square (a
+# a matched picture is read whole into memory: one over any limit is skipped. The pixel limit is an 8K square (a
 # small file can unpack to gigabytes); the byte limit is what an 8K picture takes on disk at its largest
 MAX_PICTURE_BYTES = 512 << 20
 MAX_PICTURE_PIXELS = 8192 * 8192
+# what a picture may take in memory once unpacked, with everything in the file counted: every page or layer, every
+# depth slice, every channel. The budget is the largest plain picture the pixel limit lets through (an 8K square,
+# four channels, 32-bit numbers): 1 GB
+MAX_PICTURE_MEMORY = MAX_PICTURE_PIXELS * 4 * 4
+MAX_PICTURE_PARTS = 256  # pages or layers looked at in one file; a file with more is skipped unread
+# Blender keeps a file path in 1024 bytes and cuts a longer one off: what it would open is then not what was checked
+BLENDER_PATH_BYTES = 1024
+SCHEME = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:')  # "C:", "file:", "https:" at the start of a reference
+SPACE = bytes(range(33))  # what Blender's OBJ reader takes for white space: every byte up to the space
 
 
 def outbox():
     return os.environ.get('ASSET_SHELF_OUTBOX') or os.path.expanduser('~/.cache/asset-shelf/outbox')
 
 
+def allowed_root(path):
+    """The folder a model may read files from, links followed: its pack's raw folder when the model sits under one (a
+    library keeps a pack's loose files in <pack>/raw/<format>/..., and many models there keep their pictures in a folder
+    beside their own), otherwise the model's own folder. The nearest folder named raw counts, so a library that itself
+    sits under a folder of that name does not open one pack to another."""
+    folder = os.path.dirname(os.path.abspath(path))
+    parts = folder.split(os.sep)
+    for i in range(len(parts) - 1, 0, -1):
+        if os.path.normcase(parts[i]) == 'raw':
+            folder = os.sep.join(parts[:i + 1])
+            break
+    return os.path.realpath(folder)
+
+
+def _inside(root, path):
+    """True when the file at path is inside the folder root (from allowed_root). The path is read both as it is written
+    and with its ".." collapsed first: Blender does one or the other depending on what opens the file, and the two part
+    ways behind a folder that is a link. Each reading is followed through ".." and links to the real place."""
+    prefix = os.path.normcase(root).rstrip(os.sep) + os.sep
+    try:
+        return all(len(os.fsencode(p)) < BLENDER_PATH_BYTES and os.path.normcase(os.path.realpath(p)).startswith(prefix)
+                   for p in {path, os.path.normpath(path)})
+    except (OSError, ValueError):  # a name no file can have (a zero byte in it): nothing that resolves
+        return False
+
+
+def _outside(path, root):
+    """How the refusal names what a reference left: the pack for a model in a pack's raw folder, else its folder."""
+    return 'outside its own ' + ('folder' if root == os.path.realpath(os.path.dirname(os.path.abspath(path))) else 'pack')
+
+
 def check_gltf(path):
-    """Raises ValueError when a glTF file (.gltf, or a .glb's JSON part) names a file outside its own folder. Blender's
+    """Raises ValueError when a glTF file (.gltf, or a .glb's JSON part) names a file outside allowed_root. Blender's
     importer joins every buffer and image "uri" to the model's folder and reads whatever is there, so a model from a
     stranger could pull any file of this computer in as geometry or as a picture, and out again in what is exported.
-    A uri is resolved every way an importer may read it, then with ".." and links followed."""
+    The decision is made on the reference as the importer ends up opening it (io_scene_gltf2's uri_to_path: backslashes
+    swapped for slashes, then percent-decoded, then ".." collapsed); a reference that Blender's own code could still
+    read another way than Python does is refused outright."""
     with open(path, 'rb') as f:
         data = f.read(20)
         if data[:4] == b'glTF':  # binary: a 12-byte header, then the JSON chunk (length, type, text)
@@ -72,7 +114,7 @@ def check_gltf(path):
             data += f.read()
     doc = json.loads(str(data, encoding='utf-8'))
     folder = os.path.dirname(os.path.abspath(path))
-    root = os.path.normcase(os.path.realpath(folder)).rstrip(os.sep) + os.sep
+    root = allowed_root(path)
     todo = [doc]
     while todo:  # every "uri" of the file, wherever it is (buffers, images, extensions)
         node = todo.pop()
@@ -84,14 +126,111 @@ def check_gltf(path):
             # the importer reads a data: uri from memory only when it is base64; any other is opened as a file name
             if not isinstance(uri, str) or (uri.startswith('data:') and ';base64,' in uri):
                 continue
-            # Blender 5.3's importer swaps backslashes and collapses ".." before it opens the file; one that joins the
-            # uri as it is does neither, and the two part ways behind a linked folder or a folder with a backslash in
-            # its name. Which of them another Blender does is not known here, so every reading has to stay inside
-            for name in map(unquote, {uri, uri.replace('\\', '/')}):
-                for reading in {name, os.path.normpath(name)}:
-                    real = os.path.realpath(os.path.join(folder, reading))
-                    if not os.path.normcase(real).startswith(root):
-                        raise ValueError(f'{os.path.basename(path)} points to a file outside its own folder ({uri[:200]}): not imported')
+            name = unquote(uri.replace('\\', '/'))
+            if '\\' in name:
+                # written as %5C it is still there after decoding: part of a file name to Python, which reads the
+                # buffers, and a slash to Blender, which reads the pictures
+                why = 'whose name has an encoded backslash (%5C)'
+            elif name.startswith('/') or (SCHEME.match(name) and not name.startswith('data:')):
+                why = 'by an absolute path or an address'
+            elif '<UDIM>' in name or '<UVTILE>' in name:
+                # for the mark Blender opens the numbered files it finds, and none of those was looked at here
+                why = 'that is a set of tiles'
+            elif all(_inside(root, os.path.join(folder, n)) for n in {name, unquote(uri)}):
+                # (as the importer reads it, and joined as it is written: with a folder that has a backslash in its
+                # name those are two files, and an importer that does not swap them would open the other)
+                continue
+            else:
+                why = _outside(path, root)
+            raise ValueError(f'{os.path.basename(path)} names a file {why} ({uri[:200]}): not imported')
+
+
+def check_obj(path):
+    """Raises ValueError when an .obj names a material file (mtllib) outside allowed_root: Blender reads that file as
+    the model's materials wherever it is. The lines are read the way Blender's OBJ reader reads them: white space
+    before the word, quotes around the name, a backslash at a line's end joining the next line on. The pictures a
+    material file names are dealt with after the import (own_picture)."""
+    folder, root = os.path.dirname(os.path.abspath(path)), allowed_root(path)
+    # a block at a time, so a model of any size costs a few MB here; and a line can be as long as the file, so a line
+    # is taken a piece at a time too (no file name is as long as a piece)
+    block, piece = 4 << 20, 1 << 16
+    joined = re.compile(rb'\\[\x00-\x09\x0b-\x20]*\n\Z')
+    with open(path, 'rb') as f:
+        seam = b''  # the end of the block before: the word can lie across two
+        while True:
+            start = f.tell()
+            text = f.read(block)
+            if not text:
+                break
+            there, seam = b'mtllib' in seam + text, text[-5:]
+            if not there:
+                continue  # nearly all of a large model: no line of it is taken apart
+            f.seek(max(start - 5, 0))
+            while f.tell() < start + len(text):
+                line = f.readline(piece)
+                seam = b'' if line.endswith(b'\n') else line[-5:]
+                if b'mtllib' not in line:
+                    continue
+                while joined.search(line) and len(line) < piece:
+                    line = joined.sub(b'  ', line) + f.readline(piece)
+                line = line.lstrip(SPACE)
+                if not line.startswith(b'mtllib') or line[6:7].strip(SPACE):
+                    continue  # the word is inside a line, or the start of a longer one
+                name = line[7:].strip(SPACE)
+                if len(name) > 2 and name.startswith(b'"') and name.endswith(b'"'):
+                    name = name[1:-1]
+                name = os.fsdecode(name)
+                # Blender joins the name to the model's folder even when it starts with a slash. A backslash is part
+                # of a file name here and a slash on Windows: both readings have to stay inside
+                if name and not all(_inside(root, folder + os.sep + n.lstrip('/')) for n in {name, name.replace('\\', '/')}):
+                    raise ValueError(f'{os.path.basename(path)} names a material file {_outside(path, root)} ({name[:200]}): not imported')
+
+
+def own_picture(img, folder, root):
+    """Keeps a picture that came in with a model inside the model's allowed_root. An FBX or a material file carries its
+    texture paths as the author wrote them, absolute or with "..", and Blender opens whatever is there. A picture
+    whose file is outside is pointed at the same file name beside the model instead: found there or missing, as on a
+    computer that does not have the author's folders, and link_textures then looks for it by name. Returns True when
+    the path was changed."""
+    if img.packed_file or img.source in {'GENERATED', 'VIEWER'} or not img.filepath:
+        return False
+    # as Blender reads the path: a backslash is a slash to it on every system
+    where = bpy.path.abspath(img.filepath, library=img.library).replace('\\', '/')
+    if os.path.isabs(where) and _inside(root, where):
+        return False
+    beside = _beside(folder, where)
+    img.filepath = beside if _inside(root, beside) else ''
+    img.reload()  # what was read of the file outside, if anything, is let go
+    return True
+
+
+def _beside(folder, where):
+    name = os.path.basename(where.replace('\\', '/'))
+    return os.path.join(folder, 'picture' if name in ('', '.', '..') else name)
+
+
+def import_fbx(path):
+    """Imports an FBX with its pictures looked for inside allowed_root only. Blender's importer takes a texture's path
+    from the file (relative, with any number of "..", or absolute), opens the picture at once to see whether it has an
+    alpha channel, and when it is not there walks the folder the path names and everything under it for the file name.
+    For this one import its picture loader is handed, in place of a path outside, the same file name beside the model."""
+    from bpy_extras import image_utils
+    folder, root = os.path.dirname(os.path.abspath(path)), allowed_root(path)
+    real = image_utils.load_image
+
+    def load_image(imagepath, *args, **kwargs):
+        if isinstance(imagepath, str) and not _inside(root, os.path.join(os.getcwd(), imagepath)):
+            imagepath = _beside(folder, imagepath)
+        img = real(imagepath, *args, **kwargs)
+        if img is not None:
+            own_picture(img, folder, root)  # found through a link, or by a search that started elsewhere
+        return img
+
+    image_utils.load_image = load_image
+    try:
+        bpy.ops.import_scene.fbx(filepath=path)
+    finally:
+        image_utils.load_image = real
 
 
 def no_auto_run():
@@ -113,12 +252,14 @@ def no_auto_run():
 
 def import_file(path):
     ext = os.path.splitext(path)[1].lower()
+    before = set(bpy.data.images)
     if ext == '.fbx':
-        bpy.ops.import_scene.fbx(filepath=path)
+        import_fbx(path)
     elif ext in ('.glb', '.gltf'):
         check_gltf(path)
         bpy.ops.import_scene.gltf(filepath=path)
     elif ext == '.obj':
+        check_obj(path)
         bpy.ops.wm.obj_import(filepath=path)
     elif ext == '.blend':
         # a pack's .blend may carry drivers or scripts: nothing of it may run, now or when the scene is opened again
@@ -128,6 +269,13 @@ def import_file(path):
             o.select_set(True)
     else:
         raise ValueError(f'cannot import {ext}')
+    if ext != '.blend':
+        # before anything draws, renders or exports them: the pictures the model brought in stay inside its pack
+        folder, root = os.path.dirname(os.path.abspath(path)), allowed_root(path)
+        moved = sum(own_picture(i, folder, root) for i in list(bpy.data.images) if i not in before)
+        if moved:
+            print(f'asset shelf: {moved} pictures that {os.path.basename(path)} names {_outside(path, root)} '
+                  'are looked for inside it instead')
 
 
 def load_blend(path):
@@ -189,28 +337,53 @@ _checked = {}  # picture file -> why it is skipped (None: it is fine), for the i
 
 
 def too_big(path):
-    """Why this picture is not read into Blender, or None when it is fine; said once in the log. The pixel count comes
-    from the file's header, through OpenImageIO (Blender ships it); without it only the bytes are checked."""
+    """Why this picture is not read into Blender, or None when it is fine; said once in the log."""
     if path not in _checked:
-        why = None
-        try:
-            size = os.path.getsize(path)
-            if size > MAX_PICTURE_BYTES:
-                why = f'{size >> 20} MB, over the {MAX_PICTURE_BYTES >> 20} MB limit'
-            else:
-                import OpenImageIO as oiio
-                head = oiio.ImageInput.open(path)
-                if head is not None:
-                    w, h = head.spec().width, head.spec().height
-                    head.close()
-                    if w * h > MAX_PICTURE_PIXELS:
-                        why = f'{w} x {h} pixels, over the limit of {MAX_PICTURE_PIXELS // 1000000} million'
-        except Exception:  # noqa: BLE001 - not there, not readable, no OpenImageIO: Blender deals with the file itself
-            pass
-        _checked[path] = why
+        _checked[path] = why = over_limits(path)
         if why:
             print(f'asset shelf: skipped the picture {os.path.basename(path)}: {why}')
     return _checked[path]
+
+
+def over_limits(path):
+    """Which limit a picture file is over, or None. What it unpacks to comes from the file's header, through
+    OpenImageIO (Blender ships it; without it only the bytes are checked): every part of the file is added up, since
+    a small file can hold many pages or layers, depth slices or channels. A header that cannot be read is a reason
+    too: such a file is not handed to Blender to find out."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return 'it cannot be read'
+    if size > MAX_PICTURE_BYTES:
+        return f'{size >> 20} MB, over the {MAX_PICTURE_BYTES >> 20} MB limit'
+    try:
+        import OpenImageIO as oiio
+    except ImportError:
+        return None
+    try:
+        head = oiio.ImageInput.open(path)
+        if head is None:
+            return 'its header cannot be read'
+        try:
+            memory = 0
+            for part in range(MAX_PICTURE_PARTS + 1):
+                if not head.seek_subimage(part, 0):
+                    return None if part else 'its header cannot be read'
+                spec = head.spec()
+                w, h, d, channels = spec.width, spec.height, max(spec.depth, 1), spec.nchannels
+                if w < 1 or h < 1 or channels < 1:
+                    return 'its header cannot be read'
+                if w * h * d > MAX_PICTURE_PIXELS:
+                    return f'{w} x {h} pixels, over the limit of {MAX_PICTURE_PIXELS // 1000000} million'
+                # Blender keeps 8-bit channels as bytes and every other kind as 32-bit numbers
+                memory += w * h * d * channels * (1 if spec.format.size() == 1 else 4)
+                if memory > MAX_PICTURE_MEMORY:
+                    return f'it unpacks to over {MAX_PICTURE_MEMORY >> 20} MB (counted up to picture {part + 1} of the file, {channels} channels)'
+            return f'more than {MAX_PICTURE_PARTS} pictures in one file'
+        finally:
+            head.close()
+    except Exception:  # noqa: BLE001 - whatever the reader trips over in a broken file
+        return 'its header cannot be read'
 
 
 def has_holes(img):

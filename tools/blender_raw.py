@@ -17,19 +17,14 @@ def clear():
 
 def load(path):
     ext = os.path.splitext(path)[1].lower()
-    if ext == '.fbx':
-        bpy.ops.import_scene.fbx(filepath=path)
-    elif ext in ('.glb', '.gltf'):
-        bridge.check_gltf(path)  # a model must not name files outside its own folder
-        bpy.ops.import_scene.gltf(filepath=path)
-    elif ext == '.obj':
-        bpy.ops.wm.obj_import(filepath=path)
-    elif ext == '.blend':
+    if ext == '.blend':
         # ponytail: a sculpt file's multires data filled 14 GB on load; such packs carry an export beside it. Read per object if this hides real models.
         if os.path.getsize(path) > 200 << 20:
             raise ValueError('.blend over 200 MB, not opened')
         for o in bridge.load_blend(path):  # a .blend must not bring in what another .blend of this computer holds
             bpy.context.scene.collection.objects.link(o)
+    elif ext in ('.fbx', '.glb', '.gltf', '.obj'):
+        bridge.import_file(path)  # with the bridge's guards: a model must not read files outside its own pack
     else:
         raise ValueError(ext)
 
