@@ -467,7 +467,7 @@ public sealed class PacksView
         }
         else
         {
-            Details.Children.Add(new TextBlock { Text = "Not indexed yet: its assets show here once it is.", Margin = new Thickness(10, 4, 10, 10), FontSize = Look.Theme.Label, Foreground = Look.Theme.TextTertiary });
+            Details.Children.Add(new TextBlock { Text = p.Unreadable is { } why ? $"Nothing to show: {why}." : "Not indexed yet: its assets show here once it is.", Margin = new Thickness(10, 4, 10, 10), FontSize = Look.Theme.Label, Foreground = Look.Theme.TextTertiary });
         }
 
         var buttons = new StackPanel { Spacing = 6, Margin = new Thickness(10, 0, 10, 10) };

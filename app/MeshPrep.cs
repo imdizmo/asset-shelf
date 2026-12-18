@@ -81,6 +81,7 @@ public static class MeshPrep
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
             using Process p = Process.Start(psi) ?? throw new InvalidOperationException("Blender did not start.");
+            using IDisposable limit = Run.KillAfter(p, Run.BlenderTimeout, $"{item.Name}: mesh prep");
             Task<string> err = p.StandardError.ReadToEndAsync();
             string output = await p.StandardOutput.ReadToEndAsync();
             await p.WaitForExitAsync();
