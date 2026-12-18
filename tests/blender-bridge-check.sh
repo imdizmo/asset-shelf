@@ -2,10 +2,11 @@
 # The Blender bridge's check (needs Blender): made-up models and jobs through blender/asset_shelf_bridge.py. A .gltf or
 # .glb that names a file outside its own folder is refused and one that stays inside loads; in a pack (<pack>/raw/...)
 # the pictures and buffers may sit in a folder beside the model's, and nothing may leave raw/: not a glTF's files, not
-# an OBJ's material file, not a picture an OBJ's material file or an FBX names. A picture that is too large, unpacks
-# to too much (pages, channels) or cannot be read is skipped; a model's material map is found whatever slashes its
-# key has; a job that fails lands in failed/ beside why; nothing of an imported .blend runs, then or when the scene is
-# opened again, and a .blend that links another is refused.
+# an OBJ's material file (named in a line of any length, or its own <model>.mtl as a link), not a picture an OBJ's
+# material file or an FBX names; a material file that names a picture on another computer, a device or a pipe is
+# refused. A picture that is too large, unpacks to too much (pages, channels) or cannot be read is skipped; a model's
+# material map is found whatever slashes its key has; a job that fails lands in failed/ beside why; nothing of an
+# imported .blend runs, then or when the scene is opened again, and a .blend that links another is refused.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # every route that imports a glTF file goes through the guard
@@ -190,6 +191,64 @@ def pack(secret):
         empty()
         assert refused(obj('lib ' + name, lib), 'material file outside its own pack'), name
     ok('an OBJ that names a material file outside raw/ is refused')
+    # Blender takes a line of any length. Read 64 KB at a time, the word can lie across two pieces, and the name can
+    # come a piece after the word or be cut off in the middle: a line that long with the word in it is refused whole
+    far = ' ' * 65533
+    for name, lib in (('indent', far + 'mtllib ' + up + 'evil.mtl'), ('indent behind comments', '# c\n' * 3000 + far + 'mtllib ' + up + 'evil.mtl'),
+                      ('name a piece later', 'mtllib' + ' ' * 65530 + up + 'evil.mtl'),
+                      ('name cut', 'mtllib' + ' ' * (65536 - 8) + 'a/' + up + '../evil.mtl'),
+                      ('longer indent', ' ' * 200000 + 'mtllib ' + up + 'evil.mtl'),
+                      ('longer indent later', 'v 0 0 0\n' * 9000 + ' ' * 200000 + 'mtllib ' + up + 'evil.mtl'),
+                      ('joined without end', 'mtllib \\\n' + '\\\n' * 100 + up + 'evil.mtl')):
+        empty()
+        assert refused(obj('long ' + name, lib), 'line too long to check'), name
+    empty()  # and a long line without the word is no reason: the ordinary line after it is read as ever
+    bridge.import_file(obj('long comment', '#' + ' ' * 70000 + '\nmtllib \\\n \\\nm.mtl', 'map_Kd ../textures/side.png'))
+    assert [where(i) for i in bpy.data.images] == [os.path.realpath(own)]
+    ok('an OBJ with the word mtllib in a line too long to check is refused, wherever in the line the word and the name are')
+    try:
+        # <model>.mtl is read without being named; and Blender keeps a byte such as 0x01 in a name, where x.mtl is
+        # another file
+        for name, lib, link in (('own name', '# no material file named', 'tri.mtl'), ('odd byte', 'mtllib \x01x.mtl', '\x01x.mtl')):
+            empty()
+            path = obj('link ' + name, lib)
+            write(os.path.join(os.path.dirname(path), 'x.mtl'), 'newmtl M\n')
+            os.symlink(evil, os.path.join(os.path.dirname(path), link))
+            assert refused(path, 'material file outside its own pack'), name
+        ok('an OBJ is refused when its own <model>.mtl, or a material file named with a byte Blender keeps, is a link that leads outside')
+    except OSError:
+        print('note: no links on this disk, the linked material files are left out')
+    # what a material file may not even name: Blender tries a picture's name as it is written before it is repointed
+    barred = {'share': ('map_Kd \\\\host\\share\\side.png', 'another computer'), 'share with slashes': ('map_Kd //host/share/side.png', 'another computer'),
+              'share behind options': ('map_Bump -bm 0.5 -clamp on \\\\host\\share\\side.png', 'another computer'),
+              'share behind a plus': ('map_Kd -o 1 2 +//host/share/side.png', 'another computer'),
+              'share in quotes': ('map_Kd "/"/host/share/side.png', 'another computer'), 'share after a tab': (' \tbump\t\\\\host\\share\\side.png', 'another computer'),
+              'device namespace': ('norm \\\\.\\pipe\\side', 'another computer'), 'too many words': ('map_Kd ' + 'a ' * 70 + 'side.png', 'too many words')}
+    held = None
+    if os.name == 'posix':
+        pipe = os.path.join(s, 'pipe.png')
+        os.mkfifo(pipe)
+        # held open here, so that a Blender that does open it comes back and this check fails instead of waiting for ever
+        held = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+        barred.update({'pipe': ('map_Kd ' + pipe, 'not a file'), 'pipe by ..': ('map_Kd ' + up + 'pipe.png', 'not a file'),
+                       'pipe behind a plus': ('map_Kd -bm +' + pipe, 'not a file'), 'device': ('refl /dev/null', 'not a file')})
+    for name, (mtl, why) in barred.items():
+        empty()
+        assert refused(obj('map ' + name, 'mtllib m.mtl', mtl), why), name
+    empty()  # the same in the material file that is read without being named
+    path = obj('map own name', '# no material file named')
+    write(os.path.join(os.path.dirname(path), 'tri.mtl'), 'newmtl M\nmap_Kd //host/share/side.png\n')
+    assert refused(path, 'another computer')
+    empty()  # one material file named over and over is one; a model that names more than are checked is refused
+    assert loads(obj('map often', 'mtllib m.mtl\n' * 200, 'Kd 1 0 0'))
+    assert refused(obj('map many', ''.join('mtllib m%d.mtl\n' % i for i in range(bridge.MAX_MTL_FILES + 1))), 'more material files')
+    limit, bridge.MAX_MTL_BYTES = bridge.MAX_MTL_BYTES, 8
+    assert refused(obj('map large', 'mtllib m.mtl', 'map_Kd ../textures/side.png'), 'too large to check')
+    bridge.MAX_MTL_BYTES = limit
+    if held is not None:
+        os.close(held)
+        os.remove(pipe)
+    ok('an OBJ is refused when it names too many material files, one is too large to check, or one names a picture as: ' + ', '.join(barred))
 
     # FBX, written by Blender itself with the texture path it is given; what its importer is handed and where it
     # searches is written down (it opens a picture at once, and walks folders for one it does not find)

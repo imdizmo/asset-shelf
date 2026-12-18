@@ -10,6 +10,7 @@ import json
 import os
 import difflib
 import re
+import stat
 import struct
 import traceback
 from urllib.parse import unquote
@@ -59,6 +60,13 @@ MAX_PICTURE_PARTS = 256  # pages or layers looked at in one file; a file with mo
 BLENDER_PATH_BYTES = 1024
 SCHEME = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:')  # "C:", "file:", "https:" at the start of a reference
 SPACE = bytes(range(33))  # what Blender's OBJ reader takes for white space: every byte up to the space
+# a material file is looked through before Blender reads it. It is small text and a model has one or a few: a larger
+# file is refused, a model that names more of them is, and so is a picture line with more words than this (the
+# picture's name can begin at any of them)
+MAX_MTL_BYTES = 4 << 20
+MAX_MTL_FILES = 64
+MAX_MAP_WORDS = 64
+MAP_LINE = re.compile(rb'(?i)map_|bump|refl|norm|disp|decal')  # the lines of a material file that name a picture
 
 
 def outbox():
@@ -146,44 +154,125 @@ def check_gltf(path):
 
 
 def check_obj(path):
-    """Raises ValueError when an .obj names a material file (mtllib) outside allowed_root: Blender reads that file as
-    the model's materials wherever it is. The lines are read the way Blender's OBJ reader reads them: white space
-    before the word, quotes around the name, a backslash at a line's end joining the next line on. The pictures a
-    material file names are dealt with after the import (own_picture)."""
-    folder, root = os.path.dirname(os.path.abspath(path)), allowed_root(path)
-    # a block at a time, so a model of any size costs a few MB here; and a line can be as long as the file, so a line
-    # is taken a piece at a time too (no file name is as long as a piece)
+    """Raises ValueError when an .obj would bring in a material file from outside allowed_root: Blender reads the
+    file an mtllib line names as the model's materials wherever it is, and <model>.mtl beside the model without being
+    told. The lines are read the way Blender's OBJ reader reads them: white space before the word, quotes around the
+    name, a backslash at a line's end joining the next line on. Blender takes a line of any length; here a line is
+    read whole only when it ends within a piece, and one that is longer is refused when the word is anywhere in it.
+    The material files that pass are looked through as well (check_mtl); the pictures they name are dealt with after
+    the import (own_picture)."""
+    base, folder, root = os.path.basename(path), os.path.dirname(os.path.abspath(path)), allowed_root(path)
+    # a block at a time, so a model of any size costs a few MB here; no file name is as long as a piece
     block, piece = 4 << 20, 1 << 16
     joined = re.compile(rb'\\[\x00-\x09\x0b-\x20]*\n\Z')
+    long = f'{base} has the word mtllib in a line too long to check: not imported'
+    libs = {os.path.splitext(os.path.abspath(path))[0] + '.mtl'}  # the one Blender reads without being told
     with open(path, 'rb') as f:
-        seam = b''  # the end of the block before: the word can lie across two
+
+        def whole():  # the next line, never a cut piece of one
+            line = f.readline(piece)
+            if len(line) == piece and not line.endswith(b'\n'):
+                raise ValueError(long)
+            return line
+
+        start, seam, done = 0, b'', 0  # done: where the last line that was taken apart ends, so where a line begins
         while True:
-            start = f.tell()
+            f.seek(start)
             text = f.read(block)
             if not text:
                 break
-            there, seam = b'mtllib' in seam + text, text[-5:]
-            if not there:
-                continue  # nearly all of a large model: no line of it is taken apart
-            f.seek(max(start - 5, 0))
-            while f.tell() < start + len(text):
-                line = f.readline(piece)
-                seam = b'' if line.endswith(b'\n') else line[-5:]
-                if b'mtllib' not in line:
-                    continue
-                while joined.search(line) and len(line) < piece:
-                    line = joined.sub(b'  ', line) + f.readline(piece)
-                line = line.lstrip(SPACE)
-                if not line.startswith(b'mtllib') or line[6:7].strip(SPACE):
-                    continue  # the word is inside a line, or the start of a longer one
-                name = line[7:].strip(SPACE)
-                if len(name) > 2 and name.startswith(b'"') and name.endswith(b'"'):
-                    name = name[1:-1]
-                name = os.fsdecode(name)
-                # Blender joins the name to the model's folder even when it starts with a slash. A backslash is part
-                # of a file name here and a slash on Windows: both readings have to stay inside
-                if name and not all(_inside(root, folder + os.sep + n.lstrip('/')) for n in {name, name.replace('\\', '/')}):
-                    raise ValueError(f'{os.path.basename(path)} names a material file {_outside(path, root)} ({name[:200]}): not imported')
+            first, text = start - len(seam), seam + text  # with the end of the block before: the word can lie across two
+            found = text.find(b'mtllib')
+            while found >= 0:  # nearly all of a large model has none: no line of it is taken apart
+                at = first + found
+                if at >= done:
+                    # the line the word is in begins after the last line break before the word, looked for one piece
+                    # back and no further: a word that far into its line is in a line too long to check
+                    back = max(done, at - piece)
+                    f.seek(back)
+                    cut = f.read(at - back).rfind(b'\n')
+                    if cut < 0 and back > done:
+                        raise ValueError(long)
+                    f.seek(back + cut + 1)
+                    parts = [whole()]
+                    while joined.search(parts[-1]):
+                        parts[-1:] = joined.sub(b'  ', parts[-1]), whole()
+                        if len(parts) > 64:  # so that what is joined stays a few MB at most
+                            raise ValueError(long)
+                    done = f.tell()
+                    line = b''.join(parts).lstrip(SPACE)
+                    # (otherwise the word is inside a line, or the start of a longer one)
+                    if line.startswith(b'mtllib') and not line[6:7].strip(SPACE):
+                        # Blender takes tabs, spaces and line ends off the name; any other byte up to the space is
+                        # part of it, and is read here both ways
+                        for name in {line[7:].strip(b'\t\r\n '), line[7:].strip(SPACE)}:
+                            if len(name) > 2 and name.startswith(b'"') and name.endswith(b'"'):
+                                name = name[1:-1]
+                            name = os.fsdecode(name)
+                            # Blender joins the name to the model's folder even when it starts with a slash. A
+                            # backslash is part of a file name here and a slash on Windows: both have to stay inside
+                            for n in {name, name.replace('\\', '/')} if name else ():
+                                lib = folder + os.sep + n.lstrip('/')
+                                if lib in libs:
+                                    continue  # the same line again
+                                if not _inside(root, lib):
+                                    raise ValueError(f'{base} names a material file {_outside(path, root)} ({name[:200]}): not imported')
+                                libs.add(lib)
+                                if len(libs) > MAX_MTL_FILES:
+                                    raise ValueError(f'{base} names more material files than are checked ({MAX_MTL_FILES}): not imported')
+                found = text.find(b'mtllib', max(found + 6, done - first))
+            start, seam = first + len(text), text[-5:]
+    # each material file once, however often and by whatever road it is named
+    for lib in sorted({os.path.join(os.path.realpath(os.path.dirname(lib)), os.path.basename(lib)) for lib in libs}):
+        if not os.path.exists(lib) or os.path.isdir(lib):
+            continue  # nothing Blender can read materials from
+        if not _inside(root, lib):  # <model>.mtl as a link that leads out
+            raise ValueError(f'{base} names a material file {_outside(path, root)} ({os.path.basename(lib)}): not imported')
+        check_mtl(lib, base)
+
+
+def check_mtl(path, model):
+    """Raises ValueError when a material file names a picture that Blender must not even try to open. Blender's OBJ
+    reader tries each picture name several ways before own_picture can point it back into the pack: joined to the
+    material file's folder, as it is written, with spaces for its underscores, and by its file name alone. An author's
+    own paths (absolute, with "..") are left to that: Blender looks whether such a file is there and reads nothing of
+    it. Refused are a name that starts with two slashes, which on Windows is another computer (asked with the user's
+    sign-in) or a device, and a name that leads to something that is not a file: opening a pipe never comes back.
+    model is the model's name, for the refusal."""
+    base = os.path.basename(path)
+    if not os.path.isfile(path):
+        raise ValueError(f'{model}: its material file {base} is not a file: not imported')
+    if os.path.getsize(path) > MAX_MTL_BYTES:
+        raise ValueError(f'{model}: its material file {base} is too large to check (over {MAX_MTL_BYTES >> 20} MB): not imported')
+    folder, more = os.path.dirname(path), False
+    with open(path, 'rb') as f:
+        for line in f:
+            text = line.lstrip(SPACE)
+            if not (more or MAP_LINE.match(text)):
+                continue
+            more = bool(re.search(rb'\\[\x00-\x20]*\Z', line))  # a reader that joins lines takes the next one as this one's end
+            # as Blender reads the name: every quote dropped, a backslash a slash
+            text = text.replace(b'"', b'').replace(b'\\', b'/')
+            # the name is what is left after the line's options, so it can begin at any word; and behind any plus
+            # sign a word begins with, which Blender takes off where an option's number would stand
+            starts = [0]
+            for m in re.finditer(rb'[\x00-\x20]+(\+*)', text):
+                starts.extend(range(m.start(1), min(m.end(1), m.start(1) + MAX_MAP_WORDS) + 1))
+                if len(starts) > MAX_MAP_WORDS:
+                    break
+            if len(starts) > MAX_MAP_WORDS:
+                raise ValueError(f'{model}: its material file {base} has a picture line with too many words to check: not imported')
+            for start in starts:
+                name = os.fsdecode(text[start:].strip(b'\t\r\n '))
+                if name.startswith('//'):
+                    raise ValueError(f'{model}: its material file {base} names a picture on another computer or a device ({name[:200]}): not imported')
+                for way in {folder + os.sep + name, name, name.replace('_', ' '), os.path.join(folder, os.path.basename(name))} if name else ():
+                    try:
+                        kind = os.stat(way).st_mode
+                    except (OSError, ValueError):
+                        continue  # not there, or a name no file can have
+                    if not (stat.S_ISREG(kind) or stat.S_ISDIR(kind)):
+                        raise ValueError(f'{model}: its material file {base} names something that is not a file ({name[:200]}): not imported')
 
 
 def own_picture(img, folder, root):
