@@ -23,7 +23,8 @@ one person, so keep those packs out of a library other people can read.
 An update takes the old copy's place only when it is whole. A kit that is over the limits (DOWNLOAD_MAX and UNPACK_*
 in this file), or does not fit on the disk, fails alone; --failed gets the kits that failed as a list of {"title",
 "slug", "error"}, empty when none did. The exit code is 0 when the run went through, also with failed kits, and 3
-when something else is writing to the library.
+when something else is writing to the library. When the site stops accepting the session in the middle of a run,
+--changed and --failed are still written (the kits not reached are in --failed) before the tool exits with that error.
 """
 import concurrent.futures as cf, contextlib, glob, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
 import urllib.error, urllib.parse, urllib.request
@@ -392,12 +393,15 @@ def main(args=None):
             for live, _, old in spots(os.path.join(packs, r['slug'])).values():
                 with contextlib.suppress(OSError):
                     recover(live, old)
-    changed, failed = download_each(p['new'] + p['updated'], packs, 'KitBash3D sync',
-                                    lambda row: download(by[row['slug']], actions, packs, index, dcc, resolution), log, tidy)
+    changed, failed, stop = download_each(p['new'] + p['updated'], packs, 'KitBash3D sync',
+                                          lambda row: download(by[row['slug']], actions, packs, index, dcc, resolution), log, tidy)
     if opt('--changed'):
         open(opt('--changed'), 'w').write(''.join(c + '\n' for c in changed))
     if failed_to:
         write_json(failed_to, failed)
+    if stop:  # the session ran out at one of the kits (call): what arrived before it is written down above
+        log(f'SYNC STOPPED {len(changed)} downloaded, {len(failed)} not')
+        raise stop
     log(f'SYNC DONE {len(changed)} downloaded, {len(failed)} failed')
 
 
@@ -405,9 +409,10 @@ def _check():
     """A made-up library and a made-up site: a kit is downloaded, unpacked and swapped in as for real, except for
     what fetches (the kits page, the download links, the files themselves)."""
     import io
-    from sync_safe import SPACE_MARGIN, failing, other_writer, patched, scratch
+    from sync_safe import SPACE_MARGIN, failing, failing_write, other_writer, patched, scratch
     me = sys.modules[__name__]
     site_files, asked, given, said, direct = {}, [], [], [], []
+    real_links = links
 
     def zipped(entries, damage=False):
         b = io.BytesIO()
@@ -527,6 +532,11 @@ def _check():
                 refused('back', ('v1', None, ['kitbash.json', 'unreal.swap-old/Content/Kit/a.uasset']))
             with patched(sync_safe, free=lambda folder: 0):
                 refused('not enough space')
+            # kitbash.json is written whole: when the last step of that fails, the one from before is still there and
+            # no half one beside it. The new files are in by then and it still names the old version, so the next
+            # run takes the update again
+            with failing_write('kitbash.json'):
+                refused('writing kitbash.json', ('v1', 'two', whole))
             # the old copy cannot be deleted: the new one is in, which is not a failure; the next run deletes it
             with failing('delete'):
                 failed, changed = run()
@@ -543,11 +553,60 @@ def _check():
             failed, changed = run('--dcc', 'FBX + OBJ')
             assert 'the zip is damaged' in failed[0]['error'] and zipfile.ZipFile(raw).read('a.fbx') == b'DATA one'
             site_files[fbx] = (zipped({'a.fbx': 'DATA two'}), True)
+            with patched(me, UNPACK_ENTRY=len('DATA two') - 1):  # the limits hold for a kept zip as well, on what it states
+                failed, changed = run('--dcc', 'FBX + OBJ')
+            assert 'a file in it unpacks to more than' in failed[0]['error'] and zipfile.ZipFile(raw).read('a.fbx') == b'DATA one', failed
             with failing('in'):
                 failed, changed = run('--dcc', 'FBX + OBJ')
             assert len(failed) == 1 and zipfile.ZipFile(raw).read('a.fbx') == b'DATA one'
             assert run('--dcc', 'FBX + OBJ') == ([], ['kitbash_beta']) and zipfile.ZipFile(raw).read('a.fbx') == b'DATA two'
             assert sorted(os.listdir(os.path.join(packs, 'kitbash_beta'))) == ['kitbash.json', 'raw']  # nothing beside raw/ stays
+
+            # a kit's page in the index: a picture over the limit is not kept, and its pack.json is written whole
+            cover = 'https://cdn.shopify.com/cover.jpg'
+            site_files[cover] = (b'a picture', False)
+            with patched(me, PICTURE_MAX=len(b'a picture') - 1):
+                store_page(kit('eta', 'v1'), index)
+            page = os.path.join(index, 'kitbash_eta')
+            assert json.load(open(os.path.join(page, 'pack.json')))['cover'] is None and sorted(os.listdir(page)) == ['gallery', 'pack.json']
+            with failing_write('pack.json'):
+                try:
+                    store_page(kit('theta', 'v1'), index)
+                    raise AssertionError('must fail')
+                except OSError:
+                    pass
+            assert sorted(os.listdir(os.path.join(index, 'kitbash_theta'))) == ['cover.jpg', 'gallery']  # no pack.json, whole or half
+            del site_files[cover]
+
+            # the site stops accepting the session in the middle of a run (the real links and call, on a 401): the kit
+            # that arrived before is whole and in --changed, so that it gets indexed, the other two are in the
+            # report, and the tool still exits with the site's refusal
+            all_kits[:] = [kit('gamma', 'v1'), kit('delta', 'v1'), kit('epsilon', 'v1')]
+            third = 'https://kits.s3.amazonaws.com/Gamma_Unreal.zip?signature=1'
+            site_files[third] = (zipped({'KB3D_Gamma/Content/Kit/g.uasset': 'gamma'}), True)
+            posts = []
+
+            def site_answer(req, timeout=60):
+                if req.full_url != PAGE:
+                    return answer(req, timeout)
+                posts.append(req)
+                if len(posts) == 2:
+                    raise urllib.error.HTTPError(PAGE, 401, 'Unauthorized', {}, io.BytesIO(b''))
+                return io.BytesIO(('0:{"a":"$@1"}\n1:' + json.dumps({'url': third}) + '\n').encode())
+            refusal = 'KitBash3D did not accept the session: open the site in the browser, then run login again'
+            with patched(me, links=real_links, session=lambda: 'accessToken=made-up'), patched(sync_safe, urlopen=site_answer):
+                try:
+                    run()
+                    raise AssertionError('must stop')
+                except SystemExit as stop:
+                    assert stop.code == refusal, stop.code
+            assert [r.get_header('Cookie') for r in posts] == ['accessToken=made-up'] * 2
+            assert open(changed_to).read().split() == ['kitbash_gamma'], open(changed_to).read()
+            assert json.load(open(report)) == [{'title': 'Delta', 'slug': 'kitbash_delta', 'error': refusal},
+                                               {'title': 'Epsilon', 'slug': 'kitbash_epsilon', 'error': 'not tried: ' + refusal}], open(report).read()
+            assert open(os.path.join(packs, 'kitbash_gamma', 'unreal', 'Content', 'Kit', 'g.uasset')).read() == 'gamma'
+            assert sorted(os.listdir(packs)) == ['kitbash_alpha', 'kitbash_beta', 'kitbash_gamma'] and os.listdir(stage) == []
+            assert any(l.startswith('SYNC STOPPED 1 downloaded, 2 not') for l in said), said
 
             # someone else is writing to the library: exit code 3, and no report that could be taken for this run's
             all_kits[:] = [kit('beta', 'v3')]

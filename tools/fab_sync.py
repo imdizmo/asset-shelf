@@ -15,9 +15,11 @@
         and the packs that failed to --failed: a list of {"title", "slug", "error"}, empty when none did. An update
         takes the old copy's place only when it is whole, and a pack that does not fit on the disk fails alone. The
         exit code is 0 when the run went through, also with failed packs, and 3 when something else is writing to the
-        library. --engine takes, for a pack you do not have yet, the newest build that lists that Unreal version, else
-        the newest one for an older Unreal (which the newer one can open), else as without it: the build for the
-        newest Unreal. Needs legendary-gl and requests (tools/requirements.txt).
+        library. When Epic refuses the sign-in in the middle of a run, --changed and --failed are still written (the
+        packs not reached are in --failed) before the tool exits with that error. --engine takes, for a pack you do
+        not have yet, the newest build that lists that Unreal version, else the newest one for an older Unreal (which
+        the newer one can open), else as without it: the build for the newest Unreal. Needs legendary-gl and requests
+        (tools/requirements.txt).
     fab_sync.py --self-check              checks the above on a made-up library, without the network
 
 Tokens are kept with secret-tool (service asset-shelf, account epic); without it, in ~/.config/asset-shelf/epic.json
@@ -234,15 +236,21 @@ def download(item, packs, token, stage_root):
     need = {p.guid_num for fm in m.file_manifest_list.elements for p in fm.chunk_parts}
     chunks = [c for c in m.chunk_data_list.elements if c.guid_num in need]
     size = sum(fm.file_size for fm in m.file_manifest_list.elements)
-    # before anything is fetched: the chunks in the staging folder and the files in the library (an update's old copy
-    # stays until the new one is in, so the new one needs its whole size)
-    need_space([(stage_root, size * 1.1), (packs, size)], item['title'])
     cdir = os.path.join(stage_root, item['slug'])
+
+    def staged(c):
+        return os.path.join(cdir, f'{c.guid_num:032x}.chunk')
+    # before anything is fetched: room for the chunks in the staging folder and for the files in the library (an
+    # update's old copy stays until the new one is in, so the new one needs its whole size). The staging folder is
+    # asked only for the chunks still to come: the ones a run that was cut off left there are not fetched again, and
+    # asking for their room a second time would refuse the pack at every later run on a disk they have filled
+    missing = sum(not os.path.exists(staged(c)) for c in chunks)
+    need_space(([(stage_root, size * 1.1 * missing / len(chunks))] if missing else []) + [(packs, size)], item['title'])
     os.makedirs(cdir, exist_ok=True)
     log(f"  {item['title']}: {size / 1e9:.2f} GB, {len(m.file_manifest_list.elements)} files, {len(chunks)} chunks")
 
     def fetch(c):
-        dest = os.path.join(cdir, f'{c.guid_num:032x}.chunk')
+        dest = staged(c)
         if os.path.exists(dest):
             return 0
         for attempt in range(6):
@@ -401,11 +409,14 @@ def sync(args):
         for r in p['same']:
             with contextlib.suppress(OSError):
                 recover(os.path.join(packs, r['slug'], 'unreal'))
-    changed, failed = download_each(p['new'] + p['updated'], packs, 'Fab sync', one, log, tidy)
+    changed, failed, stop = download_each(p['new'] + p['updated'], packs, 'Fab sync', one, log, tidy)
     if opt('--changed'):
         open(opt('--changed'), 'w').write(''.join(c + '\n' for c in changed))
     if failed_to:
         write_json(failed_to, failed)
+    if stop:  # the sign-in was refused at one of the packs (session): what arrived before it is written down above
+        log(f'SYNC STOPPED {len(changed)} downloaded, {len(failed)} not')
+        raise stop
     log(f'SYNC DONE {len(changed)} downloaded, {len(failed)} failed')
 
 
@@ -413,8 +424,17 @@ def _check():
     """A made-up library and a made-up Fab: the plan and the download run as they do for real, except for what
     fetches (the sign-in, the library, the manifest and the chunks) and for legendary's two readers."""
     import io, types
-    from sync_safe import SPACE_MARGIN, failing, other_writer, patched, scratch
+    from sync_safe import SPACE_MARGIN, failing, failing_write, other_writer, patched, scratch
     me = sys.modules[__name__]
+
+    # what carries the sign-in goes out through the opener that keeps it with its host (the rule itself: sync_safe.py's
+    # check), never through urllib's own
+    sent, direct = [], []
+    with patched(sync_safe, urlopen=lambda req, timeout=60: sent.append(req) or io.BytesIO(b'{"ok": 1}')), \
+            patched(urllib.request, urlopen=lambda *a, **k: direct.append(a) or io.BytesIO(b'{"ok": 1}')):
+        assert fab_get('https://www.fab.com/e/x', 'made-up') == fab_post('https://www.fab.com/e/y', 'made-up', {}) == {'ok': 1}
+        assert token_call({'grant_type': 'refresh_token', 'refresh_token': 'made-up'}) == {'ok': 1}
+    assert direct == [] and [r.get_header('Authorization').split()[0] for r in sent] == ['bearer', 'bearer', 'Basic'], (direct, sent)
 
     def entry(title, lid, builds):
         versions = [{'artifactId': a, 'engineVersions': ev, 'buildVersions': [{'buildVersion': b}]} for a, ev, b in builds]
@@ -438,7 +458,7 @@ def _check():
     # a made-up Fab: artifact -> its build and files; one chunk a file
     fab = {'r54': ('b1', {'Content/Alpha/a.uasset': b'alpha one'}), 'r510': ('b1', {'Content/Alpha/a.uasset': b'alpha for 5.10'}),
            't1': ('b1', {'Content/Beta/t.uasset': b'beta'})}
-    broken, fetched, said = {}, [], []
+    broken, fetched, said, pages = {}, [], [], {}
 
     def manifest_of(raw):
         art, (build, files) = raw[1:].decode(), fab[raw[1:].decode()]
@@ -454,6 +474,8 @@ def _check():
                                   'distributionPoints': [{'manifestUrl': f'https://cdn.example/{art}/manifest?signature=1'}]}]}
 
     def get(url):
+        if url in pages:  # a listing's public page, or a picture of it
+            return types.SimpleNamespace(ok=True, content=pages[url])
         art, name = url.split('?')[0].split('/')[-2:]
         if name == 'manifest':
             return types.SimpleNamespace(ok=True, content=b'M' + art.encode())
@@ -487,6 +509,7 @@ def _check():
 
             def no_page(item, index_root):
                 raise RuntimeError('the store did not answer')
+            real_page, real_session = store_page, session
 
             with patched(me, session=lambda: ('token', 'account', 'someone'), library=lambda token, account: entries, fab_post=post, http_get=get,
                          STAGE=stage, log=lambda *a: said.append(' '.join(map(str, a))), store_page=no_page):
@@ -500,6 +523,26 @@ def _check():
                 assert any('new: Alpha (UE_5.4, UE_5.5)' in l for l in said), said
                 assert not os.path.exists(os.path.join(packs, '.shelf-lock')) and os.listdir(packs) == []  # a plan writes nothing
                 alpha, beta = (os.path.join(packs, r['slug']) for r in rows)
+
+                # the store page in the index is written whole: when that fails, the one from before is still there
+                listed, page = 'https://www.fab.com/i/listings/made-up', os.path.join(index, 'a_page')
+
+                def lists(text):
+                    pages[listed] = json.dumps({'description': f'<p>{text}</p>', 'user': {'sellerName': 'A seller'},
+                                                'thumbnails': [{'images': [{'url': 'https://media.example/c.jpg', 'width': 640}]}]}).encode()
+                pages['https://media.example/c.jpg'] = b'a picture'
+                lists('first')
+                real_page({'title': 'A page', 'slug': 'a_page', 'listing': 'made-up'}, index)
+                with failing_write('pack.json'):
+                    lists('second')
+                    try:
+                        real_page({'title': 'A page', 'slug': 'a_page', 'listing': 'made-up'}, index)
+                        raise AssertionError('must fail')
+                    except OSError:
+                        pass
+                was = json.load(open(os.path.join(page, 'pack.json')))
+                assert (was['description'], was['seller'], was['cover']) == ('first', 'A seller', 'cover.jpg'), was
+                assert sorted(os.listdir(page)) == ['cover.jpg', 'gallery', 'pack.json']
 
                 def state(pack=alpha):
                     """What the pack is now: its build, its file, and what else lies in its folder."""
@@ -532,11 +575,24 @@ def _check():
                     assert word in failed[0]['error'] and changed == [] and state() == ('b1', b'alpha one', whole), failed
                     assert len(fetched) == 1 and os.listdir(os.path.join(stage, os.path.basename(alpha))) == []
                 broken.clear()
+                # the staging folder and the library on two disks: each is asked for what is about to be written to it
+                with patched(sync_safe, device=lambda folder: folder):
+                    for full in (stage, packs):
+                        with patched(sync_safe, free=lambda folder, full=full: 0 if folder == full else 10 ** 12):
+                            failed, changed = run()
+                        assert failed[0]['error'].startswith('not enough space for Alpha') and f'{full} has' in failed[0]['error'], (full, failed)
+                        assert changed == [] and fetched == [] and state() == ('b1', b'alpha one', whole)
                 # the swap fails: moving the old copy aside, then moving the new one in
                 for step in ('aside', 'in'):
                     with failing(step):
                         failed, changed = run()
                     assert step in failed[0]['error'] and changed == [] and state() == ('b1', b'alpha one', whole), (step, failed, state())
+                # the pack's chunks have been in the staging folder since then. A disk they have filled does not
+                # refuse the pack at the next run: only the chunks still to come are asked for (here none)
+                assert len(os.listdir(os.path.join(stage, os.path.basename(alpha)))) == 1
+                with patched(sync_safe, device=lambda folder: folder, free=lambda folder: 0 if folder == stage else 10 ** 12), failing('in'):
+                    failed, changed = run()
+                assert failed[0]['error'] == 'made-up failure: in' and fetched == [] and state() == ('b1', b'alpha one', whole), failed
                 # the old copy could not even be put back (or the run was killed there): the next run does that first,
                 # also when its own download then comes to nothing
                 with failing('back'):
@@ -545,6 +601,14 @@ def _check():
                 with patched(sync_safe, free=lambda folder: 0):
                     failed, changed = run()
                 assert len(failed) == 1 and state() == ('b1', b'alpha one', whole)
+                # pack.json and the manifest beside it are written whole: when the last step of that fails, the file
+                # from before is still there and no half one beside it. The new files are in by then and pack.json
+                # still names the old build, so the next run takes the update again
+                for name in ('unreal.manifest', 'pack.json'):
+                    with failing_write(name):
+                        failed, changed = run()
+                    assert failed[0]['error'] == f'made-up failure: writing {name}' and changed == [], (name, failed)
+                    assert state() == ('b1', b'alpha two, longer', whole) and open(os.path.join(alpha, 'unreal.manifest'), 'rb').read() == b'Mr54'
                 # the old copy cannot be deleted: the new one is in, which is not a failure; the next run deletes it
                 with failing('delete'):
                     failed, changed = run()
@@ -554,6 +618,35 @@ def _check():
                 assert failed == [] and changed == [] and state() == ('b2', b'alpha two, longer', whole)
                 assert open(os.path.join(alpha, 'unreal.manifest'), 'rb').read() == b'Mr54'
                 assert not os.path.exists(os.path.join(stage, os.path.basename(alpha)))  # its chunks are gone once it is in
+
+                # Epic refuses the sign-in in the middle of a run (the real session and token call, on a token that
+                # has run out): the pack that arrived before is whole and in --changed, so that it gets indexed, the
+                # other two are in the report, and the tool still exits with Epic's refusal
+                entries += [entry(t, n, [(a, ['UE_5.4'], 'b1')]) for t, n, a in (('Gamma', '3', 'g1'), ('Delta', '4', 'd1'), ('Epsilon', '5', 'e1'))]
+                fab.update({a: ('b1', {f'Content/{a}/a.uasset': a.encode()}) for a in ('g1', 'd1', 'e1')})
+                gamma, delta, epsilon = (slug_for(e, a) for e, a in zip(entries[1:], ('g1', 'd1', 'e1')))
+                tokens = {'access_token': 'made-up', 'refresh_token': 'made-up', 'account_id': 'account', 'expires_at': '2020-01-01T00:00:00.000Z'}
+                asked = []
+
+                def epic(req, timeout=60):
+                    asked.append(req)
+                    if len(asked) == 3:  # the run's own sign-in, the first pack's, then this one
+                        raise urllib.error.HTTPError(req.full_url, 503, 'Service Unavailable', {}, io.BytesIO(b'{"errorMessage": "made up"}'))
+                    return io.BytesIO(json.dumps(tokens).encode())
+                with patched(me, session=real_session, load=lambda: tokens, store=lambda t: None), patched(sync_safe, urlopen=epic):
+                    try:
+                        run()
+                        raise AssertionError('must stop')
+                    except SystemExit as stop:
+                        assert stop.code == 'Epic refused the sign-in (503): made up', stop.code
+                refusal = 'Epic refused the sign-in (503): made up'
+                assert open(changed_to).read().split() == [gamma], open(changed_to).read()
+                assert json.load(open(report)) == [{'title': 'Delta', 'slug': delta, 'error': refusal},
+                                                   {'title': 'Epsilon', 'slug': epsilon, 'error': 'not tried: ' + refusal}], open(report).read()
+                assert state(os.path.join(packs, gamma)) == ('b1', b'g1', whole) and sorted(os.listdir(packs)) == sorted([os.path.basename(alpha), gamma])
+                assert any(l.startswith('SYNC STOPPED 1 downloaded, 2 not') for l in said), said
+                failed, changed = run()  # signed in again: the two that were left
+                assert failed == [] and changed == [delta, epsilon]
 
                 # someone else is writing to the library: exit code 3, and no report that could be taken for this run's
                 other_writer(packs)

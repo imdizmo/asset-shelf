@@ -6,7 +6,8 @@
     urlopen(request)          urllib's, except that a redirect to another host does not get the sign-in headers
     need_space([(folder, bytes), ...], what)     refuses a download that does not fit, with room to spare
     Budget, copy_capped       how much an archive may unpack to, and how much a download may bring
-    download_each(...)        the packs one by one under the library's lock, with a report of the ones that failed
+    download_each(...)        the packs one by one under the library's lock, with a report of the ones that failed,
+                              also when the run has to stop in the middle
 
     sync_safe.py --self-check
 """
@@ -200,13 +201,17 @@ def download_each(rows, packs, what, one, log, before=None):
     """one(row) for every plan row, holding the library's lock (library_lock.py) for the whole run: when another
     writer has it, says so and exits with code 3. A row that fails is logged and goes into the report, and the others
     still run. before() runs first, under the same lock.
-    -> (the pack folders that arrived, [{"title", "slug", "error"}] for the ones that did not)"""
-    changed, failed = [], []
+    When one(row) ends the whole run (the tools do so with sys.exit when the sign-in is refused; Ctrl+C), the loop
+    stops there and that row and the ones after it go into the report: the caller still writes what arrived, so that
+    it gets indexed, before it raises what is returned as the third value.
+    -> (the pack folders that arrived, [{"title", "slug", "error"}] for the ones that did not,
+        None or the SystemExit or KeyboardInterrupt that stopped the run)"""
+    changed, failed, stop = [], [], None
     try:
         with held(packs, what):
             if before:
                 before()
-            for row in rows:
+            for n, row in enumerate(rows):
                 log(f"DOWNLOAD {row['title']}")
                 try:
                     one(row)
@@ -214,10 +219,17 @@ def download_each(rows, packs, what, one, log, before=None):
                 except Exception as e:  # one pack failing does not stop the others
                     log(f"FAIL {row['title']}: {e}")
                     failed.append({'title': row['title'], 'slug': row['slug'], 'error': str(e) or type(e).__name__})
+                except (SystemExit, KeyboardInterrupt) as e:
+                    stop = e
+                    why = e.code if isinstance(e, SystemExit) and isinstance(e.code, str) and e.code else 'the run was stopped'
+                    log(f"FAIL {row['title']}: {why}")
+                    failed.append({'title': row['title'], 'slug': row['slug'], 'error': why})
+                    failed += [{'title': r['title'], 'slug': r['slug'], 'error': f'not tried: {why}'} for r in rows[n + 1:]]
+                    break
     except Busy as e:
         print(e, flush=True)
         sys.exit(3)
-    return changed, failed
+    return changed, failed, stop
 
 
 @contextlib.contextmanager
@@ -263,6 +275,19 @@ def failing(step):
     stack.enter_context(patched(os, rename=bad_rename))
     stack.enter_context(patched(shutil, rmtree=bad_rmtree))
     return stack
+
+
+def failing_write(name):
+    """For the self-checks: a patch that makes the last step of writing a file of that name fail (the rename of its
+    .part file), as a share that drops out would. A file that is not written through write_whole does not notice,
+    which is what the checks catch."""
+    replace = os.replace
+
+    def bad_replace(a, b, *more, **kw):
+        if os.path.basename(b) == name:
+            raise OSError(f'made-up failure: writing {name}')
+        return replace(a, b, *more, **kw)
+    return patched(os, replace=bad_replace)
 
 
 def _redirects_for_real():
@@ -444,13 +469,27 @@ def _check():
             assert os.path.exists(os.path.join(packs, '.shelf-lock'))
             if row['slug'] == 'b_2':
                 raise RuntimeError('no luck')
-        changed, failed = download_each(rows, packs, 'check', one, quiet)
-        assert changed == ['a_1', 'c_3'] and failed == [{'title': 'B', 'slug': 'b_2', 'error': 'no luck'}]
+        changed, failed, stop = download_each(rows, packs, 'check', one, quiet)
+        assert changed == ['a_1', 'c_3'] and failed == [{'title': 'B', 'slug': 'b_2', 'error': 'no luck'}] and stop is None
         assert not os.path.exists(os.path.join(packs, '.shelf-lock'))
+        # a pack ends the whole run (the sign-in is refused): what arrived before it is still returned, the rest is
+        # in the report, and the caller gets the exit to raise once it has written both down
+        for ending, why in ((SystemExit('the sign-in was refused'), 'the sign-in was refused'), (SystemExit(2), 'the run was stopped'),
+                            (KeyboardInterrupt(), 'the run was stopped')):
+            tried = []
+
+            def one(row):
+                tried.append(row['slug'])
+                if row['slug'] == 'b_2':
+                    raise ending
+            changed, failed, stop = download_each(rows, packs, 'check', one, quiet)
+            assert changed == ['a_1'] and tried == ['a_1', 'b_2'] and stop is ending, (changed, tried, stop)
+            assert failed == [{'title': 'B', 'slug': 'b_2', 'error': why}, {'title': 'C', 'slug': 'c_3', 'error': 'not tried: ' + why}], failed
+            assert not os.path.exists(os.path.join(packs, '.shelf-lock'))
         other_writer(packs)
         with contextlib.redirect_stdout(io.StringIO()) as said:
             try:
-                download_each(rows, packs, 'check', one, quiet)
+                download_each(rows, packs, 'check', lambda row: None, quiet)
                 raise AssertionError('two writers')
             except SystemExit as e:
                 assert e.code == 3 and 'the library is in use' in said.getvalue()
