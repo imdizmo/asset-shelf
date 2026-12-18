@@ -4,24 +4,41 @@
     itch_sync.py login -                  an itch.io API key (itch.io/user/settings/api-keys) read from stdin, kept in the
                                           system keyring (secret-tool service asset-shelf, account itch)
     itch_sync.py sync --packs <dir> --index <dir> [--plan <out.json>] [--download] [--changed <out.txt>]
+                                          [--failed <out.json>: with --download, the packs that failed, as a list of
+                                           {"title", "slug", "error"}; an empty list when none did]
                                           [--only <text in the pack's folder name, such as a creator>]
                                           [--skip <text in the pack's folder name>]... (any number: those packs are left alone)
                                           [--free <file of game page URLs>: free games you do not own, instead of your library]
+    itch_sync.py --self-check             the tool's own check: no network, a made-up library
+
+A run that went through ends with code 0, also when some packs failed (they are in --failed); another code means it
+could not run at all: 3 when another job is changing the library (--download takes the library's lock, a plan does not).
 
 Per game, one model format is kept (FBX, else Blend, glTF, OBJ, else a zip of unknown content; engine copies skipped),
 in <packs>/itch_<creator>_<title>_<game id>/raw/<format>/; a game shipping only a .unitypackage gets its models and
 textures pulled out into raw/unity. <pack>/itch.json records each kept file's upload id and MD5, so a later sync knows
 what changed; files from before it existed are recognised by name and size. Every download is checked against the MD5
-itch.io gives. The store page (cover, screenshots, licence words) goes to <index>/<pack>/pack.json.
+itch.io gives. The store page (cover, screenshots, licence words) goes to <index>/<pack>/pack.json. A game is known by
+the id in its itch.json: when its creator renames it, it stays in the folder it has.
 """
-import html, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.parse, urllib.request
+import contextlib, html, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
+from library_lock import Busy, held
 from removed import without_removed
 
 UA = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0'}
 RANK = ['fbx', 'blender', 'gltf', 'obj', 'other']
 MODEL_EXT = ('.fbx', '.obj', '.blend', '.glb', '.gltf', '.png', '.jpg', '.jpeg', '.tga', '.tif', '.tiff')
+API = 'https://api.itch.io'
+STAGE = os.path.expanduser('~/.cache/asset-shelf/staging/itch')
+# Downloads are a stranger's files: each has a ceiling, and so has what a .unitypackage may unpack to.
+MAX_DOWNLOAD = 64 << 30  # one upload, when itch.io gives no size for it (it gives one for the files it hosts itself)
+UNPACK_TOTAL = 64 << 30  # everything inside one .unitypackage, unpacked
+UNPACK_ENTRY = 8 << 30   # one entry of it
+UNPACK_COUNT = 400000    # its entries (four to an asset)
+PATHNAME_MAX = 4096      # an asset's path inside it: a path is short
+FREE_MARGIN = 1 << 30    # left free on a disk after a download
 
 
 def log(*a):
@@ -53,9 +70,43 @@ def store_key(k):
         f.write(k)
 
 
-def api(path):
-    req = urllib.request.Request('https://api.itch.io' + path, headers={'Authorization': 'Bearer ' + key()})
-    return json.load(urllib.request.urlopen(req, timeout=60))
+class SameHost(urllib.request.HTTPRedirectHandler):
+    """The API key goes to api.itch.io and nowhere else: urllib would send the Authorization header along to
+    wherever a redirect points, so a redirect off the API (another host, or not https) is refused."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        u, a = urllib.parse.urlparse(newurl), urllib.parse.urlparse(API)
+        if (u.scheme, u.netloc.lower()) != (a.scheme, a.netloc):
+            raise urllib.error.HTTPError(req.full_url, code, 'itch.io sent the API call on to another address: not followed, the key stays with itch.io', headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def api_open(req, *handlers):
+    return urllib.request.build_opener(SameHost, *handlers).open(req, timeout=60)
+
+
+def api(path, k=None):
+    return json.load(api_open(urllib.request.Request(API + path, headers={'Authorization': 'Bearer ' + (k or key())})))
+
+
+def write_whole(path, text):
+    """A file that is there whole or not at all: written beside itself as .part, then renamed into place."""
+    part = path + '.part'
+    try:
+        with open(part, 'w', encoding='utf-8') as f:
+            f.write(text)
+            f.flush()
+            with contextlib.suppress(OSError):  # not every network share can
+                os.fsync(f.fileno())
+        os.replace(part, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(part)
+        raise
+
+
+def write_json(path, value):
+    write_whole(path, json.dumps(value, indent=1))
 
 
 def slug(s):
@@ -136,11 +187,56 @@ def record_path(packs, s):
     return os.path.join(packs, s, 'itch.json')
 
 
+def game_id(rec):
+    """The game an itch.json is for (the id itself, or a whole game object in records other tools wrote), as text."""
+    game = rec.get('game') if isinstance(rec, dict) else None
+    game = game.get('id') if isinstance(game, dict) else game
+    return '' if game is None else str(game)
+
+
+def on_disk(packs):
+    """{game id: [pack folders]} from the itch.json of every itch_* folder. The folder name comes from the creator's
+    and the game's names, which they can change; the id stays."""
+    out = {}
+    try:
+        names = sorted(e.name for e in os.scandir(packs) if e.name.startswith('itch_') and e.is_dir())
+    except OSError:
+        return out
+    for n in names:
+        try:
+            with open(record_path(packs, n), encoding='utf-8') as f:
+                gid = game_id(json.load(f))
+        except (OSError, ValueError):
+            continue
+        if gid:
+            out.setdefault(gid, []).append(n)
+    return out
+
+
+def settle(games, packs):
+    """A game that is on disk keeps the folder it has: after a rename on itch.io its new name would make a second
+    folder, download it all again, and slip past the removed list."""
+    have = on_disk(packs)
+    for g in games:
+        at = have.get(str(g['game']['id']), [])
+        if at and g['slug'] not in at:
+            log(f"  {g['game']['title']}: renamed on itch.io, stays in {at[0]}")
+            g['slug'] = at[0]
+        if len(at) > 1:
+            log(f"  {g['game']['title']}: on disk more than once ({', '.join(at)}), using {g['slug']}")
+    return games
+
+
 def known(packs, g, keep):
     """The pack's record of its files; built from the files on disk the first time (name and size)."""
     rp = record_path(packs, g['slug'])
-    if os.path.exists(rp):
-        return json.load(open(rp))
+    try:
+        with open(rp, encoding='utf-8') as f:
+            rec = json.load(f)
+        if isinstance(rec, dict) and isinstance(rec.get('files'), dict):
+            return rec
+    except (OSError, ValueError):
+        pass  # none yet, or one cut short by a crash: built again from the files
     raw = os.path.join(packs, g['slug'], 'raw')
     if not os.path.isdir(raw):
         return None
@@ -154,7 +250,8 @@ def known(packs, g, keep):
     if not files:
         return None
     rec = {'game': g['game']['id'], 'files': files}
-    json.dump(rec, open(rp, 'w'), indent=1)
+    with contextlib.suppress(OSError):  # a plan also runs on a library it may only read: then it is built again next time
+        write_json(rp, rec)
     return rec
 
 
@@ -196,23 +293,45 @@ def download_url(g, u):
     return None
 
 
+def curl(url, out, cap, run=subprocess.run):
+    """Downloads url to out, https only, at most cap bytes: curl refuses a larger file up front when the server says
+    its size, and stops at cap when it does not. (exit code, what curl said)."""
+    r = run(['curl', '-sSL', '--fail', '--retry', '3', '--proto', '=https', '--proto-redir', '=https', '--max-filesize', str(cap),
+             '-o', out, '--', url], capture_output=True, text=True)
+    return r.returncode, r.stderr.strip()
+
+
 def fetch(g, u, dest):
+    """One upload to dest: to dest.part first, moved into place only when its size and MD5 are what itch.io gives."""
     import hashlib
+    name, size = u['filename'], u.get('size') or 0
+    if size > MAX_DOWNLOAD:
+        raise RuntimeError(f"{name}: {size / 1e9:.0f} GB, over the {MAX_DOWNLOAD >> 30} GB one file may be")
     url = download_url(g, u)
     if not url or urllib.parse.urlparse(url).scheme != 'https' or not urllib.parse.urlparse(url).hostname:
-        raise RuntimeError(f"no https download link for {u['filename']}")
+        raise RuntimeError(f"no https download link for {name}")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    r = subprocess.run(['curl', '-sSL', '--fail', '--retry', '3', '--proto', '=https', '--proto-redir', '=https', '-o', dest + '.part', '--', url], capture_output=True, text=True)
-    if r.returncode:
-        raise RuntimeError(f"{u['filename']}: curl {r.returncode} {r.stderr.strip()[:120]}")
-    h = hashlib.md5()
-    with open(dest + '.part', 'rb') as f:
-        for b in iter(lambda: f.read(1 << 20), b''):
-            h.update(b)
-    if u.get('md5_hash') and h.hexdigest() != u['md5_hash']:
-        os.remove(dest + '.part')
-        raise RuntimeError(f"{u['filename']}: MD5 does not match what itch.io gives")
-    os.replace(dest + '.part', dest)
+    part, cap = dest + '.part', size or MAX_DOWNLOAD
+    try:
+        code, said = curl(url, part, cap)
+        if code == 63:  # curl: over --max-filesize
+            raise RuntimeError(f"{name}: larger than " + (f"the {size} bytes itch.io gives for it" if size else f"the {MAX_DOWNLOAD >> 30} GB one file may be"))
+        if code:
+            raise RuntimeError(f"{name}: curl {code} {said[:120]}")
+        got = os.path.getsize(part)
+        if got > cap or size and not u.get('md5_hash') and got != size:  # an older curl does not stop at the ceiling itself
+            raise RuntimeError(f"{name}: {got} bytes came, not the {size or cap} expected")
+        h = hashlib.md5()
+        with open(part, 'rb') as f:
+            for b in iter(lambda: f.read(1 << 20), b''):
+                h.update(b)
+        if u.get('md5_hash') and h.hexdigest() != u['md5_hash']:
+            raise RuntimeError(f"{name}: MD5 does not match what itch.io gives")
+        os.replace(part, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):  # no half file left in the library
+            os.remove(part)
+        raise
 
 
 UNITY_ROLES = {'_BaseMap': 'base', '_MainTex': 'base', '_BaseColorMap': 'base', '_BumpMap': 'normal', '_NormalMap': 'normal',
@@ -266,12 +385,19 @@ def unity_materials(paths, mats, metas, prefabs=None):
 def from_unitypackage(pkg, dest):
     """Models and textures out of a .unitypackage (a tar.gz of <guid>/asset + <guid>/pathname), streamed; each asset
     parked under its guid until its path is known. Paths outside dest are refused. Unity's material links (which
-    texture each model uses) go to <dest>/materials.unity.json."""
+    texture each model uses) go to <dest>/materials.unity.json. Returns how many files it put in place; a package
+    past the unpacking limits (UNPACK_*) stops with an error."""
     park, paths, mats, metas, prefabs = os.path.join(dest, '.guid'), {}, {}, {}, {}
     kept, KEEP, MAXN = 0, 64 << 20, 50000  # a package is a stranger's file: what is held in memory has a total cap
+    seen = total = 0
     os.makedirs(park, exist_ok=True)
     with tarfile.open(pkg, 'r|gz') as t:
         for m in t:
+            t.members.clear()  # tarfile keeps every entry it has read: over a large package that is memory for nothing
+            seen, total = seen + 1, total + m.size
+            if seen > UNPACK_COUNT or m.size > UNPACK_ENTRY or total > UNPACK_TOTAL:
+                raise RuntimeError(f'{os.path.basename(pkg)}: past the unpacking limit ({UNPACK_COUNT} entries, '
+                                   f'{UNPACK_ENTRY / 2 ** 30:g} GB for one, {UNPACK_TOTAL / 2 ** 30:g} GB in all)')
             parts = m.name.strip('./').split('/')
             if len(parts) != 2 or not m.isfile():
                 continue
@@ -279,7 +405,12 @@ def from_unitypackage(pkg, dest):
             if not re.fullmatch(r'[0-9a-fA-F]{32}', guid):
                 continue
             if kind == 'pathname':
-                paths[guid] = t.extractfile(m).read().decode('utf-8', 'replace').splitlines()[0]
+                # only the start is read, and the paths count towards what is held in memory like the rest
+                path = (t.extractfile(m).read(PATHNAME_MAX).decode('utf-8', 'replace').splitlines() or [''])[0]
+                kept += len(path)
+                if kept > KEEP:
+                    raise RuntimeError(f'{os.path.basename(pkg)}: its file paths alone are past what is held in memory')
+                paths[guid] = path
             elif kind == 'asset.meta' and m.size < (1 << 20) and kept + m.size <= KEEP and len(metas) < MAXN:
                 metas[guid] = t.extractfile(m).read().decode('utf-8', 'replace')
                 kept += m.size
@@ -297,18 +428,22 @@ def from_unitypackage(pkg, dest):
                             kept += len(data)
                     else:
                         shutil.copyfileobj(src, f)
-    root = os.path.realpath(dest)
+    root, placed = os.path.realpath(dest), 0
     for guid, path in paths.items():
+        if '\0' in path:
+            continue
         src = os.path.join(park, guid)
         to = os.path.realpath(os.path.join(dest, path.lstrip('/')))
         if not os.path.exists(src) or not to.startswith(root + os.sep) or not to.lower().endswith(MODEL_EXT):
             continue
         os.makedirs(os.path.dirname(to), exist_ok=True)
         os.replace(src, to)
+        placed += 1
     shutil.rmtree(park)
     with open(os.path.join(dest, 'materials.unity.json'), 'w') as f:
         json.dump(unity_materials(paths, {g: t for g, t in mats.items() if paths.get(g, '').endswith('.mat')}, metas,
                                    {g: t for g, t in prefabs.items() if paths.get(g, '').endswith('.prefab')}), f, indent=1)
+    return placed
 
 
 def itch_host(url):
@@ -364,27 +499,99 @@ def store_page(g, index):
             open(os.path.join(d, p), 'wb').write(b)
             gallery.append(p)
     desc = ((game.get('short_text') or '') + '\n\n' + text[:900]).strip()
-    json.dump({'title': game['title'], 'seller': g['creator'], 'category': 'itch.io', 'tags': ['itch.io'],
-               'licence': licence(g['creator'], text), 'url': game['url'], 'acquired': g['acquired'], 'description': desc,
-               'cover': cover, 'gallery': gallery, 'source': 'itch.io'}, open(os.path.join(d, 'pack.json'), 'w'), indent=1)
+    write_json(os.path.join(d, 'pack.json'),
+               {'title': game['title'], 'seller': g['creator'], 'category': 'itch.io', 'tags': ['itch.io'],
+                'licence': licence(g['creator'], text), 'url': game['url'], 'acquired': g['acquired'], 'description': desc,
+                'cover': cover, 'gallery': gallery, 'source': 'itch.io'})
+
+
+def there(path):
+    """The nearest folder that exists at or above path (a new pack's folder is not there yet)."""
+    path = os.path.abspath(path)
+    while not os.path.exists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    return path
+
+
+def free_bytes(path):
+    """Free space on the disk path is on; None when the system cannot tell."""
+    try:
+        return shutil.disk_usage(there(path)).free
+    except OSError:
+        return None
+
+
+def room(todo, packs, title):
+    """Stops a pack that does not fit before any of it is downloaded, as far as itch.io gives the sizes: every file
+    lands in the library (a .unitypackage unpacked, counted as its own size), a .unitypackage in the staging folder
+    first."""
+    lib = sum(u.get('size') or 0 for u, _ in todo)
+    stage = sum(u.get('size') or 0 for u, f in todo if f == 'unity')
+    try:
+        one_disk = os.stat(there(packs)).st_dev == os.stat(there(STAGE)).st_dev
+    except OSError:
+        one_disk = False
+    for need, where in ((lib + stage, packs),) if one_disk else ((lib, packs), (stage, STAGE)):
+        free = free_bytes(where)
+        if need and free is not None and need + FREE_MARGIN > free:
+            raise RuntimeError(f"not enough disk space for {title}: it needs {need / 1e9:.1f} GB and {FREE_MARGIN / 1e9:.0f} GB to spare, "
+                               f"{free / 1e9:.1f} GB are free in {where}")
+
+
+def mend(live):
+    """After a run that died in the middle of swap_in: the copy it had moved aside (<live>.old) goes back when the new
+    one never arrived, and is cleared away when it did."""
+    old = live + '.old'
+    if os.path.lexists(old):
+        if os.path.lexists(live):
+            shutil.rmtree(old)
+        else:
+            os.rename(old, live)
+
+
+def swap_in(new, live, move=os.rename):
+    """The finished folder new takes live's place the way a careful installer does it: the copy in use is moved aside,
+    the new one moved in, and only then the old one deleted; if the new one cannot be moved in, the old one goes back."""
+    mend(live)
+    old, had = live + '.old', os.path.lexists(live)
+    if had:
+        move(live, old)
+    try:
+        move(new, live)
+    except BaseException:
+        if had:
+            os.rename(old, live)
+        raise
+    if had:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def has_files(folder):
+    return any(f != 'materials.unity.json' for _, _, files in os.walk(folder) for f in files)
 
 
 def download(g, packs, index):
     keep = wanted(g['uploads'])
     raw = os.path.join(packs, g['slug'], 'raw')
     rec = known(packs, g, keep) or {'game': g['game']['id'], 'files': {}}
-    stage = os.path.expanduser('~/.cache/asset-shelf/staging/itch')
-    for u, f in keep:
-        if rec['files'].get(str(u['id']), {}).get('md5') == u.get('md5_hash') and u.get('md5_hash'):
-            continue
+    todo = [(u, f) for u, f in keep if not (u.get('md5_hash') and rec['files'].get(str(u['id']), {}).get('md5') == u['md5_hash'])]
+    room(todo, packs, g['game']['title'])
+    for u, f in todo:
         log(f"  {u['filename']} ({(u.get('size') or 0) / 1e6:.0f} MB)")
         if f == 'unity':
-            pkg = os.path.join(stage, slug(u['filename']))
-            fetch(g, u, pkg)
-            shutil.rmtree(os.path.join(raw, 'unity'), ignore_errors=True)
-            from_unitypackage(pkg, os.path.join(raw, 'unity.part'))
-            os.rename(os.path.join(raw, 'unity.part'), os.path.join(raw, 'unity'))
-            os.remove(pkg)
+            pkg, live, part = os.path.join(STAGE, slug(u['filename'])), os.path.join(raw, 'unity'), os.path.join(raw, 'unity.part')
+            mend(live)
+            try:
+                fetch(g, u, pkg)
+                shutil.rmtree(part, ignore_errors=True)  # what an earlier run left half done
+                # the copy on disk stays as it is until the new one is unpacked whole beside it
+                if not from_unitypackage(pkg, part) and os.path.isdir(live) and has_files(live):
+                    raise RuntimeError(f"{u['filename']}: no models or textures in the new package, the copy on disk stays")
+                swap_in(part, live)
+            finally:
+                shutil.rmtree(part, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    os.remove(pkg)
         else:
             dest = os.path.join(raw, f, slug(u['filename']))
             fetch(g, u, dest)
@@ -392,18 +599,18 @@ def download(g, packs, index):
             if unpacked and os.path.isdir(unpacked):
                 shutil.rmtree(unpacked)  # the indexer unpacks it again from the new archive
         rec['files'][str(u['id'])] = {'md5': u.get('md5_hash'), 'filename': u['filename'], 'format': f}
-    json.dump(rec, open(record_path(packs, g['slug']), 'w'), indent=1)
+        write_json(record_path(packs, g['slug']), rec)  # after each file: the record says what is on disk, also when the next one fails
     store_page(g, index)
 
 
-def main():
-    args = sys.argv[1:]
-
+def main(args):
     def opt(name):
         return args[args.index(name) + 1] if name in args else None
+    if args == ['--self-check']:
+        return _check()
     if args[:2] == ['login', '-']:
         k = sys.stdin.read().strip()
-        me = json.load(urllib.request.urlopen(urllib.request.Request('https://api.itch.io/profile', headers={'Authorization': 'Bearer ' + k}), timeout=30))
+        me = api('/profile', k)
         if 'user' not in me:
             sys.exit('itch.io did not accept that key')
         store_key(k)
@@ -418,8 +625,20 @@ def main():
         return
     if not args or args[0] != 'sync' or not opt('--packs') or not opt('--index'):
         sys.exit(__doc__)
+    if '--download' not in args:
+        return sync(args, opt)  # a plan changes nothing in the library: no lock
+    os.makedirs(opt('--packs'), exist_ok=True)
+    try:
+        with held(opt('--packs'), 'itch.io sync'):  # taken before itch.io is asked anything: a busy library says so at once
+            sync(args, opt)
+    except Busy as e:
+        log(e)
+        sys.exit(3)
+
+
+def sync(args, opt):
     packs, index = opt('--packs'), opt('--index')
-    games = free(opt('--free')) if opt('--free') else library()
+    games = settle(free(opt('--free')) if opt('--free') else library(), packs)
     if opt('--only'):  # only the packs whose folder name holds this text (itch_<creator>_<title>_<id>)
         games = [g for g in games if opt('--only').lower() in g['slug'].lower()]
     skip = [a.lower() for i, a in enumerate(args) if i and args[i - 1] == '--skip']  # --skip <text>, any number of times
@@ -433,7 +652,7 @@ def main():
     for r in p['updated'][:20]:
         log(f"  updated: {r['title']} ({r['build']})")
     if opt('--plan'):
-        json.dump(p, open(opt('--plan'), 'w'), indent=1)
+        write_json(opt('--plan'), p)
     if '--download' not in args:
         return
     by = {g['slug']: g for g in games}
@@ -445,11 +664,224 @@ def main():
             changed.append(row['slug'])
         except Exception as e:  # one game failing does not stop the others
             log(f"FAIL {row['title']}: {e}")
-            failed.append(row['title'])
+            failed.append({'title': row['title'], 'slug': row['slug'], 'error': (str(e) or type(e).__name__)[:300]})
     if opt('--changed'):
-        open(opt('--changed'), 'w').write(''.join(c + '\n' for c in changed))
+        write_whole(opt('--changed'), ''.join(c + '\n' for c in changed))
+    if opt('--failed'):
+        write_json(opt('--failed'), failed)
     log(f'SYNC DONE {len(changed)} downloaded, {len(failed)} failed')
 
 
+def _check():
+    """The tool against stand-ins for itch.io, curl and the disk, in a made-up library: the redirect rule, renamed
+    games, the unpacking and download limits, the swap of a Unity copy under failures, the disk space check, the
+    lock and the failure report."""
+    import email.message, hashlib, io, tempfile, urllib.response
+    g = globals()
+    saved = {k: g[k] for k in ('STAGE', 'UNPACK_TOTAL', 'UNPACK_ENTRY', 'UNPACK_COUNT', 'curl', 'download_url', 'store_page',
+                               'library', 'free_bytes', 'log')}
+    served, said, calls = {}, [], []
+
+    def fake_curl(url, out, cap):
+        data = served[url.rsplit('/', 1)[1]]
+        calls.append(url)
+        if isinstance(data, int):
+            return data, 'the stand-in fails'
+        with open(out, 'wb') as f:
+            f.write(data)
+        return 0, ''
+
+    def upload(uid, name, data, **more):
+        served[name] = data
+        return dict({'id': uid, 'filename': name, 'size': len(data), 'md5_hash': hashlib.md5(data).hexdigest()}, **more)
+
+    def game(gid, title, *uploads):
+        return {'game': {'id': gid, 'title': title, 'url': 'https://maker.itch.io/x'}, 'key': None, 'acquired': '', 'creator': 'Maker',
+                'uploads': list(uploads), 'slug': f'itch_Maker_{short(title)}_{gid}'}
+
+    def package(*files):
+        """A .unitypackage: <guid>/asset and <guid>/pathname for each (path, bytes)."""
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode='w:gz') as t:
+            for i, (path, data) in enumerate(files):
+                for kind, b in (('asset', data), ('pathname', path.encode())):
+                    m = tarfile.TarInfo(f'{i:032x}/{kind}')
+                    m.size = len(b)
+                    t.addfile(m, io.BytesIO(b))
+        return out.getvalue()
+
+    def fails(what, f, *a):
+        try:
+            f(*a)
+        except Exception as e:
+            assert what in str(e) or what in type(e).__name__, (what, repr(e))
+            return
+        raise AssertionError(f'{what}: went through')
+
+    def tree(folder):
+        return sorted(os.path.relpath(os.path.join(d, f), folder) for d, _, files in os.walk(folder) for f in files)
+
+    base = os.path.expanduser('~/.cache/asset-shelf/scratch')
+    os.makedirs(base, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=base, prefix='itch-check-') as tmp:
+        packs, index = os.path.join(tmp, 'packs'), os.path.join(tmp, 'index')
+        os.makedirs(packs)
+        g.update(STAGE=os.path.join(tmp, 'staging'), curl=fake_curl, download_url=lambda gm, u: 'https://files.invalid/' + u['filename'],
+                 store_page=lambda gm, ix: None, free_bytes=lambda path: 1 << 50, log=lambda *a: said.append(' '.join(map(str, a))))
+        try:
+            # the API key is not sent on to another host
+            class Fake(urllib.request.HTTPSHandler):
+                def __init__(self, to):
+                    super().__init__()
+                    self.to, self.seen = to, []
+
+                def https_open(self, req):
+                    self.seen.append((req.full_url, req.get_header('Authorization')))
+                    h = email.message.Message()
+                    if len(self.seen) == 1:
+                        h['Location'] = self.to
+                    r = urllib.response.addinfourl(io.BytesIO(b'{}'), h, req.full_url, 302 if len(self.seen) == 1 else 200)
+                    r.msg = 'stand-in'
+                    return r
+            ask = lambda: urllib.request.Request(API + '/profile', headers={'Authorization': 'Bearer secret'})
+            for to in ('https://elsewhere.invalid/x', 'http://api.itch.io/x', 'https://api.itch.io.elsewhere.invalid/x', 'https://api.itch.io:8443/x'):
+                f = Fake(to)
+                fails('another address', api_open, ask(), f)
+                assert f.seen == [(API + '/profile', 'Bearer secret')], f.seen  # the second request was never made
+            f = Fake(API + '/moved')
+            api_open(ask(), f)
+            assert f.seen[1] == (API + '/moved', 'Bearer secret'), f.seen
+
+            # JSON is there whole or not at all; a record cut short earlier is built again from the files
+            p = os.path.join(tmp, 'x.json')
+            write_json(p, {'a': 1})
+            fails('TypeError', write_whole, p, 123)
+            assert json.load(open(p)) == {'a': 1} and sorted(os.listdir(tmp)) == ['packs', 'x.json'], os.listdir(tmp)
+
+            # a renamed game stays in its folder; a removed one stays out under its new name
+            zip1 = upload(70, 'crates_fbx.zip', b'first build')
+            old = os.path.join(packs, 'itch_Maker_Old_Name_7')
+            os.makedirs(os.path.join(old, 'raw', 'fbx'))
+            open(os.path.join(old, 'raw', 'fbx', 'crates_fbx.zip'), 'wb').write(b'first build')
+            open(os.path.join(old, 'itch.json'), 'w').write('{"game": 7, "fil')  # cut short
+            assert known(packs, dict(game(7, 'x'), slug='itch_Maker_Old_Name_7'), [(zip1, 'fbx')])['files']['70']['md5'] == zip1['md5_hash']
+            assert json.load(open(os.path.join(old, 'itch.json')))['game'] == 7
+            json.dump({'itch_Maker_Gone_8': {'title': 'Gone', 'game': 8, 'removed': '2026-01-01'}}, open(os.path.join(packs, 'removed.json'), 'w'))
+            games = settle([game(7, 'New Name', zip1), game(8, 'Gone Deluxe', upload(80, 'gone_fbx.zip', b'x')), game(9, 'Fresh', upload(90, 'fresh_fbx.zip', b'y'))], packs)
+            assert [x['slug'] for x in games] == ['itch_Maker_Old_Name_7', 'itch_Maker_Gone_Deluxe_8', 'itch_Maker_Fresh_9'] and 'renamed' in said[0], said
+            pl = without_removed(plan(games, packs), packs, log)
+            assert [r['slug'] for r in pl['same']] == ['itch_Maker_Old_Name_7'] and [r['slug'] for r in pl['new']] == ['itch_Maker_Fresh_9'], pl
+            games[0]['uploads'] = [upload(70, 'crates_fbx.zip', b'second build')]
+            assert [r['slug'] for r in plan(games, packs)['updated']] == ['itch_Maker_Old_Name_7']
+            download(games[0], packs, index)
+            assert open(os.path.join(old, 'raw', 'fbx', 'crates_fbx.zip'), 'rb').read() == b'second build' and not os.path.exists(os.path.join(packs, 'itch_Maker_New_Name_7'))
+            assert plan(games, packs)['same'] and not [x for x in os.listdir(packs) if x.startswith('itch_') and x != 'itch_Maker_Old_Name_7']
+
+            # downloads: curl gets a ceiling, and a file that is not what itch.io says is not kept
+            argv = []
+            curl_real = saved['curl']
+            curl_real('https://files.invalid/f', 'out', 5, run=lambda a, **k: argv.extend(a) or subprocess.CompletedProcess(a, 0, '', ''))
+            assert argv[argv.index('--max-filesize') + 1] == '5' and argv[argv.index('--proto') + 1] == '=https', argv
+            dest = os.path.join(tmp, 'dl', 'f.zip')
+            served['f.zip'] = b'longer than said'
+            fails('bytes came', fetch, None, {'id': 1, 'filename': 'f.zip', 'size': 3, 'md5_hash': None}, dest)
+            fails('MD5', fetch, None, {'id': 1, 'filename': 'f.zip', 'size': 16, 'md5_hash': '0' * 32}, dest)
+            served['f.zip'] = 63
+            fails('larger than', fetch, None, {'id': 1, 'filename': 'f.zip', 'size': 3}, dest)
+            n = len(calls)
+            fails('GB one file may be', fetch, None, {'id': 1, 'filename': 'f.zip', 'size': MAX_DOWNLOAD + 1}, dest)
+            assert len(calls) == n and os.listdir(os.path.dirname(dest)) == []
+
+            # a .unitypackage: only models and textures, nothing outside the folder, a path read to its cap, the limits
+            good = package(('Assets/M/tree.fbx', b'mesh'), ('Assets/M/bark.png', b'pic'), ('../../out.png', b'no'), ('Assets/run.cs', b'no'),
+                           ('Assets/' + 'd/' * 3000 + 'deep.png', b'no'))
+            open(os.path.join(tmp, 'good.unitypackage'), 'wb').write(good)
+            un = os.path.join(tmp, 'un')
+            assert from_unitypackage(os.path.join(tmp, 'good.unitypackage'), un) == 2
+            assert tree(un) == ['Assets/M/bark.png', 'Assets/M/tree.fbx', 'materials.unity.json'] and not os.path.exists(os.path.join(tmp, 'out.png')), tree(un)
+            for limit, low in (('UNPACK_COUNT', 9), ('UNPACK_ENTRY', 3), ('UNPACK_TOTAL', 100)):
+                g[limit] = low
+                fails('unpacking limit', from_unitypackage, os.path.join(tmp, 'good.unitypackage'), un + '2')
+                g[limit] = saved[limit]
+            shutil.rmtree(un + '2')
+
+            # a Unity copy is swapped only for a whole new one: every failure on the way leaves the old copy as it was
+            pk = os.path.join(packs, 'itch_Maker_Trees_5')
+            live = os.path.join(pk, 'raw', 'unity')
+            os.makedirs(os.path.join(live, 'Assets'))
+            open(os.path.join(live, 'Assets', 'old.fbx'), 'wb').write(b'old mesh')
+            json.dump({'game': 5, 'files': {'50': {'md5': 'before', 'filename': 'trees.unitypackage', 'format': 'unity'}}}, open(os.path.join(pk, 'itch.json'), 'w'))
+
+            def untouched(why):
+                assert tree(os.path.join(pk, 'raw')) == ['unity/Assets/old.fbx'], (why, tree(pk))
+                assert json.load(open(os.path.join(pk, 'itch.json')))['files']['50']['md5'] == 'before', why
+                assert not os.path.exists(STAGE) or os.listdir(STAGE) == [], why
+            trees = lambda data: game(5, 'Trees', upload(50, 'trees.unitypackage', data))
+            fails('', download, trees(good[:len(good) // 2]), packs, index)  # cut short on the way
+            untouched('a package cut short')
+            fails('no models or textures', download, trees(package(('Assets/run.cs', b'code'))), packs, index)
+            untouched('an empty package')
+            g['UNPACK_COUNT'] = 3
+            fails('unpacking limit', download, trees(good), packs, index)
+            g['UNPACK_COUNT'] = saved['UNPACK_COUNT']
+            untouched('a package past the limits')
+            gm = trees(good)
+            served['trees.unitypackage'] = 22
+            fails('curl 22', download, gm, packs, index)
+            untouched('a download that fails')
+            g['free_bytes'] = lambda path: FREE_MARGIN
+            n = len(calls)
+            fails('not enough disk space', download, trees(good), packs, index)
+            fails('not enough disk space', download, game(6, 'Big', upload(60, 'big_fbx.zip', b'12345')), packs, index)
+            assert len(calls) == n and not os.path.exists(os.path.join(packs, 'itch_Maker_Big_6'))  # stopped before anything was fetched
+            g['free_bytes'] = lambda path: 1 << 50
+            untouched('a full disk')
+            new = os.path.join(pk, 'raw', 'unity.part')
+            os.makedirs(new)
+            open(os.path.join(new, 'new.fbx'), 'wb').write(b'new mesh')
+
+            def breaks_on_new(a, b):
+                if a == new:
+                    raise OSError('the stand-in cannot move the new copy in')
+                os.rename(a, b)
+            fails('cannot move', swap_in, new, live, breaks_on_new)
+            shutil.rmtree(new)
+            untouched('a swap that fails half way')
+            os.rename(live, live + '.old')  # as left by a run that died between the two moves
+            download(trees(good), packs, index)
+            assert tree(os.path.join(pk, 'raw')) == ['unity/Assets/M/bark.png', 'unity/Assets/M/tree.fbx', 'unity/materials.unity.json'], tree(pk)
+            assert json.load(open(os.path.join(pk, 'itch.json')))['files']['50']['md5'] == hashlib.md5(good).hexdigest() and os.listdir(STAGE) == []
+            os.makedirs(live + '.old')  # as left by a run that died after them
+            mend(live)
+            assert os.listdir(os.path.join(pk, 'raw')) == ['unity']
+
+            # a whole run: one pack fails, the others go through; the report, the lock, the exit code
+            lib = [game(1, 'Fine', upload(10, 'fine_fbx.zip', b'fine')), game(2, 'Broken', upload(20, 'broken_fbx.zip', b'x'))]
+            served['broken_fbx.zip'] = 22
+            g['library'] = lambda: calls.append('library') or [dict(x) for x in lib]
+            out = {k: os.path.join(tmp, k) for k in ('plan', 'changed', 'failed')}
+            run = ['sync', '--packs', packs, '--index', index, '--plan', out['plan'], '--changed', out['changed'], '--failed', out['failed']]
+            main(run + ['--download'])  # ends without an exit code although a pack failed
+            report = json.load(open(out['failed']))
+            assert [(r['title'], r['slug']) for r in report] == [('Broken', 'itch_Maker_Broken_2')] and 'curl 22' in report[0]['error'], report
+            assert open(out['changed']).read() == 'itch_Maker_Fine_1\n' and tree(os.path.join(packs, 'itch_Maker_Fine_1')) == ['itch.json', 'raw/fbx/fine_fbx.zip']
+            assert not os.path.exists(os.path.join(packs, '.shelf-lock')) and not [f for _, _, fs in os.walk(tmp) for f in fs if f.endswith('.part')]
+            served['broken_fbx.zip'] = b'x'
+            main(run + ['--download'])
+            assert json.load(open(out['failed'])) == [] and open(out['changed']).read() == 'itch_Maker_Broken_2\n'
+            json.dump({'host': 'another computer', 'pid': 1, 'what': 'index', 'since': time.time()}, open(os.path.join(packs, '.shelf-lock'), 'w'))
+            n = len(calls)
+            try:
+                main(run + ['--download'])
+                raise AssertionError('a busy library must stop the download')
+            except SystemExit as e:
+                assert e.code == 3 and len(calls) == n and 'in use' in said[-1], (e.code, said[-1])  # itch.io was not even asked
+            main(run)  # a plan does not need the lock
+            assert len(calls) == n + 1 and len(json.load(open(out['plan']))['same']) == 2 and os.path.exists(os.path.join(packs, '.shelf-lock'))
+        finally:
+            g.update(saved)
+    print('itch_sync.py: ok')
+
+
 if __name__ == '__main__':
-    main()
+    main(sys.argv[1:])
