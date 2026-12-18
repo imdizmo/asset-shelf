@@ -18,7 +18,8 @@ indexed that way.
 Pack folders on the library's removed list (removed.json) are left alone. The run holds the library's lock
 (library_lock.py): when another job is writing to the library it says so and ends with exit code 3. Nothing an
 indexer started is left running when the run goes on to the next pack or ends, also when it is stopped (SIGTERM,
-Ctrl+C): the lock is only given back after that.
+Ctrl+C, or a hangup: its terminal closed, its ssh session dropped): the lock is only given back after that. Started
+with nohup, the run goes on through a hangup, as nohup means it to.
 """
 import argparse, contextlib, json, os, shutil, signal, subprocess, sys, time
 
@@ -32,6 +33,9 @@ _PACKAGED = os.path.join(HERE, 'ShelfIndex', 'ShelfIndex.exe' if sys.platform.st
 SHELF_INDEX_CMD = [_PACKAGED] if os.path.isfile(_PACKAGED) else ['dotnet', os.path.join(HERE, 'ShelfIndex', 'bin', 'Release', 'net10.0', 'ShelfIndex.dll')]
 DDC_LIMIT = 30e9
 GRACE = 60  # seconds an indexer and what it started get to end by themselves, once told to, before they are ended
+# what stops a run. A hangup is one of them (there is none on Windows): the indexers run in a session of their own, so
+# it reaches this program alone, and left to itself it would end the run on the spot with its indexer still writing
+STOPS = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None)) if s is not None]
 
 
 def cut_short(index):
@@ -132,10 +136,10 @@ _stop_asked = 0  # the exit code of a stop that arrived meanwhile
 
 
 def stopped(sig=signal.SIGTERM, *_):
-    """Ends the run through its finally blocks, with the exit code a shell gives for the signal (143, 130). While
-    run() is at work it does so itself, after it has ended what it started."""
+    """Ends the run through its finally blocks, with the exit code a shell gives for the signal (143, 130, 129).
+    While run() is at work it does so itself, after it has ended what it started."""
     global _stop_asked
-    for one in (signal.SIGTERM, signal.SIGINT):
+    for one in STOPS:
         signal.signal(one, signal.SIG_IGN)  # one is enough: a second must not cut the clean-up short
     _stop_asked = 128 + sig
     if not _in_run:
@@ -161,8 +165,10 @@ def main():
     o = a.parse_args()
     # stopped by its unit or by hand: leave through the finally blocks, so the indexer is stopped (run) and then
     # the library lock is given back
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, stopped)
+    for sig in STOPS:
+        # (a hangup the run was started to ignore stays ignored: that is what nohup does)
+        if sig in (signal.SIGTERM, signal.SIGINT) or signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, stopped)
     try:
         with held(o.packs, 'measuring sounds' if o.sounds else 'index'):
             work(o)

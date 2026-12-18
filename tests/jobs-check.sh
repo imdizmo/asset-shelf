@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # The library jobs' check (tests/JobsCheck): the app's lock on a made-up library against tools/library_lock.py (each
 # refuses while the other holds, each renews its lock while it works, a lock is never taken from a holder that is
-# alive however old it is, one nobody holds any more is taken over, letting go leaves another holder's lock, a tool
-# started by the holder passes), stopping a running tool with everything it started, what the app reads from the
-# tools' lines, failure report and plan, and what waits to be indexed after a download that was cut off or an index
-# run that failed.
+# alive however old it is, one nobody holds any more is taken over, also when another program has its pid by now,
+# one that cannot be read is left alone, one leftover is taken over by one run at a time, letting go leaves another
+# holder's lock, a tool started by the holder passes), stopping a running tool with everything it started, what the
+# app reads from the tools' lines, failure report and plan, and what waits to be indexed after a download that was
+# cut off or an index run that failed.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 s="${SHELF_SCRATCH:-${HOME}/.cache/asset-shelf/scratch}/jobs-check"

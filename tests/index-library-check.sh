@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # index_library.py and index_pack.py on a made-up library, with no Unreal, Blender or ShelfIndex: the indexers are
 # stand-ins, the safety scan and the library lock are the real ones. Checks that a run waits its turn (exit code 3
-# while another job holds the library), that a stopped run stops its indexer before it gives the library back, that
+# while another job holds the library), that a stopped run stops its indexer before it gives the library back (told
+# to end, or its terminal gone: a hangup; not when it was started with nohup), that
 # what an indexer left running is ended before the run goes on (by force when it does not listen), that a stop
 # arriving while an indexer is being started still stops it, that removed packs are left alone, that every pack is
 # scanned before an indexer opens it and a raw pack again after its archives were unpacked, that a raw pack has no
@@ -31,9 +32,9 @@ out=$(index)
 [[ $out == "INDEX LIBRARY DONE 0 indexed, 0 failed" && ! -e "$s/empty/packs/.shelf-lock" ]] || fail "a free library: $out"
 ok "a free library: runs, and gives the lock back"
 
-# stopped in mid-run (SIGTERM): the indexer and what it started are stopped, and only then the lock is given back.
-# The indexer is a real process here: a stand-in for index_raw.py that starts a child of its own (as Blender would
-# be) and waits; the scan is the real one.
+# stopped in mid-run (SIGTERM, or a hangup: the terminal closed, the ssh session dropped): the indexer and what it
+# started are stopped, and only then the lock is given back. The indexer is a real process here: a stand-in for
+# index_raw.py that starts a child of its own (as Blender would be) and waits; the scan is the real one.
 mkdir -p "$s/stop/packs/Loose_1/raw" "$s/stop/tools"
 cp "$root/tools/safety_scan.py" "$s/stop/tools/"
 cat > "$s/stop/tools/index_raw.py" <<'PY'
@@ -46,29 +47,50 @@ os.replace(os.path.join(out, 'pids.part'), os.path.join(out, 'pids'))
 time.sleep(60)
 PY
 alive() { local st; st=$(ps -o stat= -p "$1" 2>/dev/null) || return 1; [[ -n $st && $st != Z* ]]; }  # a zombie is gone
-env -u SHELF_LOCK_PID python3 -I -c 'import sys
+pid=""; indexer=""; child=""
+trap 'kill $pid $indexer $child 2>/dev/null || true' EXIT  # whatever goes wrong below, nothing stays running
+# arguments: a program to start the run through, if any (nohup). Sets pid, indexer and child once the indexer works.
+start_run() {
+  rm -rf "${s:?}/stop/index"
+  env -u SHELF_LOCK_PID "$@" python3 -I -c 'import sys
 sys.path.insert(0, sys.argv[1])
 import index_library
 index_library.HERE = sys.argv[2] + "/stop/tools"
 sys.argv = ["index_library.py", "--packs", sys.argv[2] + "/stop/packs", "--index", sys.argv[2] + "/stop/index", "--host", sys.argv[2] + "/host"]
-index_library.main()' "$root/tools" "$s" >/dev/null &
-pid=$!; indexer=""; child=""
-trap 'kill $pid $indexer $child 2>/dev/null || true' EXIT  # whatever goes wrong below, nothing stays running
-for _ in $(seq 100); do [[ -f "$s/stop/index/Loose_1/pids" ]] && break; sleep 0.1; done
-[[ -f "$s/stop/index/Loose_1/pids" ]] || { kill "$pid" 2>/dev/null || true; fail "the indexer of a run did not start (see $s/logs)"; }
-read -r indexer child < "$s/stop/index/Loose_1/pids"
-[[ -f "$s/stop/packs/.shelf-lock" ]] && alive "$indexer" && alive "$child" || { kill "$pid" "$indexer" "$child" 2>/dev/null || true; fail "a run does not hold the lock while its indexer works"; }
-kill -TERM "$pid"; code=0; wait "$pid" || code=$?
-# the indexer itself is gone the moment the run ends; its child may take a moment to be collected
-left=""; alive "$indexer" && left="the indexer"
-for _ in $(seq 50); do alive "$child" || break; sleep 0.1; done
-alive "$child" && left="$left what the indexer started"
-[[ -z $left ]] || { kill "$indexer" "$child" 2>/dev/null || true; fail "stopped in mid-run: still running: $left"; }
-[[ $code == 143 && ! -e "$s/stop/packs/.shelf-lock" ]] || fail "stopped in mid-run: exit code $code, lock left: $(ls -A "$s/stop/packs")"
-ok "stopped in mid-run: stops its indexer, then gives the lock back"
-# the scan before the indexer found nothing, but the pack was never scanned after unpacking: that is no verdict
-[[ ! -e "$s/stop/index/Loose_1/safety.json" && ! -e "$s/logs/Loose_1.before-unpack" ]] || fail "stopped in mid-run: the scan from before unpacking was left as the pack's verdict"
-ok "stopped in mid-run: the pack is left without a verdict, not with the one from before unpacking"
+index_library.main()' "$root/tools" "$s" >/dev/null 2>&1 &
+  pid=$!; indexer=""; child=""
+  for _ in $(seq 100); do [[ -f "$s/stop/index/Loose_1/pids" ]] && break; sleep 0.1; done
+  [[ -f "$s/stop/index/Loose_1/pids" ]] || { kill "$pid" 2>/dev/null || true; fail "the indexer of a run did not start (see $s/logs)"; }
+  read -r indexer child < "$s/stop/index/Loose_1/pids"
+  [[ -f "$s/stop/packs/.shelf-lock" ]] && alive "$indexer" && alive "$child" || { kill "$pid" "$indexer" "$child" 2>/dev/null || true; fail "a run does not hold the lock while its indexer works"; }
+}
+# arguments: the signal, the exit code a shell gives for it, what to call it
+stopped_by() {
+  start_run
+  kill "-$1" "$pid"; code=0; wait "$pid" || code=$?
+  # the indexer itself is gone the moment the run ends; its child may take a moment to be collected
+  left=""; alive "$indexer" && left="the indexer"
+  for _ in $(seq 50); do alive "$child" || break; sleep 0.1; done
+  alive "$child" && left="$left what the indexer started"
+  [[ -z $left ]] || { kill "$indexer" "$child" 2>/dev/null || true; fail "$3: still running: $left"; }
+  [[ $code == "$2" && ! -e "$s/stop/packs/.shelf-lock" ]] || fail "$3: exit code $code, lock left: $(ls -A "$s/stop/packs")"
+  ok "$3: stops its indexer, then gives the lock back"
+  # the scan before the indexer found nothing, but the pack was never scanned after unpacking: that is no verdict
+  [[ ! -e "$s/stop/index/Loose_1/safety.json" && ! -e "$s/logs/Loose_1.before-unpack" ]] || fail "$3: the scan from before unpacking was left as the pack's verdict"
+  ok "$3: the pack is left without a verdict, not with the one from before unpacking"
+}
+stopped_by TERM 143 "stopped in mid-run"
+stopped_by HUP 129 "its terminal gone in mid-run (a hangup)"
+# started with nohup, a run is meant to go on when its terminal goes: the hangup does not stop it, a stop still does
+if command -v nohup >/dev/null; then
+  start_run nohup
+  kill -HUP "$pid"; sleep 0.5
+  alive "$pid" && alive "$indexer" && [[ -f "$s/stop/packs/.shelf-lock" ]] || { kill "$pid" "$indexer" "$child" 2>/dev/null || true; fail "a run started with nohup was stopped by a hangup"; }
+  kill -TERM "$pid"; code=0; wait "$pid" || code=$?
+  for _ in $(seq 50); do alive "$child" || break; sleep 0.1; done
+  [[ $code == 143 && ! -e "$s/stop/packs/.shelf-lock" ]] && ! alive "$indexer" && ! alive "$child" || { kill "$indexer" "$child" 2>/dev/null || true; fail "a run started with nohup: stopped with exit code $code, something left"; }
+  ok "started with nohup: a hangup does not stop the run, a stop does"
+fi
 trap - EXIT
 
 # an indexer that ends and leaves something running (as Blender would be): the run ends it before it scans the pack
@@ -176,6 +198,7 @@ except SystemExit as e:
 index_library._stop_asked = 0
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 signal.signal(signal.SIGINT, signal.default_int_handler)
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
 print('ok a stop that arrives while an indexer is being started still stops it')
 
 def make(rel, body=''):
