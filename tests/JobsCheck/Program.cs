@@ -2,6 +2,7 @@
 //   JobsCheck <scratch folder> scope|plain      (scope: the tools run in a systemd scope; plain: started directly)
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using AssetShelf;
 
 // takes the library as a tool does and holds it until its input closes; code 3 when it is busy (the tools' contract)
@@ -184,20 +185,25 @@ void Locks()
 
     Check(!File.Exists(file), "the tool let go");
 
-    // stale locks are taken over, with the rules of the Python tool
-    double now = (DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds;
-    foreach (var (what, json, free) in new[]
+    // a lock nobody holds any more is taken over, one whose holder is alive never, with the rules of the Python tool:
+    // here the process says it, however old the lock is; on another computer the holder's renewals do (the file's
+    // time, set back here by "renewed" seconds)
+    double now = (DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds, day = 24 * 3600, stale = LibraryLock.Stale.TotalSeconds;
+    foreach (var (what, json, renewed, free) in new[]
     {
-        ("a holder that is gone", Json(host, (1 << 22) + 12345, now), true),
-        ("a lock older than a day", Json("elsewhere", 1, now - 24 * 3600 - 60), true),
-        ("a broken file", "{broken", true),
-        ("a lock with no pid", """{"host":"elsewhere","since":1}""", true),
-        ("our own pid from an earlier run", Json(host, Environment.ProcessId, now - 60), true),
-        ("another computer, an hour ago", Json("elsewhere", 1, now - 3600), false),
-        ("a live process here", Json(host, 1, now), false),
+        ("a holder that is gone", Json(host, (1 << 22) + 12345, now), 0, true),
+        ("another computer, not renewed for too long", Json("elsewhere", 1, now - stale - 60), stale + 60, true),
+        ("a broken file", "{broken", 0, true),
+        ("a lock with no pid", """{"host":"elsewhere","since":1}""", 0, true),
+        ("our own pid from an earlier run", Json(host, Environment.ProcessId, now - 60), 60, true),
+        ("another computer, taken a day ago and renewed a minute ago", Json("elsewhere", 1, now - day), 60, false),
+        ("another computer, taken a minute ago", Json("elsewhere", 1, now - 60), day, false),
+        ("a live process here", Json(host, 1, now), 0, false),
+        ("a live process here, at work for longer than a day", Json(host, 1, now - day - 3600), day + 3600, false),
     })
     {
         File.WriteAllText(file, json);
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddSeconds(-renewed));
         bool python = Py("print(L.holder(d) is None)").Out == "True";
         if (what.StartsWith("our own", StringComparison.Ordinal))
         {
@@ -220,6 +226,81 @@ void Locks()
     }
 
     File.Delete(file);
+
+    // the holder renews its lock while it works: the app, and a Python tool as the app reads it
+    bool Renewed()
+    {
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-1));
+        for (int i = 0; i < 100 && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > TimeSpan.FromMinutes(1); i++)
+        {
+            Thread.Sleep(50);
+        }
+
+        return DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < TimeSpan.FromMinutes(1);
+    }
+
+    using (LibraryLock.Take(packs, "a long job", TimeSpan.FromMilliseconds(50)))
+    {
+        Check(Renewed() && Renewed(), "the app renews its lock while it holds the library");
+        Check(Py("print(L.holder(d)['what'])", asChild: false).Out == "a long job", "Python reads the renewed lock");
+    }
+
+    using (Process tool = Start("L.RENEW = 0.05\n" + Hold))
+    {
+        Check(tool.StandardOutput.ReadLine() == "held", "the Python tool holds the library");
+        Check(Renewed() && Renewed(), "the Python tool renews its lock while it holds the library");
+        tool.StandardInput.Close();
+        tool.WaitForExit();
+    }
+
+    Check(!File.Exists(file), "the tool let go after renewing");
+
+    // letting go only ever takes one's own lock away: another run that saw the holder as gone holds the library now
+    using (Process tool = Start(Hold))
+    {
+        Check(tool.StandardOutput.ReadLine() == "held", "the Python tool holds the library");
+        File.WriteAllText(file, Json("elsewhere", 1, now));
+        tool.StandardInput.Close();
+        tool.WaitForExit();
+        Check(tool.ExitCode == 0 && File.Exists(file) && Busy(packs) is { Holder.Host: "elsewhere" }, "a Python tool that ends leaves another holder's lock");
+    }
+
+    File.Delete(file);
+    IDisposable mine = LibraryLock.Take(packs, "a job", TimeSpan.FromMilliseconds(50));
+    File.WriteAllText(file, Json("elsewhere", 1, now));
+    File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddMinutes(-30));
+    Thread.Sleep(500);
+    Check(DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > TimeSpan.FromMinutes(20), "the app does not renew another holder's lock");
+    mine.Dispose();
+    Check(File.Exists(file) && Busy(packs) is { Holder.Host: "elsewhere" }, "the app leaves another holder's lock when it lets go");
+    File.Delete(file);
+
+    // taking a leftover over: two runs see the same one, and the second must not take away the lock the first has put
+    // there since. The lock is a pipe here, so that each read gets what this check hands out next: the leftover when
+    // it is judged, the first run's lock from then on.
+    [DllImport("libc", SetLastError = true)]
+    static extern int mkfifo(string path, uint mode);
+    if (!OperatingSystem.IsWindows() && mkfifo(file, 0x180) == 0)  // rw for the owner
+    {
+        string[] reads = [Json(host, (1 << 22) + 12345, now), Json("elsewhere", 1, now), Json("elsewhere", 1, now)];
+        var hands = new Thread(() =>
+        {
+            foreach (string text in reads)
+            {
+                File.WriteAllText(file, text);  // waits until the lock is read
+                Thread.Sleep(300);              // the reader has closed it by then: the next text is a read of its own
+            }
+        }) { IsBackground = true };
+        hands.Start();
+        Task<LibraryBusyException?> second = Task.Run(() => Busy(packs));
+        Check(second.Wait(TimeSpan.FromSeconds(20)) && second.Result is { Holder.Host: "elsewhere" } && File.Exists(file),
+            "a lock put in a leftover's place meanwhile is not taken away");
+        File.Delete(file);
+    }
+    else
+    {
+        Console.WriteLine("no named pipes here: taking over a leftover that changes meanwhile is not checked");
+    }
 }
 
 // ---- Stop: the tool and what it started are gone ----

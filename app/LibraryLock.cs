@@ -12,14 +12,24 @@ public sealed class LibraryBusyException(string message, LibraryLock.Holder? hol
 
 /// <summary>One writer at a time in a library: &lt;packs&gt;/.shelf-lock, the same file with the same rules as
 /// tools/library_lock.py (read that first), so the app and the tools keep out of each other's way. The file is one
-/// JSON object: host, pid, what, since (seconds since 1970). A lock left by a process that is gone (same computer, no
-/// such pid) or older than a day is taken over. The tools the app starts while it holds the lock pass, because the
-/// holder's pid goes down to them in SHELF_LOCK_PID.</summary>
+/// JSON object: host, pid, what, since (seconds since 1970); while it works, the holder sets the file's time to now
+/// every <see cref="Renew"/>. A lock is never taken from a holder that is alive: on the holder's own computer that is
+/// its process (while there is one with that pid the lock holds, however old it is); from another computer the lock
+/// is free only when neither "since" nor the file's time is within the last <see cref="Stale"/>. A file that does
+/// not read as a lock, and stays so for a moment, is a leftover. The tools the app starts while it holds the lock
+/// pass, because the holder's pid goes down to them in SHELF_LOCK_PID. Letting go deletes the file only while it
+/// still names this program.</summary>
 public static class LibraryLock
 {
     public const string Name = ".shelf-lock";
     public const string Env = "SHELF_LOCK_PID";
-    public static readonly TimeSpan Stale = TimeSpan.FromHours(24);
+
+    /// <summary>The time between two renewals by the holder (RENEW in the Python tool).</summary>
+    public static readonly TimeSpan Renew = TimeSpan.FromSeconds(60);
+
+    /// <summary>Another computer's lock that was not renewed for this long is free: sixty renewals missed (STALE in
+    /// the Python tool).</summary>
+    public static readonly TimeSpan Stale = TimeSpan.FromHours(1);
 
     public sealed record Holder(string Host, int Pid, string What, double Since)
     {
@@ -36,25 +46,44 @@ public static class LibraryLock
     /// <summary>Who holds the library now, or null when it is free or the lock is stale.</summary>
     public static Holder? HolderOf(string packs)
     {
-        if (Read(Path.Combine(packs, Name)) is not { } h || DateTime.UtcNow - DateTime.UnixEpoch.AddSeconds(h.Since) > Stale)
-        {
-            return null;
-        }
-
-        return h.Host == Host && !Alive(h.Pid) ? null : h;
+        string path = Path.Combine(packs, Name);
+        return Read(path).Holder is { } h && !IsStale(h, path) ? h : null;
     }
 
-    /// <summary>Takes the library for <paramref name="what"/> until the result is disposed.
+    /// <summary>Whether the lock in the file at <paramref name="path"/> is one nobody holds any more.</summary>
+    private static bool IsStale(Holder h, string path)
+    {
+        if (h.Host == Host)
+        {
+            return !Alive(h.Pid);  // the process itself says it, however long it has been at work
+        }
+
+        double renewed = h.Since;
+        try
+        {
+            // (a file that is gone meanwhile has a time long past: "since" then stands alone)
+            renewed = Math.Max(renewed, (File.GetLastWriteTimeUtc(path) - DateTime.UnixEpoch).TotalSeconds);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return (DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds - renewed > Stale.TotalSeconds;
+    }
+
+    /// <summary>Takes the library for <paramref name="what"/> until the result is disposed, and renews the lock
+    /// every <paramref name="renew"/> until then (<see cref="Renew"/> when not given; the checks give less).
     /// Throws <see cref="LibraryBusyException"/> when someone else holds it, and an IOException when the packs folder
     /// cannot be written.</summary>
-    public static IDisposable Take(string packs, string what)
+    public static IDisposable Take(string packs, string what, TimeSpan? renew = null)
     {
         string path = Path.Combine(packs, Name), host = Host;
         string me = Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
-        Holder? h = HolderOf(packs);
+        var (read, text) = Read(path);
+        Holder? h = read is not null && !IsStale(read, path) ? read : null;
         if (h is not null && h.Host == host && h.Pid.ToString(CultureInfo.InvariantCulture) == Environment.GetEnvironmentVariable(Env))
         {
-            return new Held(null, host);  // started by the holder (or holding it already): its lock covers this
+            return new Held(null, renew ?? Renew);  // started by the holder (or holding it already): its lock covers this
         }
 
         // a lock with this very process's pid, which holds none: left by an earlier run whose pid came round again,
@@ -64,7 +93,18 @@ public static class LibraryLock
             throw new LibraryBusyException($"the library is in use: {h}", h);
         }
 
-        File.Delete(path);  // free or stale
+        if (text is not null)
+        {
+            // a leftover. Only the very file that was judged is taken away: a run that got there first has put its
+            // own lock in that place by now, and that one is not a leftover
+            if (Raw(path) != text)
+            {
+                throw new LibraryBusyException("the library was taken by another run just now", HolderOf(packs));
+            }
+
+            File.Delete(path);
+        }
+
         FileStream f;
         try
         {
@@ -86,13 +126,80 @@ public static class LibraryLock
             w.WriteEndObject();
         }
 
+        if (!Mine(Raw(path)))
+        {
+            // between making the file and writing it, it was empty: another run may have taken it for a leftover
+            throw new LibraryBusyException("the library was taken by another run just now", HolderOf(packs));
+        }
+
         Environment.SetEnvironmentVariable(Env, me);  // the tools started from here inherit it
-        return new Held(path, host);
+        return new Held(path, renew ?? Renew);
     }
 
-    private sealed class Held(string? path, string host) : IDisposable
+    private sealed class Held : IDisposable
     {
-        private string? _path = path;
+        private readonly TimeSpan _every;
+        private readonly Timer? _renewing;
+        private string? _path;
+        private bool _said;
+
+        public Held(string? path, TimeSpan every)
+        {
+            _path = path;
+            _every = every;
+            if (path is not null)
+            {
+                // started only once the field is set: a first round that comes early must find it to ask for the next
+                _renewing = new Timer(_ => RenewOnce(path), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                _renewing.Change(every, Timeout.InfiniteTimeSpan);
+            }
+        }
+
+        /// <summary>The holder's side of "still there". Only ever its own lock: one that was taken over meanwhile
+        /// (this computer slept, or could not reach the folder, for longer than <see cref="Stale"/>) is not
+        /// touched, and is said once.</summary>
+        private void RenewOnce(string path)
+        {
+            bool again = true;
+            try
+            {
+                // no file, or one that cannot be read just now (a share that dropped out): the next round asks again
+                if (Raw(path) is { Length: > 0 } text)
+                {
+                    if (Mine(text))
+                    {
+                        File.SetLastWriteTimeUtc(path, DateTime.UtcNow);  // this computer's clock, like "since"
+                    }
+                    else
+                    {
+                        again = false;
+                        Log.Write("library", $"the lock {path} is no longer this program's: it was not renewed for too long and another run took the library");
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // the next round tries again; where it never works, other computers see no renewals. (Not said when the
+                // lock was let go while this round ran: its file is gone then.)
+                if (!_said && Volatile.Read(ref _path) is not null)
+                {
+                    Log.Write("library", $"the lock {path} could not be renewed ({e.Message}): if this goes on for {Stale.TotalMinutes:0} minutes, a run on another computer will take the library");
+                }
+
+                _said = true;
+            }
+
+            try
+            {
+                if (again)
+                {
+                    _renewing?.Change(_every, Timeout.InfiniteTimeSpan);  // one at a time, however long a round takes
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
 
         public void Dispose()
         {
@@ -101,11 +208,13 @@ public static class LibraryLock
                 return;
             }
 
+            // a renewal that is running right now does no harm: all it does is set the time of a lock that is its own
+            _renewing?.Dispose();
             Environment.SetEnvironmentVariable(Env, null);
             try
             {
-                // only our own: after a day another run may have taken a lock it saw as stale
-                if (Read(p) is { } h && h.Host == host && h.Pid == Environment.ProcessId)
+                // only our own: another run may hold the library by now (see RenewOnce)
+                if (Mine(Raw(p)))
                 {
                     File.Delete(p);
                 }
@@ -117,21 +226,58 @@ public static class LibraryLock
         }
     }
 
-    /// <summary>The lock file as written, stale or not; null when there is none or it cannot be read as one.</summary>
-    private static Holder? Read(string path)
+    /// <summary>What the lock file holds: null when there is none, "" when it cannot be read.</summary>
+    private static string? Raw(string path)
     {
         try
         {
-            using JsonDocument d = JsonDocument.Parse(File.ReadAllBytes(path));
+            return File.ReadAllText(path);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return "";
+        }
+    }
+
+    /// <summary>The lock that <paramref name="text"/> spells, or null when it is not one.</summary>
+    private static Holder? Parse(string text)
+    {
+        try
+        {
+            using JsonDocument d = JsonDocument.Parse(text);
             JsonElement r = d.RootElement;
             return new Holder(Text(r, "host"), checked((int)Number(r.GetProperty("pid"))), Text(r, "what"), Number(r.GetProperty("since")));
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or FormatException
-            or InvalidOperationException or OverflowException)
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or FormatException or InvalidOperationException or OverflowException)
         {
             return null;
         }
     }
+
+    /// <summary>The lock in the file, stale or not, and the file's text: (null, null) when there is no file, (null,
+    /// text) for a file that does not read as a lock. A lock that is being taken right now is an empty file for a
+    /// moment, so a file is only given up as a leftover when it still does not read after a second.</summary>
+    private static (Holder? Holder, string? Text) Read(string path)
+    {
+        for (int tries = 0; ; tries++)
+        {
+            string? text = Raw(path);
+            Holder? h = text is { Length: > 0 } ? Parse(text) : null;
+            if (h is not null || text is null || tries == 5)
+            {
+                return (h, text);
+            }
+
+            Thread.Sleep(200);
+        }
+    }
+
+    private static bool Mine(string? text) =>
+        text is { Length: > 0 } && Parse(text) is { } h && h.Host == Host && h.Pid == Environment.ProcessId;
 
     private static string Text(JsonElement r, string key) =>
         r.TryGetProperty(key, out JsonElement v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
