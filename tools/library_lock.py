@@ -33,14 +33,36 @@ def holder(packs):
         return None
     if time.time() - since > STALE:
         return None
-    if h.get('host') == socket.gethostname():
+    if h.get('host') == socket.gethostname() and not _alive(pid):
+        return None
+    return h
+
+
+def _alive(pid):
+    """Whether that process is still there. When it cannot be told the answer is yes: a lock is only taken over from
+    a process that is surely gone."""
+    if os.name != 'nt':
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            return None
+            return False
         except PermissionError:
             pass
-    return h
+        return True
+    # Windows: os.kill(pid, 0) asks nothing there (0 is CTRL_C_EVENT, any other number ends the process)
+    import ctypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = k.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no process has that number
+    code = ctypes.c_uint32()
+    told = k.GetExitCodeProcess(handle, ctypes.byref(code))
+    k.CloseHandle(handle)
+    return not told or code.value == 259  # STILL_ACTIVE; an ended process stays around while a handle to it is open
 
 
 @contextlib.contextmanager
