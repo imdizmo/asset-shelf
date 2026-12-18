@@ -6,6 +6,8 @@ has them.
     {"<pack folder>": {"title": "...", "listing": "<Fab listing id, when it has one>",
                        "game": <itch.io game id, when it has one>, "removed": "2026-12-18"}}
 
+A pack that is added again by hand (a free pack picked in the app) comes off the list when it has arrived: allow().
+
     removed.py --self-check        the list's own check (also what running it with nothing does)
 """
 import json
@@ -34,6 +36,22 @@ def without_removed(plan, packs, log=print):
     return dict(plan, new=keep)
 
 
+def allow(packs, folder, game=None):
+    """Takes a pack off the list, as "Allow again" in the app's Removed packs window does: the pack was added again
+    by hand, and the indexer leaves alone every folder that is still listed. With game (an itch.io game id) the
+    game's entry under an earlier folder name goes too. The list is written whole or not at all, and only when the
+    pack was on it. Returns whether it was."""
+    gone = removed(packs)
+    keep = {k: v for k, v in gone.items() if k != folder and (game is None or str(v.get('game')) != str(game))}
+    if len(keep) == len(gone):
+        return False
+    p = os.path.join(packs, 'removed.json')
+    with open(p + '.part', 'w', encoding='utf-8') as f:
+        json.dump(keep, f, indent=2)
+    os.replace(p + '.part', p)
+    return True
+
+
 def _check():
     import tempfile
     with tempfile.TemporaryDirectory() as d:
@@ -49,12 +67,23 @@ def _check():
                   open(os.path.join(d, 'removed.json'), 'w'))
         out = without_removed(plan, d, log=lambda *_: None)
         assert [r['slug'] for r in out['new']] == ['itch_kept_9', 'D_4'] and out['updated'] == plan['updated'], out
+        # a pack that was added again comes off the list, alone or with the game's entry under an older name; the
+        # other entries stay as they were, and a pack that was not listed leaves the file untouched
+        listed = lambda: json.load(open(os.path.join(d, 'removed.json')))
+        stamp = os.stat(os.path.join(d, 'removed.json')).st_mtime_ns
+        assert not allow(d, 'D_4') and not allow(d, 'itch_kept_9', 9) and os.stat(os.path.join(d, 'removed.json')).st_mtime_ns == stamp
+        assert allow(d, 'E_5') and sorted(listed()) == ['itch_old_name_7', 'itch_older_8'] and listed()['itch_older_8'] == {'title': 'H', 'game': '8'}
+        assert allow(d, 'itch_old_name_7') and sorted(listed()) == ['itch_older_8']
+        assert allow(d, 'itch_new_name_8', 8) and listed() == {} and os.listdir(d) == ['removed.json'], os.listdir(d)
+        assert without_removed(plan, d) == plan  # and the sync offers them as new again
         open(os.path.join(d, 'removed.json'), 'w').write('{broken')
-        try:
-            without_removed(plan, d)
-            raise AssertionError('a broken list must stop the sync')
-        except ValueError:
-            pass
+        for reads in (lambda: without_removed(plan, d), lambda: allow(d, 'A_1')):
+            try:
+                reads()
+                raise AssertionError('a broken list must stop the sync')
+            except ValueError:
+                pass
+        assert open(os.path.join(d, 'removed.json')).read() == '{broken'  # and is never written over
     print('removed.py: ok')
 
 
