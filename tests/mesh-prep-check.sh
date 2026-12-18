@@ -28,8 +28,9 @@ tex = mat.node_tree.nodes.new('ShaderNodeTexImage'); tex.image = img
 c.data.materials.append(mat)
 bpy.ops.wm.save_as_mainfile(filepath=out.replace('.glb', '.blend'))
 PY
-# under a memory cap where systemd can give one
-cap=(); command -v systemd-run >/dev/null && cap=(systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0)
+# under a memory cap where systemd can give one: asked, not assumed, since systemd-run is also there in a shell that
+# has no user session to run a scope in (over ssh, in a container, from cron)
+cap=(); command -v systemd-run >/dev/null && systemd-run --user --scope -q true 2>/dev/null && cap=(systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0)
 b() { ${cap[@]+"${cap[@]}"} blender -b --factory-startup --disable-autoexec "$@"; }
 no() { echo "FAIL: the check on line ${BASH_LINENO[0]} of ${0##*/} did not hold"; exit 1; }  # "x && ok" alone would carry on: set -e looks away inside an && list
 b -P "$s/make.py" -- "$s/asset/broken.glb" >/dev/null 2>&1
