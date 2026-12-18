@@ -1,5 +1,6 @@
-# Builds Asset Shelf for Linux (tar.gz and AppImage) and Windows. A pushed tag v* publishes a GitHub release with them; running it
-# by hand (Actions > Release > Run workflow) only builds them and keeps them as workflow artifacts.
+# Builds Asset Shelf for Linux (tar.gz and AppImage) and Windows. A pushed tag v* publishes a GitHub release with them
+# and their checksums (SHA256SUMS); running it by hand (Actions > Release > Run workflow) only builds them and keeps
+# them as workflow artifacts.
 name: Release
 
 on:
@@ -72,6 +73,14 @@ jobs:
         with:
           name: notes
           path: notes
+      - name: Checksums
+        # SHA256SUMS lists every file of the release, so a download can be checked against it:
+        # sha256sum -c --ignore-missing SHA256SUMS
+        run: |
+          cd dist
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}

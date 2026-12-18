@@ -42,9 +42,11 @@ python3 -m venv tools/.venv && tools/.venv/bin/pip install -r tools/requirements
 dotnet run --project app -c Release
 ```
 
-There are no automated tests yet. Check a change by running the app on a small library of your own and doing what
-you changed; for the exporter, export a few assets with `ShelfIndex export --job <job.json>` (the job format is at
-the top of `tools/ShelfIndex/Export.cs`) and open the result in Blender. Say in the pull request what you tried.
+`tests/run-all.sh` runs the checks in `tests/` and the Python tools' own (a check says "skipped" when a program it
+needs, such as Blender, is missing); they also run on every push and pull request. They cover only part of the app,
+so also check a change by running the app on a small library of your own and doing what you changed; for the
+exporter, export a few assets with `ShelfIndex export --job <job.json>` (the job format is at the top of
+`tools/ShelfIndex/Export.cs`) and open the result in Blender. Say in the pull request what you tried.
 
 The app needs a library to show: a folder with `packs/` and `index/` (the layout is in the README). Point `Packs` and
 `Index` in the settings at it and index your own packs with `tools/index_library.py`. CUE4Parse is built from
@@ -56,7 +58,7 @@ fork.
 1. Fork the repository and make a branch from `main`. Name it for what it does, for example
    `fix/drawer-resize` or `feat/pack-filter`.
 2. Keep one pull request to one change. A fix and an unrelated tidy-up are two pull requests.
-3. When you change behaviour, say in the pull request how you checked it (there is no test project yet).
+3. When you change behaviour, say in the pull request how you checked it (the checks in `tests/` cover only a part).
 4. Update the documentation and the README when what the user sees changes.
 5. Make sure the build has no new warnings.
 6. In the pull request, say what changed and how you checked it. For anything visible, add a before and after

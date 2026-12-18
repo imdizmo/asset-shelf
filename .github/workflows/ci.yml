@@ -1,0 +1,62 @@
+# Builds the programs and runs the checks on every push and pull request. Linux: everything, then tests/run-all.sh
+# (each check there says "skipped" when a program it needs, such as Blender, is not on the runner) and the team
+# server's own checks. Windows: the app, the command line and the Python tools' own checks, so that Windows is at
+# least built and exercised.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true  # third_party/CUE4Parse (our fork; not its own submodules), which ShelfIndex is built from
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build
+        run: |
+          for p in app cli/Shelf server/ShelfServer addons/ShelfMeaning tools/ShelfIndex; do
+            dotnet build "$p" -c Release
+          done
+      - name: The sync tools' packages install at their pinned versions
+        # into tools/.venv, where the tools are run from in a checkout; run-all.sh then uses that Python
+        run: python3 -m venv tools/.venv && tools/.venv/bin/python -m pip install -q -r tools/requirements.txt
+      - name: Checks
+        run: tests/run-all.sh
+      - name: The team server's checks
+        # its own two scripts, beside its code: the routes on loopback, then a real git-lfs against it
+        run: |
+          server/test.sh
+          server/test-lfs.sh
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep the line endings of the repository
+        # Git for Windows would check the scripts out with CRLF, which bash cannot run
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the app and the command line
+        run: |
+          dotnet build app -c Release
+          dotnet build cli/Shelf -c Release
+      - name: The sync tools' packages install at their pinned versions
+        run: python -m venv tools/.venv && tools/.venv/Scripts/python -m pip install -q -r tools/requirements.txt
+      - name: Python checks
+        run: bash tests/run-all.sh py
