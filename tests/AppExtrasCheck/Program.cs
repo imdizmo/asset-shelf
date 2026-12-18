@@ -262,6 +262,12 @@ async Task Engines()
     }
 
     ProcessStartInfo psi = Run.Capped("3G", false, godot, "--headless", "--import", "--path", project);
+    // Godot keeps editor settings and a data folder per project in the user's own folders: for this run they are in the scratch folder
+    foreach (string home in new[] { "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA" })
+    {
+        psi.Environment[home] = Dir("godot-home");
+    }
+
     psi.RedirectStandardOutput = true;
     psi.RedirectStandardError = true;
     using Process p = Process.Start(psi)!;
