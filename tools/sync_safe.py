@@ -2,6 +2,8 @@
 """What the sync tools (fab_sync.py, kitbash_sync.py) share so that a download cannot hurt the library:
 
     swap_in(new, live)        the new copy of a pack takes the old one's place, and the old one is only deleted after
+    unchecked(index, pack)    a pack whose files were replaced loses the safety verdict of the files it held before
+                              (itch_sync.py uses this one too)
     write_json(path, obj)     a file is written whole or not at all (a .part file, then a rename)
     urlopen(request)          urllib's, except that a redirect to another host does not get the sign-in headers
     need_space([(folder, bytes), ...], what)     refuses a download that does not fit, with room to spare
@@ -170,10 +172,28 @@ def recover(live, aside=None):
             os.rename(aside, live)
 
 
-def swap_in(fresh, live, aside=None, log=print):
+def unchecked(index, pack):
+    """Takes away what the safety scan said about the pack folder pack (<index>/<pack>/safety.json): its files were
+    just replaced, and a verdict on the old ones says nothing about the new. Until a scan has seen them (an index
+    run, Check this pack) the pack reads as not checked, in the app and to shelf pull. The app does the same for the
+    syncs it runs; done here, it also holds for a sync run by hand with no index run behind it. Without an index
+    folder there is nothing to do. A verdict that is there and cannot be deleted fails the download: the pack must
+    not go on as up to date under it."""
+    if not index:
+        return
+    try:
+        os.remove(os.path.join(index, pack, 'safety.json'))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise RuntimeError(f'the new files are in, but the safety verdict of the earlier ones could not be taken away ({e}): scan the pack again before you use it')
+
+
+def swap_in(fresh, live, aside=None, log=print, then=None):
     """fresh (complete and checked) becomes live. The old live folder is moved aside first, fresh is moved in, and
     only then is the old one deleted, so whichever step fails there is a whole pack at live: the old one when the
-    new one could not be moved in, the new one when the old one could not be deleted."""
+    new one could not be moved in, the new one when the old one could not be deleted. then() runs as soon as the new
+    copy is in, before the old one is deleted (which can take long): what has to follow the new files at once."""
     aside = aside or live + ASIDE
     recover(live, aside)
     had = os.path.lexists(live)
@@ -188,6 +208,8 @@ def swap_in(fresh, live, aside=None, log=print):
             except OSError as e:  # recover() does it at the next download of this pack
                 log(f'  the old copy could not be put back ({e}); it is kept as {aside}')
         raise
+    if then:
+        then()
     if had:
         try:
             shutil.rmtree(aside)
@@ -406,6 +428,46 @@ def _check():
         make(fresh, 'three')
         swap_in(fresh, live, log=quiet)  # the leftover goes first
         assert now() == 'three' and sorted(os.listdir(d)) == ['pack.json', 'unreal']
+
+        # what has to follow the new files runs when they are in and the old ones are still to be deleted, and not
+        # when the swap failed; a replaced pack's safety verdict goes that way, and no other pack's
+        seen = []
+        for step in ('aside', 'in', 'back'):
+            make(fresh, 'four')
+            with failing(step):
+                try:
+                    swap_in(fresh, live, log=quiet, then=lambda: seen.append(step))
+                    raise AssertionError(f'{step}: must fail')
+                except OSError:
+                    pass
+            recover(live)
+            shutil.rmtree(fresh)
+        assert seen == [] and now() == 'three'
+        index = os.path.join(d, 'index')
+        verdicts = [os.path.join(index, n, 'safety.json') for n in ('a_pack', 'another')]
+        for v in verdicts:
+            os.makedirs(os.path.dirname(v))
+            open(v, 'w').write('{"level": "ok", "complete": true, "findings": []}')
+        make(fresh, 'four')
+        swap_in(fresh, live, log=quiet, then=lambda: (seen.append((now(), os.path.isdir(live + ASIDE))), unchecked(index, 'a_pack')))
+        assert seen == [('four', True)] and [os.path.exists(v) for v in verdicts] == [False, True], seen
+        unchecked(index, 'a_pack')    # none there: nothing to do
+        unchecked(index, 'never_indexed')
+        unchecked(None, 'another')    # no index folder given
+        assert os.path.exists(verdicts[1]) and sorted(os.listdir(index)) == ['a_pack', 'another']
+        os.remove(verdicts[1])
+        os.mkdir(verdicts[1])         # (a stand-in for a verdict that cannot be deleted)
+        try:
+            unchecked(index, 'another')
+            raise AssertionError('a verdict that cannot be taken away must fail the download')
+        except RuntimeError as e:
+            assert 'could not be taken away' in str(e)
+        make(fresh, 'five')
+        with failing('delete'):
+            swap_in(fresh, live, log=quiet, then=lambda: seen.append(now()))  # the old copy stays for now: still told
+        assert seen[-1] == 'five'
+        recover(live)  # (clears away the old copy the made-up failure left)
+        assert not os.path.exists(live + ASIDE)
 
         # room on the disk
         with patched(sys.modules[__name__], free=lambda folder: SPACE_MARGIN + 100):

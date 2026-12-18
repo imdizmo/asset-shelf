@@ -31,6 +31,7 @@ import contextlib, gzip, html, json, os, re, shutil, subprocess, sys, tarfile, t
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
 from library_lock import Busy, held
 from removed import allow, listed, removed, without_removed
+from sync_safe import unchecked
 
 UA = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0'}
 RANK = ['fbx', 'blender', 'gltf', 'obj', 'other']
@@ -665,9 +666,10 @@ def mend(live):
             os.rename(old, live)
 
 
-def swap_in(new, live, move=os.rename):
+def swap_in(new, live, move=os.rename, then=None):
     """The finished folder new takes live's place the way a careful installer does it: the copy in use is moved aside,
-    the new one moved in, and only then the old one deleted; if the new one cannot be moved in, the old one goes back."""
+    the new one moved in, and only then the old one deleted; if the new one cannot be moved in, the old one goes back.
+    then() runs as soon as the new copy is in, before the old one is deleted."""
     mend(live)
     old, had = live + '.old', os.path.lexists(live)
     if had:
@@ -678,6 +680,8 @@ def swap_in(new, live, move=os.rename):
         if had:
             os.rename(old, live)
         raise
+    if then:
+        then()
     if had:
         shutil.rmtree(old, ignore_errors=True)
 
@@ -687,6 +691,9 @@ def has_files(folder):
 
 
 def download(g, packs, index):
+    """The game's uploads that are new or changed, each checked before it takes its place. With the first file that
+    is replaced, the pack loses what the safety scan said of the files it held before (sync_safe.unchecked): a sync
+    with no index run behind it would leave it "checked" on files it no longer holds."""
     keep = wanted(g['uploads'])
     raw = os.path.join(packs, g['slug'], 'raw')
     rec = known(packs, g, keep) or {'game': g['game']['id'], 'files': {}}
@@ -705,7 +712,7 @@ def download(g, packs, index):
                 # the copy on disk stays as it is until the new one is unpacked whole beside it
                 if not from_unitypackage(pkg, part) and os.path.isdir(live) and has_files(live):
                     raise RuntimeError(f"{u['filename']}: no models or textures in the new package, the copy on disk stays")
-                swap_in(part, live)
+                swap_in(part, live, then=lambda: unchecked(index, g['slug']))
             finally:
                 shutil.rmtree(part, ignore_errors=True)
                 with contextlib.suppress(OSError):
@@ -713,6 +720,7 @@ def download(g, packs, index):
         else:
             dest = os.path.join(raw, f, name[u['id']])
             fetch(g, u, dest)
+            unchecked(index, g['slug'])
             # The old unpacked copy goes: the indexer unpacks the new archive, and only where no folder is. With it
             # goes what an earlier version kept of this upload under another name (see present), the file and its
             # unpacked copy, unless that name is another upload's now: left there, the pack would show both builds.
@@ -1114,8 +1122,14 @@ def _check():
             open(os.path.join(live, 'Assets', 'old.fbx'), 'wb').write(b'old mesh')
             json.dump({'game': 5, 'files': {'50': {'md5': 'before', 'filename': 'trees.unitypackage', 'format': 'unity'}}}, open(os.path.join(pk, 'itch.json'), 'w'))
 
+            # (the pack was scanned: its verdict stands while it holds the files that were scanned)
+            verdict = os.path.join(index, 'itch_Maker_Trees_5', 'safety.json')
+            os.makedirs(os.path.dirname(verdict), exist_ok=True)
+            open(verdict, 'w').write('{"level": "ok", "complete": true, "findings": []}')
+
             def untouched(why):
                 assert tree(os.path.join(pk, 'raw')) == ['unity/Assets/old.fbx'], (why, tree(pk))
+                assert os.path.exists(verdict), why
                 assert json.load(open(os.path.join(pk, 'itch.json')))['files']['50']['md5'] == 'before', why
                 assert not os.path.exists(STAGE) or os.listdir(STAGE) == [], why
             trees = lambda data: game(5, 'Trees', upload(50, 'trees.unitypackage', data))
@@ -1156,6 +1170,7 @@ def _check():
             os.rename(live, live + '.old')  # as left by a run that died between the two moves
             download(trees(good), packs, index)
             assert tree(os.path.join(pk, 'raw')) == ['unity/Assets/M/bark.png', 'unity/Assets/M/tree.fbx', 'unity/materials.unity.json'], tree(pk)
+            assert not os.path.exists(verdict)  # the new copy is in: what was said of the old one is gone
             assert json.load(open(os.path.join(pk, 'itch.json')))['files']['50']['md5'] == hashlib.md5(good).hexdigest() and os.listdir(STAGE) == []
             os.makedirs(live + '.old')  # as left by a run that died after them
             mend(live)
@@ -1173,8 +1188,23 @@ def _check():
             assert open(out['changed']).read() == 'itch_Maker_Fine_1\n' and tree(os.path.join(packs, 'itch_Maker_Fine_1')) == ['itch.json', 'raw/fbx/fine_fbx.zip']
             assert not os.path.exists(os.path.join(packs, '.shelf-lock')) and not [f for _, _, fs in os.walk(tmp) for f in fs if f.endswith('.part')]
             served[20] = b'x'
+            # (both were scanned since) a pack that is up to date keeps its verdict; so does one whose new file does
+            # not arrive; one whose file was replaced loses it, with no index run needed for that
+            verdicts = {n: os.path.join(index, n, 'safety.json') for n in ('itch_Maker_Fine_1', 'itch_Maker_Broken_2')}
+            for v in verdicts.values():
+                os.makedirs(os.path.dirname(v), exist_ok=True)
+                open(v, 'w').write('{"level": "ok", "complete": true, "findings": []}')
             main(run + ['--download'])
             assert json.load(open(out['failed'])) == [] and open(out['changed']).read() == 'itch_Maker_Broken_2\n'
+            assert os.path.exists(verdicts['itch_Maker_Fine_1']) and not os.path.exists(verdicts['itch_Maker_Broken_2'])
+            lib[0] = game(1, 'Fine', upload(10, 'fine_fbx.zip', b'finer'))
+            served[10] = 22
+            main(run + ['--download'])
+            assert [r['slug'] for r in json.load(open(out['failed']))] == ['itch_Maker_Fine_1'] and os.path.exists(verdicts['itch_Maker_Fine_1'])
+            lib[0] = game(1, 'Fine', upload(10, 'fine_fbx.zip', b'finer'))
+            main(run + ['--download'])
+            assert open(out['changed']).read() == 'itch_Maker_Fine_1\n' and not os.path.exists(verdicts['itch_Maker_Fine_1'])
+            assert open(os.path.join(packs, 'itch_Maker_Fine_1', 'raw', 'fbx', 'fine_fbx.zip'), 'rb').read() == b'finer'
 
             # Free games that were removed from the library and are picked again by hand (--free), in a library of
             # their own: each is downloaded and comes off the removed list, also one that was removed under an earlier

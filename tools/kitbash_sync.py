@@ -32,7 +32,7 @@ import urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
 import sync_safe
 from removed import without_removed
-from sync_safe import ASIDE, Budget, Refused, copy_capped, download_each, gb, need_space, recover, swap_in, write_json
+from sync_safe import ASIDE, Budget, Refused, copy_capped, download_each, gb, need_space, recover, swap_in, unchecked, write_json
 
 HOST = 'https://cargo-app.kitbash3d.com'
 PAGE = HOST + '/settings/kits'
@@ -336,7 +336,8 @@ def download(k, actions, packs, index, dcc, resolution):
                             raise RuntimeError(f"{f['name']}: the zip is damaged")
                 shutil.move(os.path.join(stage, f['name']), os.path.join(new, f['name']))
             os.makedirs(os.path.dirname(live), exist_ok=True)
-        swap_in(new, live, old, log)
+        # with the new files in, what the safety scan said of the old ones goes at once
+        swap_in(new, live, old, log, then=lambda: unchecked(index, k['slug']))
     except BaseException:
         shutil.rmtree(new, ignore_errors=True)
         with contextlib.suppress(OSError):
@@ -473,10 +474,17 @@ def _check():
                     sorted(os.path.join(r, n)[len(pack) + 1:] for r, _, fs in os.walk(pack) for n in fs))
         whole = ['kitbash.json', 'unreal/Content/Kit/a.uasset']
 
+        verdict = os.path.join(index, 'kitbash_alpha', 'safety.json')
+
+        def scanned():
+            open(verdict, 'w').write('{"level": "ok", "complete": true, "findings": []}')
+
         def refused(word, old=('v1', 'one', whole)):
             failed, changed = run()
             assert len(failed) == 1 and failed[0]['title'] == 'Alpha' and failed[0]['slug'] == 'kitbash_alpha' and word in failed[0]['error'], (word, failed)
             assert changed == [] and state() == old, (word, state())
+            # the safety verdict stands while the kit holds the files that were scanned, and is gone once it does not
+            assert os.path.exists(verdict) == (old[1] != 'two'), (word, old)
 
         def made_up_links(k, actions, dcc, resolution):
             return [fbx] if 'FBX' in dcc else [u for u in (url, second) if u in site_files]
@@ -494,6 +502,7 @@ def _check():
             assert failed == [] and changed == ['kitbash_alpha'] and state() == ('v1', 'one', whole), (failed, state())
             assert json.load(open(os.path.join(index, 'kitbash_alpha', 'pack.json')))['seller'] == 'KitBash3D'
             assert run() == ([], [])  # up to date: nothing to do, and an empty report
+            scanned()  # (the kit was indexed and scanned since)
 
             # an update, refused: more than a kit may download (stated by Amazon, or only seen while it comes)
             all_kits[0] = kit('alpha', 'v2')
@@ -537,11 +546,14 @@ def _check():
             # run takes the update again
             with failing_write('kitbash.json'):
                 refused('writing kitbash.json', ('v1', 'two', whole))
+            scanned()
             # the old copy cannot be deleted: the new one is in, which is not a failure; the next run deletes it
             with failing('delete'):
                 failed, changed = run()
             assert failed == [] and changed == ['kitbash_alpha'] and state() == ('v2', 'two', sorted(whole + ['unreal.swap-old/Content/Kit/a.uasset'])), state()
-            assert run() == ([], []) and state() == ('v2', 'two', whole)
+            assert not os.path.exists(verdict)
+            scanned()  # ... and a run that brings nothing leaves a verdict alone
+            assert run() == ([], []) and state() == ('v2', 'two', whole) and os.path.exists(verdict)
 
             # kept as zips (any other --dcc): the same swap, and a damaged zip does not take a good one's place
             all_kits[:] = [kit('beta', 'v1')]

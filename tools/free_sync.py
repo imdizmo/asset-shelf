@@ -19,6 +19,7 @@ import datetime, hashlib, json, os, re, shutil, sys, time, urllib.parse, urllib.
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
 from removed import allow, removed
+from sync_safe import unchecked
 
 UA = {'User-Agent': 'AssetShelf (+https://github.com/imdizmo/asset-shelf)'}
 MAX_FILE = 2 << 30   # bytes: one downloaded file, streamed to disk
@@ -196,6 +197,7 @@ def download(source, row, packs, index, res):
         if not os.path.realpath(dest).startswith(root + os.sep):
             raise ValueError(f'{rel}: outside the pack')
         n = fetch(url, dest, md5, size)
+        unchecked(index, s)  # a file of the pack is new: what the safety scan said of the earlier ones goes with it
         got[rel] = md5 or n
     write_json(os.path.join(packs, s, 'free.json'), {'source': source, 'id': row['id'], 'version': row['version'], 'res': res, 'files': got})
     out = os.path.join(index, s)
@@ -396,6 +398,15 @@ def _check():
         with open(os.path.join(index, 'polyhaven_pebbles_a', 'index.json')) as f:
             assets = json.load(f)['assets']
         assert [(a['class'], a['tags']) for a in assets] == [('Material', {'Maps': '3'})], assets
+        # Picked once more, with no index run behind it this time: its files were fetched again, so what the index
+        # run's scan said of the earlier ones is gone. The asset that does not arrive keeps the verdict it had.
+        verdict, kept = (os.path.join(index, n, 'safety.json') for n in ('polyhaven_pebbles_a', 'polyhaven_moss_b'))
+        os.makedirs(os.path.dirname(kept), exist_ok=True)
+        with open(kept, 'w') as f:
+            f.write('{"level": "ok", "complete": true, "findings": []}')
+        assert os.path.exists(verdict)
+        said = run_download()
+        assert 'SYNC DONE 1 downloaded, 1 failed' in said and not os.path.exists(verdict) and os.path.exists(kept), said
         # a removed list that cannot be read stops the run before the source is asked anything
         with open(os.path.join(packs, 'removed.json'), 'w') as f:
             f.write('{broken')

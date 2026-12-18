@@ -32,7 +32,7 @@ import urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
 import sync_safe
 from removed import without_removed
-from sync_safe import download_each, need_space, recover, swap_in, write_json, write_whole
+from sync_safe import download_each, need_space, recover, swap_in, unchecked, write_json, write_whole
 
 CLIENT_ID = '34a02cf8f4414e29b15921876da36f9a'      # launcherAppClient2: the public launcher client legendary uses
 CLIENT_SECRET = 'daafbccc737745039dffe53d94fc76cf'
@@ -212,9 +212,10 @@ def http_get(url):
     return _http.s.get(url, timeout=60)
 
 
-def download(item, packs, token, stage_root):
+def download(item, packs, token, stage_root, index=None):
     """Fetch one artifact: manifest from Fab, chunks to a local staging folder, files assembled and SHA1-checked into
-    <packs>/<slug>/unreal.new, then swapped in (install). The pack's pack.json and unreal.manifest are written last."""
+    <packs>/<slug>/unreal.new, then swapped in (install). The pack's pack.json and unreal.manifest are written last.
+    With index (the index folder), the pack loses the safety verdict of the files it held before as they go."""
     from legendary.models.chunk import Chunk
     from legendary.models.manifest import Manifest
     info = fab_post(f"https://www.fab.com/e/artifacts/{item['artifact']}/manifest", token,
@@ -309,16 +310,18 @@ def download(item, packs, token, stage_root):
             drop(p.guid_num for p in fm.chunk_parts)
             raise RuntimeError(f'{fm.filename} failed its SHA1 check')
     install(root, fresh, raw, {'listing': item['listing'], 'title': item['title'], 'app': item['artifact'], 'build': m.meta.build_version,
-                               'bytes': size, 'files': len(m.file_manifest_list.elements)})
+                               'bytes': size, 'files': len(m.file_manifest_list.elements)}, index)
     shutil.rmtree(cdir, ignore_errors=True)  # the pack is in: chunks that stay behind do not make it a failed one
     log(f"  {item['title']}: done in {time.time() - t0:.0f}s")
 
 
-def install(root, fresh, raw, pack):
+def install(root, fresh, raw, pack, index=None):
     """The new copy, complete and checked, becomes the pack: the old unreal folder is moved aside, the new one moved
     in, and only then the old one deleted, so a failure on the way leaves a whole pack. Then the manifest it came
-    from and pack.json, each written whole; pack.json last, so a pack whose pack.json names a build has that build."""
-    swap_in(fresh, os.path.join(root, 'unreal'), log=log)
+    from and pack.json, each written whole; pack.json last, so a pack whose pack.json names a build has that build.
+    As soon as the new files are in, what the safety scan said of the old ones is taken away (index: the index
+    folder): a sync with no index run behind it would leave the pack "checked" on files it no longer holds."""
+    swap_in(fresh, os.path.join(root, 'unreal'), log=log, then=lambda: unchecked(index, os.path.basename(root)))
     write_whole(os.path.join(root, 'unreal.manifest'), raw)
     write_json(os.path.join(root, 'pack.json'), pack)
 
@@ -393,7 +396,7 @@ def sync(args):
         root = os.path.join(packs, item['slug'])
         recover(os.path.join(root, 'unreal'))  # an earlier run cut off in the middle of its swap
         try:
-            download(item, packs, session()[0], STAGE)
+            download(item, packs, session()[0], STAGE, opt('--index'))
         except BaseException:
             shutil.rmtree(os.path.join(root, 'unreal.new'), ignore_errors=True)
             with contextlib.suppress(OSError):
@@ -559,6 +562,14 @@ def _check():
                 assert json.load(open(os.path.join(alpha, 'pack.json')))['app'] == 'r54'
                 assert any('no store page for Alpha' in l for l in said)  # the pack is in all the same
                 broken.clear()
+                # the pack was scanned since. Its verdict stands for as long as it holds the files that were scanned,
+                # whatever fails on the way to an update, and goes the moment the new files are in
+                verdict = os.path.join(index, os.path.basename(alpha), 'safety.json')
+
+                def scanned():
+                    os.makedirs(os.path.dirname(verdict), exist_ok=True)
+                    open(verdict, 'w').write('{"level": "ok", "complete": true, "findings": []}')
+                scanned()
                 entries.pop()  # Beta is not in the library any more
 
                 # the seller ships a new build of Alpha. It does not fit: refused before a single chunk is fetched
@@ -601,21 +612,26 @@ def _check():
                 with patched(sync_safe, free=lambda folder: 0):
                     failed, changed = run()
                 assert len(failed) == 1 and state() == ('b1', b'alpha one', whole)
+                assert os.path.exists(verdict)  # the old files, through every failure so far: their verdict still holds
                 # pack.json and the manifest beside it are written whole: when the last step of that fails, the file
                 # from before is still there and no half one beside it. The new files are in by then and pack.json
-                # still names the old build, so the next run takes the update again
+                # still names the old build, so the next run takes the update again. The verdict of the old files is
+                # gone although the download counts as failed
                 for name in ('unreal.manifest', 'pack.json'):
                     with failing_write(name):
                         failed, changed = run()
                     assert failed[0]['error'] == f'made-up failure: writing {name}' and changed == [], (name, failed)
                     assert state() == ('b1', b'alpha two, longer', whole) and open(os.path.join(alpha, 'unreal.manifest'), 'rb').read() == b'Mr54'
+                    assert not os.path.exists(verdict), name
+                    scanned()
                 # the old copy cannot be deleted: the new one is in, which is not a failure; the next run deletes it
                 with failing('delete'):
                     failed, changed = run()
-                assert failed == [] and changed == [os.path.basename(alpha)]
+                assert failed == [] and changed == [os.path.basename(alpha)] and not os.path.exists(verdict)
                 assert state() == ('b2', b'alpha two, longer', ['pack.json', 'unreal', 'unreal.manifest', 'unreal.swap-old'])
+                scanned()  # ... and a run that brings nothing leaves a verdict alone
                 failed, changed = run()
-                assert failed == [] and changed == [] and state() == ('b2', b'alpha two, longer', whole)
+                assert failed == [] and changed == [] and state() == ('b2', b'alpha two, longer', whole) and os.path.exists(verdict)
                 assert open(os.path.join(alpha, 'unreal.manifest'), 'rb').read() == b'Mr54'
                 assert not os.path.exists(os.path.join(stage, os.path.basename(alpha)))  # its chunks are gone once it is in
 
