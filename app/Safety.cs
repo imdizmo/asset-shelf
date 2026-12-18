@@ -178,7 +178,7 @@ public static class Safety
         var lines = new List<(string, bool)>();
         if (s.Level != "ok")
         {
-            lines.Add((s.Level == "danger" ? "This pack has files that run code by themselves once in a project (look before you use them):" : "This pack has things to look at before you use it (code that runs once it is built or enabled, or parts the scan could not look into):", s.Level == "danger"));
+            lines.Add((s.Level == "danger" ? "This pack has files that run code by themselves once in a project (look before you use them):" : "This pack has things to look at before you use it (code that runs once it is built or enabled, a link to a web page, or parts the scan could not look into):", s.Level == "danger"));
             foreach (var g in s.Findings.GroupBy(f => f.Rule).Take(6))
             {
                 Finding first = g.First();
