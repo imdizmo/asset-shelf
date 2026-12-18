@@ -480,6 +480,31 @@ public static class Cli
 
     // ---- pull ----
 
+    /// <summary>How to scan a pack, for the refusal. The command is printed only when every word of it is made of
+    /// characters no shell acts on: a pack nobody scanned is the one whose folder name cannot be trusted, and the line
+    /// is there to be pasted (by a person or an agent), so a name holding $( ), a backtick or a quote never gets into
+    /// it. Quoting such a name instead would have to be right for every shell at once.</summary>
+    private static string HowToScan(Pack pack)
+    {
+        // a member's mirror holds only the files fetched so far: a scan of it would say nothing about the pack
+        if (Team.Base is not null)
+        {
+            return "Ask the library's owner to scan it (tools/safety_scan.py, or indexing it again)";
+        }
+
+        // the Python a release ships, else the system's (python on Windows)
+        string python = Run.BasePython;
+        string scan = _settings!.Tools is { Length: > 0 } tools ? Path.Combine(tools, "safety_scan.py") : "tools/safety_scan.py";
+        return new[] { python, scan, pack.FilesDir, pack.IndexDir }.All(Plain)
+            ? $"Check it with: {(python.Any(c => !char.IsAsciiLetterOrDigit(c)) ? $"\"{python}\"" : python)} -I \"{scan}\" \"{pack.FilesDir}\" \"{pack.IndexDir}\""
+            : "Check it with tools/safety_scan.py, giving it the pack's folder and its index folder (no command to paste is printed here: the path holds characters a shell would act on, so quote it yourself)";
+    }
+
+    /// <summary>Letters, digits, spaces and the few marks that mean nothing inside double quotes in sh, fish, cmd and
+    /// PowerShell alike (a backslash only on Windows, where it is the path separator).</summary>
+    private static bool Plain(string word) => word.Length > 0 && word.All(c =>
+        char.IsLetterOrDigit(c) || " /._-+,@=:()".Contains(c) || (c == '\\' && OperatingSystem.IsWindows()));
+
     private static async Task<int> Pull(string id, string[] args)
     {
         string to = Option(args, "--to") ?? throw new InvalidOperationException("pull needs --to <folder> (the project folder, or a folder in it).");
@@ -497,12 +522,7 @@ public static class Cli
         {
             if (Safety.Of(item.Pack) is null)
             {
-                string scan = _settings!.Tools is { Length: > 0 } tools ? Path.Combine(tools, "safety_scan.py") : "tools/safety_scan.py";
-                // a member's mirror holds only the files fetched so far: a scan of it would say nothing about the pack
-                string how = Team.Base is not null
-                    ? "Ask the library's owner to scan it (tools/safety_scan.py, or indexing it again)"
-                    : $"Check it with: python3 -I \"{scan}\" \"{item.Pack.FilesDir}\" \"{item.Pack.IndexDir}\"";
-                throw new InvalidOperationException($"{T(item.Pack.Title)} was never checked for code (no safety scan result for this pack). {T(how, 2000)}; --force pulls anyway.");
+                throw new InvalidOperationException($"{T(item.Pack.Title)} was never checked for code (no safety scan result for this pack). {HowToScan(item.Pack)}; --force pulls anyway.");
             }
 
             if (Safety.Lines(item.Pack).Where(l => l.Blocking).Select(l => l.Text).ToList() is { Count: > 0 } risky)

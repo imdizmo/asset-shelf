@@ -10,7 +10,8 @@ public static class Safety
 
     private static readonly Dictionary<string, (string Level, List<Finding> Findings)?> Cache = [];
 
-    /// <summary>The pack's level ("danger", "review", "ok") and findings, or null when it was not scanned.</summary>
+    /// <summary>The pack's level ("danger", "review", "ok") and findings, or null when it was not scanned or its
+    /// result cannot be read as one of those three.</summary>
     public static (string Level, List<Finding> Findings)? Of(Pack pack)
     {
         if (Cache.TryGetValue(pack.Id, out var hit))
@@ -28,9 +29,20 @@ public static class Safety
                 var list = d.RootElement.GetProperty("findings").EnumerateArray().Select(x => new Finding(
                     x.GetProperty("level").GetString() ?? "", x.GetProperty("rule").GetString() ?? "",
                     x.GetProperty("path").GetString() ?? "", x.TryGetProperty("detail", out var dt) ? dt.GetString() ?? "" : "")).ToList();
-                r = (d.RootElement.GetProperty("level").GetString() ?? "ok", list);
+                // only a verdict the scan can give counts: no level, or a word it never writes, is no verdict
+                string? level = d.RootElement.GetProperty("level").GetString();
+                if (level is "ok" or "review" or "danger")
+                {
+                    r = (level, list);
+                }
+                else
+                {
+                    Log.Write("safety", $"{pack.Id}: safety.json has no level the scan writes; read as not checked");
+                }
             }
-            catch (Exception e) when (e is JsonException or IOException or KeyNotFoundException)
+            // a file that cannot be opened, is not JSON, or is JSON of another shape (InvalidOperationException: a list
+            // where an object belongs, a number for a word) is no verdict either: the pack reads as not checked
+            catch (Exception e) when (e is JsonException or IOException or KeyNotFoundException or InvalidOperationException or UnauthorizedAccessException)
             {
                 Log.Write("safety", $"{pack.Id}: unreadable safety.json ({e.Message})");
             }

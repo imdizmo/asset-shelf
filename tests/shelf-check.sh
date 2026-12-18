@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The shelf command's check: a made-up library with one loose-file pack; search, show, pull (raw), the provenance
 # line and licence copy, no overwriting, refusing a format the asset does not have, only models and pictures copied
-# (never a script), and a pack with no safety scan refused unless forced.
+# (never a script), a pack with no safety scan (or one that cannot be read as a verdict) refused unless forced, and
+# a scan command in that refusal that is safe to paste.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 for p in dotnet python3 sha256sum; do
@@ -62,4 +63,29 @@ said=$(shelf pull "$id" --to "$s/out3" --format raw 2>&1) && bad "pulled from a 
 [[ ! -e "$s/out3/Crates_abc123" && $said == *"never checked"*"safety_scan.py"*"--force"* ]] && ok "refuses a pack that was never scanned, and says how to scan it" || bad "refuses a pack that was never scanned: $said"
 shelf pull "$id" --to "$s/out3" --format raw --force >/dev/null
 [[ -f "$s/out3/Crates_abc123/fbx/crates/crate_big.fbx" && ! -e "$s/out3/Crates_abc123/fbx/crates/Editor" ]] && ok "--force pulls it, without the script" || bad "--force pulls it, without the script"
+# a scan result that is not a verdict the scan writes (no level, a word it never uses, another shape) is no verdict
+for broken in '{"level":null,"findings":[]}' '{"level":"OK","findings":[]}' '[]' '{"level":"ok","findings":{}}'; do
+  echo "$broken" > "$s/lib/index/Crates_abc123/safety.json"
+  [[ $(shelf show "$id" --json) == *'"safety": "not scanned"'* ]] || bad "show reads $broken as a verdict"
+  said=$(shelf pull "$id" --to "$s/out4" --format raw 2>&1) && bad "pulled with the scan result $broken" || true
+  [[ ! -e "$s/out4/Crates_abc123" && $said == *"never checked"* ]] || bad "scan result $broken: $said"
+done
+ok "a scan result that is no verdict is refused like no scan"
+rm "$s/lib/index/Crates_abc123/safety.json"
+# the command the refusal prints is there to be pasted: run as printed it scans the pack (which holds a program, so
+# the verdict is danger). Only when this checkout's path is plain; otherwise no command is printed, as checked below.
+if [[ $root$s =~ ^[A-Za-z0-9/._-]+$ ]]; then
+  said=$(shelf pull "$id" --to "$s/out4" --format raw 2>&1 || true)
+  cmd=${said#*Check it with: }; cmd=${cmd%; --force*}
+  (cd "$s" && bash -c "$cmd" >/dev/null) || bad "the printed scan command does not run: $cmd"
+  [[ $(shelf show "$id" --json) == *'"safety": "danger"'* ]] && ok "the printed scan command scans the pack" || bad "the printed scan command left no verdict: $cmd"
+fi
+# a pack folder named to run something when its path is pasted into a shell: the refusal prints no command for it
+evil='Evil"$(touch PWNED)`touch PWNED`'"'"
+mkdir -p "$s/lib/index/$evil" "$s/lib/packs/$evil/raw/fbx"; echo mesh > "$s/lib/packs/$evil/raw/fbx/trap.fbx"
+echo '{"source":"raw","assets":[{"path":"fbx/trap.fbx","package":"fbx/trap.fbx","name":"trapdoor","class":"StaticMesh","tags":{}}]}' > "$s/lib/index/$evil/index.json"
+echo '{"title":"Trap Door"}' > "$s/lib/index/$evil/pack.json"
+trap_id=$(shelf search trapdoor --json | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert len(d)==1, d; print(d[0]["id"])') || bad "search finds the oddly named pack"
+said=$(shelf pull "$trap_id" --to "$s/out5" --format raw 2>&1) && bad "pulled from the oddly named pack, never scanned" || true
+[[ $said == *"never checked"*"safety_scan.py"*"--force"* && $said != *'$('* && $said != *'`'* && $said != *PWNED* ]] && ok "no command to paste for a folder name a shell would act on" || bad "the refusal carries the folder name: $said"
 echo "all passed"; rm -rf "${s:?}"
