@@ -9,5 +9,6 @@ rm -rf "${s:?}"; mkdir -p "$s"
 # nothing left running after the check and nothing sent: no compile server, no build node, and not the Avalonia
 # build step's usage collector (it goes to the network and stays for a while)
 AVALONIA_TELEMETRY_OPTOUT=1 dotnet build "$root/tests/PacksCheck" -c Release -v q -nologo -p:UseSharedCompilation=false -nodeReuse:false >/dev/null
-dotnet "$root/tests/PacksCheck/bin/Release/net10.0/PacksCheck.dll" "$s"
+# run as on a computer set to another language: the result must not depend on it
+LC_ALL=de_DE.UTF-8 dotnet "$root/tests/PacksCheck/bin/Release/net10.0/PacksCheck.dll" "$s"
 rm -rf "${s:?}"

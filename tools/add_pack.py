@@ -7,14 +7,15 @@
 
 Each folder or archive (.zip, .7z, .rar) becomes one pack, laid out the way itch_sync.py lays out a download:
 <packs>/added_<name>/raw/<format>/<name>/... for a folder (the format is the best model format found in it: fbx, else
-blender, gltf, obj, else other), <packs>/added_<name>/raw/<format>/<name>.zip for an archive, which stays an archive:
-the indexer unpacks it, with its limits. <index>/added_<name>/pack.json gets the title (the folder or file name),
-acquired = now and source "added by hand". The pack folders added go to --changed, one a line, for
-index_library.py --kind raw --redo <file> --order <file>.
+blender, gltf, obj, else other), <packs>/added_<name>/raw/<format>/<name>.zip for an archive, which stays an archive
+and keeps its ending: the indexer unpacks it, with its limits. <index>/added_<name>/pack.json gets the title (the
+folder or file name), acquired = now and source "added by hand". The pack folders added go to --changed, one a line,
+for index_library.py --kind raw --redo <file> --order <file>.
 
 Nothing is ever written over: a name that is taken (a pack, an index, a pack on the removed list) gets _2, _3…
-Links in the source are not followed and not copied, nor are special files. A source that is inside the library, or
-holds it, is refused. The run holds the library lock (library_lock.py); when another writer has it, exit code 3.
+Links in the source are not followed and not copied, nor are special files. A source with a folder or file that cannot
+be read is not added at all. A source that is inside the library, or holds it, is refused. The run holds the library
+lock (library_lock.py); when another writer has it, exit code 3.
 
 --inbox: every folder or archive in <library>/inbox/ (beside the packs folder) is added the same way, then moved to
 inbox/added/. Put a folder there whole: one that is still being copied in is added as far as it got.
@@ -38,6 +39,16 @@ def slug(s):
     return re.sub(r'[^A-Za-z0-9._ -]+', '', s).strip().replace(' ', '_')[:90] or 'x'
 
 
+def leaf(base, is_dir):
+    """The name under raw/<format>/. An archive keeps its ending whatever else the name loses (letters that are not
+    Latin, anything past 90 characters): the indexer and the safety scan know an archive by it, and one they do not
+    know is neither unpacked nor looked into."""
+    if is_dir:
+        return slug(base)
+    ext = next(e for e in ARCHIVES if base.lower().endswith(e))
+    return (slug(base[:-len(ext)])[:90 - len(ext)].strip('.') or 'x') + ext
+
+
 def short(s):
     return re.sub(r'[^A-Za-z0-9]+', '_', re.sub(r'[\(\[].*?[\)\]]', '', s)).strip('_')[:50]
 
@@ -52,6 +63,12 @@ def inside(a, b):
     return a == b or a.startswith(b.rstrip(os.sep) + os.sep)
 
 
+def stop(e):
+    """For os.walk, which otherwise passes over a folder it cannot list: a pack with a part missing must not be
+    reported as added."""
+    raise e
+
+
 def fmt_of(src, is_dir):
     """The raw/<format> folder: for a folder the best model format among its files, for an archive what its name says
     (as itch_sync.py judges a download), else 'other'."""
@@ -59,7 +76,7 @@ def fmt_of(src, is_dir):
         n = os.path.basename(src).lower()
         return next((f for k, f in (('fbx', 'fbx'), ('blend', 'blender'), ('gltf', 'gltf'), ('glb', 'gltf'), ('obj', 'obj')) if k in n), 'other')
     best = len(RANK) - 1
-    for _, dirs, files in os.walk(src):  # a linked folder is listed but never entered
+    for _, dirs, files in os.walk(src, onerror=stop):  # a linked folder is listed but never entered; stop: fail before copying
         for f in files:
             best = min(best, RANK.index(BY_EXT.get(os.path.splitext(f)[1].lower(), 'other')))
         if best == 0:
@@ -83,7 +100,7 @@ def copy_tree(src, dest):
     """The folder's ordinary files and folders. Links (to files or to folders) and special files stay behind: a link
     could bring in anything on the computer. Returns (files copied, entries left out)."""
     copied = left = 0
-    for d, dirs, files in os.walk(src):
+    for d, dirs, files in os.walk(src, onerror=stop):
         out = os.path.normpath(os.path.join(dest, os.path.relpath(d, src)))
         os.makedirs(out, exist_ok=True)
         for n in [n for n in dirs if is_link(os.path.join(d, n))]:
@@ -130,7 +147,7 @@ def add_one(src, packs, index, gone=()):
     pack, out, made_index = os.path.join(packs, name), os.path.join(index, name), False
     try:
         # under raw.part until it is whole: index_library.py only takes a pack that has raw/
-        dest = os.path.join(pack, 'raw.part', fmt_of(src, is_dir), slug(base))
+        dest = os.path.join(pack, 'raw.part', fmt_of(src, is_dir), leaf(base, is_dir))
         if is_dir:
             copied, left = copy_tree(src, dest)
         else:
@@ -216,6 +233,8 @@ def main(argv):
     o = a.parse_args(argv)
     if not o.sources and not o.inbox:
         a.error('a folder or an archive to add, or --inbox')
+    if o.sources and o.inbox:
+        a.error('--inbox takes no folder or archive: what it adds is moved to inbox/added, and a named one stays where it is')
     if not os.path.isdir(o.packs):
         print(f'no packs folder: {o.packs}')
         return 2
@@ -291,6 +310,44 @@ def _check():
         assert set(os.listdir(packs)) - before == {'added_Rocks'}, os.listdir(packs)
         assert zipfile.ZipFile(os.path.join(packs, 'added_Rocks', 'raw', 'other', 'Rocks.zip')).namelist() == ['rock.obj']
         assert json.load(open(os.path.join(index, 'added_Rocks', 'pack.json')))['title'] == 'Rocks'
+
+        # an archive keeps its ending when its name is too long or has no Latin letter: without it the indexer would not
+        # unpack it and the safety scan would not look into it
+        for n, want in (('L' * 97 + '.zip', 'L' * 86 + '.zip'), ('\u6728\u7bb1.ZIP', 'x.zip'), ('..7z', 'x.7z')):
+            shutil.copy(os.path.join(d, 'Rocks.zip'), os.path.join(d, n))
+            with quiet:
+                assert main([*args, os.path.join(d, n)]) == 0
+            pack = open(os.path.join(d, 'changed.txt')).read().strip()
+            assert os.listdir(os.path.join(packs, pack, 'raw', 'other')) == [want], (n, os.listdir(os.path.join(packs, pack, 'raw', 'other')))
+            assert os.path.splitext(want)[1] in ARCHIVES and len(want) <= 90
+
+        # a folder that cannot be listed: the pack would lack a part, so it is not added and nothing of it stays
+        # (the second time with the best format on top: looking for the format stops early there, and it is the copy
+        # that meets the folder)
+        for top, deep in (('a.obj', 'b.fbx'), ('a.fbx', 'b.obj')):
+            part = os.path.join(d, 'Part ' + top)
+            os.makedirs(os.path.join(part, 'locked'))
+            for rel in (top, 'locked/' + deep):
+                open(os.path.join(part, rel), 'w').write(rel)
+            os.chmod(os.path.join(part, 'locked'), 0)
+            try:
+                os.listdir(os.path.join(part, 'locked'))
+            except OSError:  # else an administrator, or a system without such rights: nothing to check
+                before = set(os.listdir(packs)), set(os.listdir(index))
+                with quiet:
+                    assert main([*args, part]) == 1
+                assert (set(os.listdir(packs)), set(os.listdir(index))) == before
+            finally:
+                os.chmod(os.path.join(part, 'locked'), 0o700)  # so the scratch folder can be deleted
+
+        # --inbox with a named folder is refused: the named one would be moved to inbox/added with the rest
+        try:
+            with quiet, contextlib.redirect_stderr(io.StringIO()):
+                main([*args, '--inbox', src])
+            raise AssertionError('--inbox with a named folder ran')
+        except SystemExit as e:
+            assert e.code == 2
+        assert os.path.isfile(os.path.join(src, 'readme.txt')) and not os.path.exists(os.path.join(d, 'lib', 'inbox'))
 
         # the inbox: added, then moved to inbox/added (never over what is there); other files stay where they are
         box = os.path.join(d, 'lib', 'inbox')
