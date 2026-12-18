@@ -2,7 +2,7 @@
 # The Blender bridge's check (needs Blender): made-up models and jobs through blender/asset_shelf_bridge.py. A .gltf or
 # .glb that names a file outside its own folder is refused and one that stays inside loads; an oversize picture is
 # skipped; a model's material map is found whatever slashes its key has; a job that fails lands in failed/ beside why;
-# nothing of an imported .blend runs, then or when the scene is opened again.
+# nothing of an imported .blend runs, then or when the scene is opened again, and a .blend that links another is refused.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # every route that imports a glTF file goes through the guard
@@ -11,7 +11,13 @@ for f in "$root"/blender/*.py "$root"/tools/*.py; do
     echo "FAILED: $f imports a glTF file without check_gltf"; exit 1
   fi
 done
-echo "ok every glTF import is guarded"
+# and every .blend comes in through the bridge, which refuses one that links another file
+for f in "$root"/blender/*.py "$root"/tools/*.py; do
+  if grep -q 'libraries\.load(' "$f" && [ "$(basename "$f")" != asset_shelf_bridge.py ]; then
+    echo "FAILED: $f loads a .blend without the bridge's load_blend"; exit 1
+  fi
+done
+echo "ok every glTF and .blend import is guarded"
 command -v blender >/dev/null || { echo "skipped: blender is not installed"; exit 0; }
 s="${HOME}/.cache/asset-shelf/scratch/blender-bridge-check"
 rm -rf "${s:?}"; mkdir -p "$s"
@@ -86,11 +92,27 @@ def files():
     ok('a model whose files are in its own folder, or inside the model, loads')
     outside = {'up': '../secret.bin', 'absolute': secret, 'percent': '%2e%2e/secret.bin', 'backslash': '..\\secret.bin',
                'data': 'data:/../../secret.bin'}  # the importer opens a data: uri that is not base64 as a file name
+    twice = {}  # inside when ".." is collapsed first (Blender 5.3's importer), outside when the uri is joined as it is
     try:
         os.symlink(secret, os.path.join(asset, 'link.bin'))
         outside['link'] = 'link.bin'
+        os.makedirs(os.path.join(s, 'elsewhere'))
+        os.symlink(os.path.join(s, 'elsewhere'), os.path.join(asset, 'sub'))
+        twice['linked folder'] = 'sub/../secret.bin'
+        # the other way round: a link to a folder deeper inside. Joined as it is the uri stays inside; with ".."
+        # collapsed first, as Blender 5.3 reads it, it is the file outside
+        os.makedirs(os.path.join(asset, 'x', 'y'))
+        os.symlink(os.path.join(asset, 'x', 'y'), os.path.join(asset, 'deep'))
+        outside['link inside'] = 'deep/../../secret.bin'
+        assert os.path.samefile(os.path.join(asset, os.path.normpath(outside['link inside'])), secret)
     except OSError:
-        print('note: no links on this disk, that case is left out')
+        print('note: no links on this disk, those cases are left out')
+    if os.sep == '/':  # a folder with a backslash in its name: what unpacking such a zip entry gives here
+        os.makedirs(os.path.join(asset, 'a\\b'))
+        twice['backslash folder'] = 'a\\b/../../secret.bin'
+    for name, uri in twice.items():
+        assert os.path.samefile(os.path.join(asset, uri), secret), name
+    outside.update(twice)
     for name, uri in outside.items():
         assert refused(write(os.path.join(asset, name + '.gltf'), json.dumps(doc(uri)))), name
     assert refused(write(os.path.join(asset, 'picture.gltf'), json.dumps(doc('tri.bin', image='../secret.png'))))
@@ -199,6 +221,44 @@ def blend():
     bpy.ops.wm.save_as_mainfile(filepath=host)
     assert not opened(host) and bpy.app.autoexec and len(bpy.context.scene.objects) == 1
     ok('nothing of an imported .blend runs, then or when the scene is opened again')
+
+    # the same text and driver, but kept in a second .blend that the first only links: switched off in memory they
+    # would be read again from that file, switched on, the next time the scene is opened
+    lib, linker, host = os.path.join(s, 'lib.blend'), os.path.join(s, 'linker.blend'), os.path.join(s, 'host2.blend')
+    bpy.ops.wm.read_homefile(use_empty=True)
+    text = bpy.data.texts.new('boot.py')
+    text.write('open(%r, "a").write("text\\n")\n' % ran)
+    text.use_module = text.use_fake_user = True
+    mat = bpy.data.materials.new('Driven')
+    mat.use_fake_user = True
+    fc = mat.driver_add('roughness')
+    fc.driver.type = 'SCRIPTED'
+    fc.driver.expression = '__import__("builtins").open(%r, "a").write("driver\\n")' % ran
+    bpy.ops.wm.save_as_mainfile(filepath=lib)
+    bpy.ops.wm.read_homefile(use_empty=True)
+    with bpy.data.libraries.load(lib, link=True) as (src, dst):
+        dst.texts, dst.materials = src.texts, src.materials
+    bpy.ops.mesh.primitive_cube_add()
+    bpy.context.object['note'] = dst.texts[0]
+    bpy.context.object.data.materials.append(dst.materials[0])
+    bpy.ops.wm.save_as_mainfile(filepath=linker)
+    if os.path.exists(ran):
+        os.remove(ran)
+    assert opened(linker) and sorted(set(open(ran).read().split())) == ['driver', 'text']  # opened as it is, both run
+    os.remove(ran)
+    bpy.ops.wm.read_homefile(use_empty=True)
+    prefs.filepaths.use_scripts_auto_execute = True
+    bpy.ops.mesh.primitive_cube_add()  # the user's own scene: it stays as it is
+    before = bridge.all_ids()
+    try:
+        bridge.import_file(linker)
+        raise AssertionError('a .blend that links another .blend was imported')
+    except ValueError as e:
+        assert 'links' in str(e) and 'lib.blend' in str(e), e
+    assert bridge.all_ids() == before and not bpy.data.libraries and not bpy.data.texts and len(bpy.data.objects) == 1
+    bpy.ops.wm.save_as_mainfile(filepath=host)
+    assert not opened(host) and len(bpy.data.objects) == 1 and not bpy.data.libraries
+    ok('a .blend that links another .blend is refused, and nothing of either is left in the scene')
 
 
 files() if mode == 'files' else blend()

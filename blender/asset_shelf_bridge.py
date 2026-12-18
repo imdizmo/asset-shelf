@@ -60,7 +60,7 @@ def check_gltf(path):
     """Raises ValueError when a glTF file (.gltf, or a .glb's JSON part) names a file outside its own folder. Blender's
     importer joins every buffer and image "uri" to the model's folder and reads whatever is there, so a model from a
     stranger could pull any file of this computer in as geometry or as a picture, and out again in what is exported.
-    A uri is resolved the way the importer does it, then with ".." and links followed."""
+    A uri is resolved every way an importer may read it, then with ".." and links followed."""
     with open(path, 'rb') as f:
         data = f.read(20)
         if data[:4] == b'glTF':  # binary: a 12-byte header, then the JSON chunk (length, type, text)
@@ -84,9 +84,14 @@ def check_gltf(path):
             # the importer reads a data: uri from memory only when it is base64; any other is opened as a file name
             if not isinstance(uri, str) or (uri.startswith('data:') and ';base64,' in uri):
                 continue
-            real = os.path.realpath(os.path.join(folder, os.path.normpath(unquote(uri.replace('\\', '/')))))
-            if not os.path.normcase(real).startswith(root):
-                raise ValueError(f'{os.path.basename(path)} points to a file outside its own folder ({uri[:200]}): not imported')
+            # Blender 5.3's importer swaps backslashes and collapses ".." before it opens the file; one that joins the
+            # uri as it is does neither, and the two part ways behind a linked folder or a folder with a backslash in
+            # its name. Which of them another Blender does is not known here, so every reading has to stay inside
+            for name in map(unquote, {uri, uri.replace('\\', '/')}):
+                for reading in {name, os.path.normpath(name)}:
+                    real = os.path.realpath(os.path.join(folder, reading))
+                    if not os.path.normcase(real).startswith(root):
+                        raise ValueError(f'{os.path.basename(path)} points to a file outside its own folder ({uri[:200]}): not imported')
 
 
 def no_auto_run():
@@ -118,27 +123,40 @@ def import_file(path):
     elif ext == '.blend':
         # a pack's .blend may carry drivers or scripts: nothing of it may run, now or when the scene is opened again
         no_auto_run()
-        before = all_ids()
-        with bpy.data.libraries.load(path, link=False) as (src, dst):
-            dst.objects = src.objects
-        for idb in all_ids() - before:
-            # a text block marked Register runs when the file it sits in is opened: one can come in with an object (a
-            # custom property pointing at it is enough) and would run the next time the user opens their own scene
-            if isinstance(idb, bpy.types.Text):
-                idb.use_module = False
-            # Python-expression drivers run whenever auto-run is on: drop every one that came in, on any new data
-            # block, its node tree and its shape keys
-            for holder in filter(None, (idb, getattr(idb, 'node_tree', None), getattr(idb, 'shape_keys', None))):
-                ad = getattr(holder, 'animation_data', None)
-                for fc in list(ad.drivers) if ad else []:
-                    if fc.driver.type == 'SCRIPTED':
-                        ad.drivers.remove(fc)
-        for o in dst.objects:
-            if o is not None:
-                bpy.context.scene.collection.objects.link(o)
-                o.select_set(True)
+        for o in load_blend(path):
+            bpy.context.scene.collection.objects.link(o)
+            o.select_set(True)
     else:
         raise ValueError(f'cannot import {ext}')
+
+
+def load_blend(path):
+    """Brings the objects of a .blend into the open file and returns them, with nothing left that could run. Raises
+    ValueError, and leaves nothing behind, when the .blend links data from another .blend."""
+    before = all_ids()
+    with bpy.data.libraries.load(path, link=False) as (src, dst):
+        dst.objects = src.objects
+    new = all_ids() - before
+    # linked data stays in the file it is linked from, which can be any .blend of this computer: its text blocks and
+    # drivers can only be switched off in memory, and are read again as they were the next time the scene is opened
+    linked = sorted({os.path.basename(i.library.filepath) for i in new
+                     if i.library is not None and not isinstance(i, bpy.types.Library)})
+    if linked:
+        bpy.data.batch_remove(new)
+        raise ValueError(f'{os.path.basename(path)} links data from another .blend ({", ".join(linked[:3])}): not imported')
+    for idb in new:
+        # a text block marked Register runs when the file it sits in is opened: one can come in with an object (a
+        # custom property pointing at it is enough) and would run the next time the user opens their own scene
+        if isinstance(idb, bpy.types.Text):
+            idb.use_module = False
+        # Python-expression drivers run whenever auto-run is on: drop every one that came in, on any new data
+        # block, its node tree and its shape keys
+        for holder in filter(None, (idb, getattr(idb, 'node_tree', None), getattr(idb, 'shape_keys', None))):
+            ad = getattr(holder, 'animation_data', None)
+            for fc in list(ad.drivers) if ad else []:
+                if fc.driver.type == 'SCRIPTED':
+                    ad.drivers.remove(fc)
+    return [o for o in dst.objects if o is not None]
 
 
 def all_ids():

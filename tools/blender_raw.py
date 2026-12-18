@@ -28,11 +28,8 @@ def load(path):
         # ponytail: a sculpt file's multires data filled 14 GB on load; such packs carry an export beside it. Read per object if this hides real models.
         if os.path.getsize(path) > 200 << 20:
             raise ValueError('.blend over 200 MB, not opened')
-        with bpy.data.libraries.load(path, link=False) as (src, dst):
-            dst.objects = src.objects
-        for o in dst.objects:
-            if o is not None:
-                bpy.context.scene.collection.objects.link(o)
+        for o in bridge.load_blend(path):  # a .blend must not bring in what another .blend of this computer holds
+            bpy.context.scene.collection.objects.link(o)
     else:
         raise ValueError(ext)
 
