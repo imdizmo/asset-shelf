@@ -19,8 +19,10 @@ lock (library_lock.py); when another writer has it, exit code 3.
 
 --inbox: every folder or archive in <library>/inbox/ (beside the packs folder) is added the same way, then moved to
 inbox/added/. Put a folder there whole: one that is still being copied in is added as far as it got.
+
+A run goes on to its end when nobody reads its progress any more (the app that started it was closed).
 """
-import argparse, json, os, re, shutil, stat, sys, time
+import argparse, contextlib, json, os, re, shutil, stat, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
 import library_lock
@@ -32,7 +34,17 @@ BY_EXT = {'.fbx': 'fbx', '.blend': 'blender', '.glb': 'gltf', '.gltf': 'gltf', '
 
 
 def log(*a):
-    print(time.strftime('%H:%M:%S'), *a, flush=True)
+    """A line of progress. When its reader is gone (the app was closed while packs were being copied) the run goes
+    on without one: stopped at this line, a pack that is whole would stay in the inbox and be added a second time."""
+    try:
+        print(time.strftime('%H:%M:%S'), *a, flush=True)
+    except OSError:
+        # what is said from here on goes nowhere; left pointing at the closed reader, the lines Python still holds
+        # would fail the run once more as it ends
+        with contextlib.suppress(OSError, ValueError):
+            nowhere = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(nowhere, sys.stdout.fileno())
+            os.close(nowhere)
 
 
 def slug(s):
@@ -256,7 +268,7 @@ def main(argv):
 
 
 def _check():
-    import contextlib, io, socket, tempfile, zipfile
+    import io, socket, subprocess, tempfile, zipfile
     quiet = contextlib.redirect_stdout(io.StringIO())
     with tempfile.TemporaryDirectory() as d:
         packs, index, src = os.path.join(d, 'lib', 'packs'), os.path.join(d, 'lib', 'index'), os.path.join(d, 'My Props (v2)')
@@ -362,6 +374,24 @@ def _check():
         with quiet:
             assert main([*args, '--inbox']) == 0  # empty: nothing to do is not a failure
         assert open(os.path.join(d, 'changed.txt')).read() == ''
+
+        # nobody reads the progress (the app that started the run was closed: its end of the pipe is gone): the run
+        # still adds every source, moves each out of the inbox, writes --changed and ends with 0. The tool is started
+        # as a program of its own here: what matters is the real output and the exit code
+        for n in ('Lamps', 'Chairs'):
+            os.makedirs(os.path.join(box, n))
+            open(os.path.join(box, n, n + '.obj'), 'w').write('o ' + n)
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            ran = subprocess.run([sys.executable, '-I', os.path.abspath(__file__), *args, '--inbox'], stdout=w, stderr=subprocess.PIPE, text=True, timeout=300,
+                                 env={k: v for k, v in os.environ.items() if k != 'SHELF_LOCK_PID'})
+        finally:
+            os.close(w)
+        assert ran.returncode == 0 and not ran.stderr, (ran.returncode, ran.stderr)
+        assert open(os.path.join(d, 'changed.txt')).read() == 'added_Chairs\nadded_Lamps\n'
+        assert sorted(os.listdir(box)) == ['added', 'notes.txt'] and {'Chairs', 'Lamps'} <= set(os.listdir(os.path.join(box, 'added')))
+        assert os.path.exists(os.path.join(packs, 'added_Lamps', 'raw', 'obj', 'Lamps', 'Lamps.obj')) and not os.path.exists(os.path.join(packs, library_lock.NAME))
 
         # a removed list that cannot be read stops the run
         os.rename(os.path.join(packs, 'removed.json'), os.path.join(d, 'removed.json'))
