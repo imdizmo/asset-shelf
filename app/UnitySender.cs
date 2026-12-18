@@ -52,7 +52,7 @@ public static class UnitySender
 
         if (!s.UnityMirrorPack)
         {
-            return Sender.CacheDir(root, item);
+            return Sender.NamedDir(root, item);
         }
 
         // the pack's own folders: /Game/A/B/SM_X -> <root>/A/B/SM_X/, raw files -> <root>/<pack>/<folders of the file>/
@@ -72,9 +72,14 @@ public static class UnitySender
     public static async Task<string> SendAsync(Item item, IReadOnlyList<string> files, string? texDir, bool unreal, Settings settings, string blenderDir)
     {
         string dest = Destination(item, settings);
+        string where = Path.GetRelativePath(settings.UnityProject, dest);
         if (Directory.Exists(dest) && Directory.EnumerateFileSystemEntries(dest).Any())
         {
-            return $"{item.Name}: already in Unity ({Path.GetRelativePath(settings.UnityProject, dest)}), left as it is";
+            // a send that failed part-way used to leave its folder behind (textures, no model): say so, since
+            // "already in Unity" sent people looking for a model that is not there. Never deleted here: it may be theirs.
+            return Directory.EnumerateFiles(dest).Any(f => ModelExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                ? $"{item.Name}: already in Unity ({where}), left as it is"
+                : $"{item.Name}: {where} is in the Unity project but holds no model (an earlier send that failed?): delete that folder, then send again";
         }
 
         string[] models = [.. files.Where(f => ModelExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))];
@@ -88,29 +93,74 @@ public static class UnitySender
         Directory.CreateDirectory(prep);
         try
         {
-            using var step = Log.Time("unity", $"{item.Name}: {pipeline}, into {Path.GetRelativePath(settings.UnityProject, dest)}");
+            using var step = Log.Time("unity", $"{item.Name}: {pipeline}, into {where}");
             string job = Path.Combine(prep, "job.json");
             await File.WriteAllTextAsync(job, JsonSerializer.Serialize(new { files = models, textures = texDir, unreal, @out = prep, pipeline })).ConfigureAwait(false);
             ProcessStartInfo psi = Run.Capped("6G", false, Run.Blender(settings), "-b", "--factory-startup", "--disable-autoexec", "-P", Path.Combine(blenderDir, "unity_prep.py"), "--", job);
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            using (Process p = Process.Start(psi)!)
+            var (_, _, err) = await Run.ToEndAsync(psi, Run.BlenderTimeout, $"{item.Name}: materials for Unity").ConfigureAwait(false);
+            if (!File.Exists(Path.Combine(prep, "unity_materials.json")))
             {
-                string err = await p.StandardError.ReadToEndAsync().ConfigureAwait(false);
-                await p.StandardOutput.ReadToEndAsync().ConfigureAwait(false);
-                await p.WaitForExitAsync().ConfigureAwait(false);
-                if (!File.Exists(Path.Combine(prep, "unity_materials.json")))
-                {
-                    throw new InvalidOperationException("material step failed: " + err[Math.Max(0, err.Length - 300)..]);
-                }
+                throw new InvalidOperationException("material step failed: " + err[Math.Max(0, err.Length - 300)..]);
             }
 
             string[] roots = [.. new[] { texDir, item.Pack.FilesDir, prep }.OfType<string>()
                 .Select(r => Path.GetFullPath(r).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar)];
             using JsonDocument d = JsonDocument.Parse(await File.ReadAllBytesAsync(Path.Combine(prep, "unity_materials.json")).ConfigureAwait(false));
-            Directory.CreateDirectory(Path.Combine(dest, "Textures"));
-            Directory.CreateDirectory(Path.Combine(dest, "Materials"));
-            var copied = new Dictionary<string, string>(StringComparer.Ordinal);  // source texture -> its guid in Unity
+            var (textures, n) = Place(d.RootElement, models, dest, roots, pipeline, unreal, item.Name);
+            step.Then($"{item.Name}: {models.Length} model(s), {textures} textures, {n} materials ({pipeline}) into {where}");
+            return $"{item.Name}: in Unity at {where} ({n} materials, {pipeline.ToUpperInvariant()})";
+        }
+        finally
+        {
+            Directory.Delete(prep, recursive: true);
+        }
+    }
+
+    /// <summary>Builds the asset's folder at <paramref name="dest"/> from the material step's result
+    /// (<paramref name="prepared"/>: unity_materials.json): the textures, a material each, the models and their .meta
+    /// files. All of it is written into a folder beside the destination whose name starts with a dot (Unity does not
+    /// import those) and moved into place in one step at the end. Anything going wrong on the way removes that folder,
+    /// so the destination never holds half an asset that a later send would take for a finished one. Textures only
+    /// from inside <paramref name="roots"/>.</summary>
+    /// <returns>How many textures and materials were written.</returns>
+    public static (int Textures, int Materials) Place(JsonElement prepared, IReadOnlyList<string> models, string dest, IReadOnlyList<string> roots, string pipeline, bool unreal, string label)
+    {
+        string parent = Path.GetDirectoryName(dest)!;
+        string? made = null;  // the topmost folder this send has to create: taken away again if it fails
+        for (string? a = parent; a is not null && !Directory.Exists(a); a = Path.GetDirectoryName(a))
+        {
+            made = a;
+        }
+
+        string stage = Path.Combine(parent, "." + Path.GetFileName(dest) + ".sending");
+        try
+        {
+            if (Directory.Exists(stage))
+            {
+                Directory.Delete(stage, recursive: true);  // what a send that was killed left behind
+            }
+
+            Directory.CreateDirectory(Path.Combine(stage, "Textures"));
+            Directory.CreateDirectory(Path.Combine(stage, "Materials"));
+
+            // two files of one name in a folder: the later one gets _2, _3… (names compared without case, since a
+            // Unity project also lives on Windows and macOS). A plain copy failed there, or one material file
+            // silently replaced the other.
+            var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string Free(string folder, string file)
+            {
+                string name = file;
+                for (int i = 2; !taken.Add(folder + "/" + name); i++)
+                {
+                    name = $"{Path.GetFileNameWithoutExtension(file)}_{i}{Path.GetExtension(file)}";
+                }
+
+                return Path.Combine(stage, folder, name);
+            }
+
+            // source texture -> its guid in Unity; materials point at guids, so each gets its own picture whatever
+            // the file ended up being called
+            var copied = new Dictionary<string, string>(StringComparer.Ordinal);
             string Texture(string src, bool normal, bool linear)
             {
                 if (copied.TryGetValue(src, out string? g))
@@ -118,7 +168,7 @@ public static class UnitySender
                     return g;
                 }
 
-                string to = Path.Combine(dest, "Textures", Path.GetFileName(src));
+                string to = Free("Textures", Path.GetFileName(src));
                 File.Copy(src, to);
                 g = NewGuid();
                 File.WriteAllText(to + ".meta", TextureMeta(g, normal, linear && !normal, flipGreen: normal && unreal));
@@ -127,7 +177,7 @@ public static class UnitySender
 
             var remap = new List<(string Name, string Guid)>();
             int n = 0;
-            foreach (JsonElement m in d.RootElement.GetProperty("materials").EnumerateArray())
+            foreach (JsonElement m in prepared.GetProperty("materials").EnumerateArray())
             {
                 string name = m.GetProperty("name").GetString() ?? $"Material{n}";
                 string? S(string k)
@@ -142,7 +192,7 @@ public static class UnitySender
                         return p;
                     }
 
-                    Log.Write("unity", $"{item.Name}: skipped {p}: not an image inside the pack or its exports");
+                    Log.Write("unity", $"{label}: skipped {p}: not an image inside the pack or its exports");
                     return null;
                 }
                 string? baseTex = S("base") is { } b ? Texture(b, false, false) : null;
@@ -151,7 +201,7 @@ public static class UnitySender
                 string? emitTex = S("emission") is { } em ? Texture(em, false, false) : null;
                 bool clip = m.TryGetProperty("alpha_clip", out JsonElement ac) && ac.ValueKind == JsonValueKind.True;
                 string matGuid = NewGuid();
-                string file = Path.Combine(dest, "Materials", Safe(name) + ".mat");
+                string file = Free("Materials", Safe(name) + ".mat");
                 File.WriteAllText(file, Material(name, pipeline, baseTex, normalTex, maskTex, emitTex, clip));
                 File.WriteAllText(file + ".meta", $"fileFormatVersion: 2\nguid: {matGuid}\nNativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: 2100000\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
                 remap.Add((name, matGuid));
@@ -160,17 +210,39 @@ public static class UnitySender
 
             foreach (string model in models)
             {
-                string to = Path.Combine(dest, Path.GetFileName(model));
+                string to = Free("", Path.GetFileName(model));
                 File.Copy(model, to);
                 File.WriteAllText(to + ".meta", ModelMeta(NewGuid(), remap));
             }
 
-            step.Then($"{item.Name}: {models.Length} model(s), {copied.Count} textures, {n} materials ({pipeline}) into {Path.GetRelativePath(settings.UnityProject, dest)}");
-            return $"{item.Name}: in Unity at {Path.GetRelativePath(settings.UnityProject, dest)} ({n} materials, {pipeline.ToUpperInvariant()})";
+            if (Directory.Exists(dest))
+            {
+                Directory.Delete(dest);  // an empty folder; one that got files in the meantime makes this throw, and is kept
+            }
+
+            Directory.Move(stage, dest);
+            return (copied.Count, n);
         }
-        finally
+        catch
         {
-            Directory.Delete(prep, recursive: true);
+            try
+            {
+                if (Directory.Exists(stage))
+                {
+                    Directory.Delete(stage, recursive: true);
+                }
+
+                if (made is not null && Directory.Exists(made) && !Directory.EnumerateFiles(made, "*", SearchOption.AllDirectories).Any())
+                {
+                    Directory.Delete(made, recursive: true);
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Log.Write("unity", $"{label}: could not clear {stage} after the failed send ({e.Message})");
+            }
+
+            throw;
         }
     }
 

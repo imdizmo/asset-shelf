@@ -28,44 +28,19 @@ public static class Turntable
             await File.WriteAllTextAsync(job, JsonSerializer.Serialize(new { name = item.Name, files, textures = texDir, unreal, @out = dir, frames = 24, size = 384 })).ConfigureAwait(false);
             using var step = Log.Time("turntable", $"{item.Name}: 24 frames");
             ProcessStartInfo psi = Run.Capped("6G", false, Run.Blender(settings), "-b", "--factory-startup", "--disable-autoexec", "-P", Path.Combine(blenderDir, "turntable.py"), "--", job);
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            using Process p = Process.Start(psi)!;
-            string err = await p.StandardError.ReadToEndAsync().ConfigureAwait(false);
-            await p.StandardOutput.ReadToEndAsync().ConfigureAwait(false);
-            await p.WaitForExitAsync().ConfigureAwait(false);
+            var (_, _, err) = await Run.ToEndAsync(psi, Run.BlenderTimeout, $"{item.Name}: turntable").ConfigureAwait(false);
             if (!File.Exists(Path.Combine(dir, ".done")))
             {
                 throw new InvalidOperationException("turntable failed: " + err[Math.Max(0, err.Length - 300)..]);
             }
 
-            Trim(dir);
+            Sender.TrimCache(Root, dir, CacheMax);
         }
 
         Directory.SetLastWriteTime(dir, DateTime.Now);
         return [.. Directory.GetFiles(dir, "*.png").Order(StringComparer.Ordinal)];
     }
 
-    private static void Trim(string keep)
-    {
-        var dirs = Directory.GetDirectories(Root).SelectMany(Directory.GetDirectories)
-            .Select(d => (Dir: d, Size: Directory.GetFiles(d).Sum(f => new FileInfo(f).Length), At: Directory.GetLastWriteTime(d)))
-            .OrderBy(d => d.At).ToList();
-        long total = dirs.Sum(d => d.Size);
-        foreach (var d in dirs)
-        {
-            if (total <= CacheMax)
-            {
-                break;
-            }
-
-            if (d.Dir != keep && Path.GetDirectoryName(Path.GetDirectoryName(d.Dir)) == Root)
-            {
-                Directory.Delete(d.Dir, recursive: true);
-                total -= d.Size;
-            }
-        }
-    }
 }
 
 /// <summary>Plays turntable frames; drag sideways to turn the model by hand (it stops turning by itself then).</summary>

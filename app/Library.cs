@@ -25,9 +25,18 @@ public sealed class Pack
     /// <summary>Files the raw indexer saw in the pack (0 = not recorded).</summary>
     public int FilesSeen { get; set; }
 
-    /// <summary>Why the pack is not shown properly (not indexed, nothing found, far more files than assets), or null.</summary>
-    public string? NotShown => !Indexed ? "Not indexed" : AssetCount == 0 ? "Indexed, nothing found"
-        : FilesSeen >= AssetCount * 5 && FilesSeen - AssetCount > 20 ? $"{FilesSeen:N0} files, {AssetCount:N0} shown" : null;
+    /// <summary>Set when the pack's index.json or pack.json could not be read (cut short by a stopped index run, or
+    /// damaged): what to tell the user. The pack still shows, the rest of the library loads as usual.</summary>
+    public string? Unreadable { get; set; }
+
+    /// <summary>Changes whenever the pack is indexed again, which every sync does after an update (the index file's
+    /// time and size): what was exported from the pack before is not reused after it. Empty when there is no index.</summary>
+    public string Stamp { get; set; } = "";
+
+    /// <summary>Why the pack is not shown properly (index not readable, not indexed, nothing found, far more files than
+    /// assets), or null.</summary>
+    public string? NotShown => Unreadable ?? (!Indexed ? "Not indexed" : AssetCount == 0 ? "Indexed, nothing found"
+        : FilesSeen >= AssetCount * 5 && FilesSeen - AssetCount > 20 ? $"{FilesSeen:N0} files, {AssetCount:N0} shown" : null);
     public IReadOnlyList<string> Tags { get; init; } = [];
 
     /// <summary>True for "Team maps" and "Team props": what teammates published to the team server, not a store pack.</summary>
@@ -147,26 +156,85 @@ public sealed partial class Library
         return lib;
     }
 
+    /// <summary>What a damaged file throws while it is read: bad JSON, a missing or wrongly typed field (a null where a
+    /// name belongs surfaces as a null reference further on), the disk or the network share.</summary>
+    private static bool BadFile(Exception e) => e is JsonException or InvalidOperationException or KeyNotFoundException
+        or FormatException or ArgumentException or NullReferenceException or IOException or UnauthorizedAccessException;
+
+    /// <summary>One pack. A file of it that cannot be read (an index run that was stopped leaves a cut-off index.json)
+    /// costs that pack its assets, never the whole library: the pack comes back marked <see cref="Pack.Unreadable"/>.</summary>
     private static (Pack, List<Item>)? ReadDir(string dir, string packsRoot)
     {
         string file = System.IO.Path.Combine(dir, "index.json");
-        bool indexed = File.Exists(file);
-        if (!indexed && !File.Exists(System.IO.Path.Combine(dir, "pack.json")))
-        {
-            return null;
-        }
-
         string id = System.IO.Path.GetFileName(dir);
-        Pack pack = ReadPack(dir, id, System.IO.Path.Combine(packsRoot, id));
-        pack.Provenance = Provenance.Load(dir);
-        pack.Indexed = indexed;
-        var items = new List<Item>();
-        if (!indexed)
+        string filesDir = System.IO.Path.Combine(packsRoot, id);
+        Pack pack;
+        try
         {
-            Sorting.Sort(pack, items);
-            return (pack, items);  // a pack known from its pack.json only: shown in the Packs view, no assets yet
+            // one look at the file gives whether it is there and its stamp: each look is a round trip on a share
+            var index = new FileInfo(file);
+            if (!index.Exists && !File.Exists(System.IO.Path.Combine(dir, "pack.json")))
+            {
+                return null;
+            }
+
+            try
+            {
+                pack = ReadPack(dir, id, filesDir);
+            }
+            catch (Exception e) when (BadFile(e))
+            {
+                Log.Write("library", $"{id}: pack.json not read ({e.GetType().Name}: {e.Message})");
+                pack = new Pack { Id = id, Title = id, FilesDir = filesDir, IndexDir = dir, Unreadable = "its pack.json could not be read" };
+            }
+
+            pack.Provenance = Provenance.Load(dir);
+            if (!index.Exists)
+            {
+                Sorting.Sort(pack, []);
+                return (pack, []);  // a pack known from its pack.json only: shown in the Packs view, no assets yet
+            }
+
+            pack.Stamp = $"{new DateTimeOffset(index.LastWriteTimeUtc).ToUnixTimeSeconds()}-{index.Length}";
+        }
+        catch (Exception e) when (BadFile(e))
+        {
+            Log.Write("library", $"{id}: not read ({e.GetType().Name}: {e.Message})");
+            return Unread(new Pack { Id = id, Title = id, FilesDir = filesDir, IndexDir = dir });
         }
 
+        try
+        {
+            pack.Indexed = true;
+            List<Item> items = ReadIndex(file, dir, pack);
+            Sorting.Sort(pack, items);
+            return (pack, items);
+        }
+        catch (Exception e) when (BadFile(e))
+        {
+            Log.Write("library", $"{id}: index.json not read ({e.GetType().Name}: {e.Message})");
+            return Unread(pack);
+        }
+    }
+
+    /// <summary>The pack without assets, under "Not shown properly" with the reason; whatever was read of its index
+    /// before it failed is dropped.</summary>
+    private static (Pack, List<Item>) Unread(Pack pack)
+    {
+        pack.Indexed = false;
+        pack.Unreadable = "its index could not be read";
+        pack.AssetCount = pack.FilesSeen = 0;
+        pack.Engine = null;
+        pack.ByPackage.Clear();
+        pack.Also.Clear();
+        pack.Systems.Clear();
+        Sorting.Sort(pack, []);
+        return (pack, []);
+    }
+
+    private static List<Item> ReadIndex(string file, string dir, Pack pack)
+    {
+        var items = new List<Item>();
         using JsonDocument doc = JsonDocument.Parse(File.ReadAllBytes(file));
         bool raw = doc.RootElement.TryGetProperty("source", out JsonElement src) && src.GetString() == "raw";
         if (doc.RootElement.TryGetProperty("files_seen", out JsonElement seen) && seen.TryGetInt32(out int n))
@@ -208,8 +276,7 @@ public sealed partial class Library
         }
 
         ReadSounds(dir, pack);
-        Sorting.Sort(pack, items);
-        return (pack, items);
+        return items;
     }
 
     /// <summary>index/&lt;pack&gt;/sounds.json, when the pack's sounds were measured: their facts onto the items.</summary>

@@ -143,6 +143,7 @@ public static partial class GroundworkSender
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
             using Process p = Process.Start(psi)!;
+            using IDisposable limit = Run.KillAfter(p, Run.BlenderTimeout, $"{part.Item.Name}: to .glb");
             Task<string> err = p.StandardError.ReadToEndAsync();
             string output = await p.StandardOutput.ReadToEndAsync().ConfigureAwait(false);
             await p.WaitForExitAsync().ConfigureAwait(false);

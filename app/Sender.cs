@@ -97,19 +97,71 @@ public static class Sender
         return set;
     }
 
-    /// <summary>A cache folder for one asset: root/&lt;pack&gt;/&lt;name&gt; with both parts reduced to safe file-name characters
-    /// (names come from third-party files), checked to stay under root.</summary>
-    public static string CacheDir(string root, Item item)
-    {
-        static string Safe(string s)
-        {
-            string t = System.Text.RegularExpressions.Regex.Replace(s, @"[^A-Za-z0-9_.-]", "_").Trim('.');
-            return t.Length == 0 ? "_" : t.Length > 120 ? t[..120] : t;
-        }
+    /// <summary>The export cache holds at most this much (tools/export_fbx.py's CACHE_MAX is the same); the exports
+    /// used longest ago go first.</summary>
+    public const long ExportCacheMax = 5L << 30;
 
-        string dir = Path.GetFullPath(Path.Combine(root, Safe(item.Pack.Id), Safe(item.Name)));
+    /// <summary>A name from a third-party file reduced to safe file-name characters.</summary>
+    private static string Safe(string s)
+    {
+        string t = System.Text.RegularExpressions.Regex.Replace(s, @"[^A-Za-z0-9_.-]", "_").Trim('.');
+        return t.Length == 0 ? "_" : t.Length > 120 ? t[..120] : t;
+    }
+
+    private static string Under(string root, Item item, string name)
+    {
+        string dir = Path.GetFullPath(Path.Combine(root, Safe(item.Pack.Id), name));
         string full = Path.GetFullPath(root) + Path.DirectorySeparatorChar;
         return dir.StartsWith(full, StringComparison.Ordinal) ? dir : throw new InvalidOperationException("unsafe asset name: " + item.Name);
+    }
+
+    /// <summary>A folder a person reads, root/&lt;pack&gt;/&lt;name&gt; (what a Unity project gets): both parts reduced to safe
+    /// file-name characters, checked to stay under root. Two assets of a pack with one name share it: for a cache
+    /// use <see cref="CacheDir"/>.</summary>
+    public static string NamedDir(string root, Item item) => Under(root, item, Safe(item.Name));
+
+    /// <summary>A cache folder for one asset: root/&lt;pack&gt;/&lt;name&gt;~&lt;key&gt;. The key is made of the asset's full path in
+    /// its pack, so two assets with one name never share a folder (the second used to get the first one's model),
+    /// and of the pack's <see cref="Pack.Stamp"/>, so nothing made before the pack was updated is taken for current.
+    /// The '~' is a character the readable part never holds: a folder of the older root/&lt;pack&gt;/&lt;name&gt; layout
+    /// cannot be mistaken for one of these.</summary>
+    public static string CacheDir(string root, Item item)
+    {
+        byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{item.Pack.Id}\n{item.Path}\n{item.Pack.Stamp}"));
+        return Under(root, item, Safe(item.Name) + "~" + Convert.ToHexString(hash, 0, 6).ToLowerInvariant());
+    }
+
+    /// <summary>Keeps a cache of asset folders (root/&lt;pack&gt;/&lt;asset&gt;) to <paramref name="max"/> bytes: the folders used
+    /// longest ago are deleted first, never <paramref name="keep"/>. A cache that cannot be trimmed is only logged.</summary>
+    public static void TrimCache(string root, string keep, long max)
+    {
+        try
+        {
+            // a link in the cache is never walked into: what it points at is not ours to delete
+            var dirs = new DirectoryInfo(root).EnumerateDirectories().Where(d => d.LinkTarget is null)
+                .SelectMany(d => d.EnumerateDirectories()).Where(d => d.LinkTarget is null)
+                .Select(d => (Dir: d, Size: d.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length)))
+                .OrderBy(d => d.Dir.LastWriteTimeUtc).ToList();
+            long total = dirs.Sum(d => d.Size);
+            foreach (var (dir, size) in dirs)
+            {
+                if (total <= max)
+                {
+                    break;
+                }
+
+                if (dir.FullName != Path.GetFullPath(keep))
+                {
+                    dir.Delete(recursive: true);
+                    total -= size;
+                    Log.Write("cache", $"dropped {dir.Parent!.Name}/{dir.Name} ({size >> 20} MB): over {max >> 20} MB");
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log.Write("cache", $"{root} not trimmed ({e.Message})");
+        }
     }
 
     /// <summary>The folder the Blender add-on watches (ASSET_SHELF_OUTBOX, or ~/.cache/asset-shelf/outbox).</summary>
@@ -133,7 +185,8 @@ public static class Sender
     /// <returns>The export folder and the model files in it.</returns>
     public static async Task<(string Dir, List<string> Fbx)> ExportAsync(Item item, Settings settings, Func<Task<string>> engine)
     {
-        string outDir = CacheDir(Path.Combine(Path.GetDirectoryName(Outbox())!, "exports"), item);
+        string exports = Path.Combine(Path.GetDirectoryName(Outbox())!, "exports");
+        string outDir = CacheDir(exports, item);
         List<string> Models() => Directory.Exists(outDir)
             ? Directory.GetFiles(outDir).Where(f => f.EndsWith(".glb", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase)).ToList()
             : [];
@@ -163,6 +216,7 @@ public static class Sender
             if (exit == 0 && Models() is { Count: > 0 } models)
             {
                 File.Delete(jobFile);
+                TrimCache(exports, outDir, ExportCacheMax);  // export_fbx.py trims after its own exports, nothing did after these
                 return (outDir, models);
             }
 
