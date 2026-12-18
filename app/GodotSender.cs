@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -35,6 +37,47 @@ public static partial class GodotSender
 
     [GeneratedRegex(@"^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)", RegexOptions.IgnoreCase)]
     private static partial Regex DeviceRx();
+
+    /// <summary>What the send takes: Unreal meshes and a raw pack's models. A raw pack's pictures, sounds and map sets
+    /// hold no mesh, and one of them must not answer "already in the project" for the model of the same name.</summary>
+    public static bool Takes(Item i) => (i.Raw || i.Kind == "Mesh") && i.Kind is not ("Texture" or "Sound" or "Material");
+
+    /// <summary>The file names (without .glb) the picked assets go by. A name depends on the asset alone, never on what
+    /// else was picked, so a second send finds the first one's file and "already in the project" is true of this very
+    /// asset: the asset's plain name, and when other models of its pack reduce to the same file name (a model.fbx in
+    /// every folder, names that differ only in letters a file name here cannot hold, or only in upper and lower case)
+    /// each of them gets a short hash of its path in the pack added. <paramref name="library"/>: every asset, read once.</summary>
+    public static Dictionary<Item, string> Names(IReadOnlyCollection<Item> picked, IEnumerable<Item> library)
+    {
+        HashSet<Pack> packs = [.. picked.Select(i => i.Pack)];
+        var sharedBy = new Dictionary<(Pack, string), int>();
+        foreach (Item i in library)
+        {
+            if (packs.Contains(i.Pack) && Takes(i))
+            {
+                (Pack, string) key = (i.Pack, Plain(i).ToUpperInvariant());
+                sharedBy[key] = sharedBy.GetValueOrDefault(key) + 1;
+            }
+        }
+
+        var names = new Dictionary<Item, string>();
+        foreach (Item i in picked)
+        {
+            string plain = Plain(i);
+            names[i] = sharedBy.GetValueOrDefault((i.Pack, plain.ToUpperInvariant())) > 1
+                ? Safe($"{plain[..Math.Min(plain.Length, 71)]}_{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(i.Path)))[..8]}") : plain;
+        }
+
+        return names;
+    }
+
+    // A file name is cut at 80 characters. What tells two assets apart sits at the end (a hash-named asset is called by
+    // its pack's title plus the hash's start): keep the end.
+    private static string Plain(Item i)
+    {
+        string model = GroundworkSender.Model(i);
+        return Safe(model.Length > 80 ? model[..72] + model[^8..] : model);
+    }
 
     /// <summary>The file an asset goes to: &lt;project&gt;/assets/asset_shelf/&lt;pack&gt;/&lt;asset&gt;.glb. Refuses a folder that is
     /// not a Godot project, and a path that would leave it: by its name, or through a link on the way (a linked assets/
@@ -114,7 +157,7 @@ public static partial class GodotSender
     }
 
     /// <summary>Converts one asset with Blender and places it under <paramref name="asset"/> (a file name without its
-    /// extension, see <see cref="Safe"/>) in the pack's folder of the Godot project in the settings.</summary>
+    /// extension, see <see cref="Names"/>) in the pack's folder of the Godot project in the settings.</summary>
     public static Task<(string File, bool Written)> SendAsync(GroundworkSender.Part part, string asset, Settings settings, string blenderDir) =>
         PlaceAsync(settings.GodotProject, part.Item.Pack.Id, asset, glb => ToGlbAsync(part, glb, blenderDir, settings));
 

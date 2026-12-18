@@ -1925,7 +1925,7 @@ public sealed partial class MainWindow : Window
         _toBlender.IsEnabled = asset && (item!.Raw || item.Kind is "Mesh" or "Character" or "Animation");
         _toUnity.IsEnabled = asset && (item!.Raw || item.Kind is "Mesh" or "Character");
         _toGroundwork.IsEnabled = asset && (item!.Raw || item.Kind == "Mesh");
-        _toGodot.IsEnabled = _toGroundwork.IsEnabled;
+        _toGodot.IsEnabled = asset && GodotSender.Takes(item!);
         UpdateSend();
         if (item is null)
         {

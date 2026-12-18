@@ -1,10 +1,12 @@
-// Checks Send to Godot's placement rules (safe names, inside the project, no overwriting, nothing left when a send
-// fails) and how Find similar reads the shelf-meaning add-on's answer and says what to install or run without it.
+// Checks Send to Godot's placement rules (safe names, one name per asset whatever else is picked, inside the project,
+// no overwriting, nothing left when a send fails) and how Find similar reads the shelf-meaning add-on's answer and says
+// what to install or run without it, or when it stops with an error.
 // Run: tests/app-extras-check.sh   (arguments: [a scratch folder] [--engines])
 // --engines also turns a made-up model into a .glb with Blender and imports it with Godot, headless; each is skipped
 // when not installed. Nothing here needs the network, a library or a display.
 using System.Diagnostics;
 using System.Text;
+using System.Text.RegularExpressions;
 using AssetShelf;
 
 string scratchRoot = args.FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal))
@@ -15,6 +17,7 @@ try
 {
     Names();
     await Placement();
+    await OneNamePerAsset();
     await Similar();
     if (args.Contains("--engines"))
     {
@@ -125,11 +128,41 @@ async Task Placement()
     }
 }
 
+// The file name belongs to the asset: packs hold a model.fbx in every folder, and names a file name here cannot hold.
+async Task OneNamePerAsset()
+{
+    var pack = new Pack { Id = "Kit_1", Title = "Kit", FilesDir = Dir("kit"), IndexDir = Dir("kit-index") };
+    var second = new Pack { Id = "Kit_2", Title = "Kit two", FilesDir = pack.FilesDir, IndexDir = pack.IndexDir };
+    Item a = Make(pack, "fbx/chair/model.fbx"), b = Make(pack, "fbx/table/model.fbx"), c = Make(pack, "fbx/lamp/Model.fbx"), rock = Make(pack, "fbx/rock.fbx");
+    Item wood = Make(pack, "fbx/\u6728.fbx"), stone = Make(pack, "fbx/\u77f3.fbx"), elsewhere = Make(second, "fbx/chair/model.fbx");
+    Item picture = Make(pack, "textures/rock.png", "Texture2D"), mesh = Make(second, "/Game/Kit/SM_Wall", "StaticMesh", raw: false), body = Make(second, "/Game/Kit/SK_Wall", "SkeletalMesh", raw: false);
+    string tail = new('x', 90);
+    Item long1 = Make(pack, $"fbx/{tail}_one.fbx"), long2 = Make(pack, $"fbx/{tail}_two.fbx");
+    Item[] library = [a, b, c, rock, wood, stone, elsewhere, picture, mesh, body, long1, long2];
+
+    Check(GodotSender.Takes(a) && GodotSender.Takes(mesh) && !GodotSender.Takes(picture) && !GodotSender.Takes(body), "the send takes meshes and raw models, not a raw pack's pictures");
+    Dictionary<Item, string> all = GodotSender.Names(library, library);
+    Check(new[] { a, b, c }.All(i => Regex.IsMatch(all[i], "^model_[0-9a-f]{8}$", RegexOptions.IgnoreCase)) && new[] { all[a], all[b], all[c] }.Distinct(StringComparer.OrdinalIgnoreCase).Count() == 3,
+        "models of one name in a pack (also when only upper and lower case differ) each get their own file name");
+    Check(GodotSender.Names([b], library)[b] == all[b] && GodotSender.Names([b, c], library)[b] == all[b] && GodotSender.Names([a, b], library)[b] == all[b],
+        "an asset's file name is the same whatever else is picked");
+    Check(all[rock] == "rock" && all[elsewhere] == "model" && all[mesh] == "SM_Wall", "a name that is the only one in its pack stays plain (a picture of the same name, or another pack's model, does not count)");
+    Check(all[wood] != all[stone] && all[wood].StartsWith("asset_", StringComparison.Ordinal), "names that reduce to the same file name are told apart");
+    Check(all[long1] != all[long2] && all.Values.All(n => n.Length <= 80 && GodotSender.Safe(n) == n), "long names stay apart, within 80 characters, and are safe file names as they are");
+
+    // what went wrong before: chair/model sent, then table/model alone was "already in the project" and never went in
+    string project = Dir("names-game");
+    File.WriteAllText(Path.Combine(project, "project.godot"), "config_version=5\n");
+    async Task<bool> Send(Item i) => (await GodotSender.PlaceAsync(project, i.Pack.Id, GodotSender.Names([i], library)[i], glb => File.WriteAllTextAsync(glb, i.Path))).Written;
+    Check(await Send(a) && await Send(b) && await Send(c) && !await Send(b), "a second model of the same name goes in when sent alone; \"already in the project\" is only said of the asset itself");
+    Check(Directory.GetFiles(Path.Combine(project, "assets", "asset_shelf", "Kit_1"), "*.glb").Length == 3
+        && File.ReadAllText(Path.Combine(project, "assets", "asset_shelf", "Kit_1", all[b] + ".glb")) == b.Path, "and each file holds its own asset");
+}
+
 async Task Similar()
 {
     var pack = new Pack { Id = "Crates_abc123", Title = "Wooden Crates", FilesDir = Dir("packs"), IndexDir = Dir("index") };
     var other = new Pack { Id = "$(boom)", Title = "Odd", FilesDir = pack.FilesDir, IndexDir = pack.IndexDir };
-    Item Make(Pack p, string path) => new() { Pack = p, Path = path, Package = path, Name = Path.GetFileNameWithoutExtension(path), Class = "StaticMesh", Kind = "Mesh", Raw = true };
     Item a = Make(pack, "fbx/crates/a.fbx"), b = Make(pack, "fbx/crates/b.fbx"), c = Make(pack, "fbx/c.fbx"), odd = Make(other, "x.fbx");
     Item[] items = [a, b, c, odd];
     _ = Run.Capped("64M", false, "true");  // Run looks for systemd-run once, on the PATH as it is now (changed further down)
@@ -156,9 +189,40 @@ async Task Similar()
     f = SimilarSearch.NotInstalled(c);
     Check(f.Setup && f.Message.Contains("release page", StringComparison.Ordinal) && f.Command == "shelf-meaning embed --pack Crates_abc123", "without the add-on: where to get it and what to run");
 
+    // the add-on's own message is the last thing it says: any number of warnings may come before it
+    string warnings = string.Concat(Enumerable.Range(0, 80).Select(n => $"warning {n}: a picture could not be read, which is fine for this check\n"));
+    f = SimilarSearch.Explain(1, warnings + "shelf-meaning: Crates_abc123/fbx/c.fbx has no vector yet: run shelf-meaning embed on its pack.\n", c);
+    Check(warnings.Length > 5000 && f.Setup && f.Command == "shelf-meaning embed --pack Crates_abc123", "missing vectors are still recognised after a long run of warnings");
+
+    // a crash (the add-on only catches its own errors): .NET prints what happened and then the stack
+    string frames = string.Concat(Enumerable.Range(0, 60).Select(n => $"   at AssetShelf.Meaning.Step{n}(Item item) in /src/addons/ShelfMeaning/Meaning.cs:line {n}\n"));
+    string trace = "Unhandled exception. System.IO.FileNotFoundException: Could not find file '/library/index/Crates_abc123/meaning-model.f16'.\nFile name: '/library/index/Crates_abc123/meaning-model.f16'\n"
+        + frames + "--- End of stack trace from previous location ---\n   at AssetShelf.MeaningCli.<Main>(String[] args)\n";
+    f = SimilarSearch.Explain(134, warnings + trace, c);
+    Check(frames.Length > 4000 && f.Setup && f.Command == "shelf-meaning embed --pack Crates_abc123" && f.Message.Contains("FileNotFoundException: Could not find file", StringComparison.Ordinal)
+        && f.Message.Contains("may be incomplete or damaged", StringComparison.Ordinal) && !f.Message.Contains("MeaningCli", StringComparison.Ordinal) && !f.Message.Contains(" at AssetShelf", StringComparison.Ordinal),
+        "a crash is reported by what happened, never by a line of its stack, with the line that makes the pack's vectors again");
+    f = SimilarSearch.Explain(134, frames, c);
+    Check(!f.Message.Contains("AssetShelf.Meaning", StringComparison.Ordinal) && f.Message.Contains("134", StringComparison.Ordinal), "a stack alone is not shown either");
+
+    // in a team library the add-on refuses embed: a member is not told to run it
+    Team.Join("127.0.0.1:1", new Team.Me("member", "A member", null));
+    try
+    {
+        SimilarSearch.Failed[] told = [SimilarSearch.Explain(1, "shelf-meaning: Crates_abc123/fbx/c.fbx has no vector yet: run shelf-meaning embed on its pack.", c), SimilarSearch.Explain(134, trace, c), SimilarSearch.NotInstalled(c)];
+        Check(told.All(t => t.Setup && t.Command is null && t.Message.Contains("the library's owner", StringComparison.Ordinal) && !t.Message.Contains("Run this", StringComparison.Ordinal)),
+            "in a team library the member is told the library's owner makes the vectors, and is given no line to run");
+    }
+    finally
+    {
+        Team.Leave();
+    }
+
     // finding the add-on: SHELF_MEANING first; nothing when it is nowhere
     var settings = new Settings();
     string exe = Path.Combine(Dir("bin"), OperatingSystem.IsWindows() ? "shelf-meaning.exe" : "shelf-meaning");
+    // the made-up files are under the user's own folder, whose name may hold a space: then no path here is a line to paste
+    bool plainHere = Regex.IsMatch(exe, OperatingSystem.IsWindows() ? @"^[A-Za-z]:\\[A-Za-z0-9_.\\-]+$" : "^/[A-Za-z0-9_./-]+$");
     string? pathBefore = Environment.GetEnvironmentVariable("PATH"), meaningBefore = Environment.GetEnvironmentVariable("SHELF_MEANING");
     try
     {
@@ -172,11 +236,24 @@ async Task Similar()
             [ "$1" = like ] && [ "$3" = --limit ] && [ "$4" = 5 ] || { echo "usage" >&2; exit 2; }
             case "$2" in
               */fbx/c.fbx) echo "shelf-meaning: $2 has no vector yet: run shelf-meaning embed on its pack." >&2; exit 1;;
+              */fbx/crates/b.fbx) printf '%s\n' "Unhandled exception. System.IO.EndOfStreamException: Unable to read beyond the end of the stream." "   at System.IO.Stream.ReadExactly(Span\`1 buffer)" "   at AssetShelf.MeaningCli.<Main>(String[] args)" >&2; exit 134;;
             esac
             echo '[{"id":"Crates_abc123/fbx/c.fbx","score":0.9},{"id":"Crates_abc123/fbx/crates/b.fbx","score":0.5}]'
             """.Replace("\r", ""));
         Environment.SetEnvironmentVariable("SHELF_MEANING", exe);
         Check(SimilarSearch.AddOn(settings) == exe, "SHELF_MEANING names the add-on");
+
+        // the line to run starts the program where it was found: a terminal only finds what is on the PATH
+        Check(SimilarSearch.EmbedCommand(pack, exe) == (plainHere ? $"{exe} embed --pack Crates_abc123" : null), "an add-on that is not on the PATH is started by its full path in the line to run");
+        Check(SimilarSearch.EmbedCommand(other, exe) is null, "and a pack id that is not plain still gives no line");
+        Environment.SetEnvironmentVariable("PATH", Path.GetDirectoryName(exe));
+        Check(SimilarSearch.EmbedCommand(pack, exe) == "shelf-meaning embed --pack Crates_abc123", "one on the PATH is started by its name");
+        Environment.SetEnvironmentVariable("PATH", Dir("empty"));
+        string spaced = Path.Combine(Dir("my tools $(x)"), Path.GetFileName(exe));
+        File.WriteAllText(spaced, "");
+        f = SimilarSearch.Explain(1, "shelf-meaning: x has no vector yet: run shelf-meaning embed on its pack.", c, spaced);
+        Check(SimilarSearch.EmbedCommand(pack, spaced) is null && f.Setup && f.Command is null && f.Message.Contains(Path.GetDirectoryName(spaced)!, StringComparison.Ordinal)
+            && f.Message.Contains("embed --pack Crates_abc123\"", StringComparison.Ordinal), "a program path that is not plain is never a line to paste: the folder is named in words");
     }
     finally
     {
@@ -206,7 +283,18 @@ async Task Similar()
     }
     catch (SimilarSearch.Failed e)
     {
-        Check(e.Setup && e.Command == "shelf-meaning embed --pack Crates_abc123", "an asset without a vector: the user is told what to run");
+        Check(e.Setup && e.Command == (plainHere ? $"{exe} embed --pack Crates_abc123" : null), "an asset without a vector: the user is told what to run, with the add-on that was asked");
+    }
+
+    try
+    {
+        await SimilarSearch.LikeAsync(exe, b, items, 5);
+        Check(false, "an add-on that crashed is not an answer");
+    }
+    catch (SimilarSearch.Failed e)
+    {
+        Check(e.Setup && e.Message.Contains("EndOfStreamException", StringComparison.Ordinal) && !e.Message.Contains("MeaningCli", StringComparison.Ordinal)
+            && e.Command == (plainHere ? $"{exe} embed --pack Crates_abc123" : null), "an add-on that crashed: what happened, and the line that makes the vectors again");
     }
 
     Check(await ThrowsAsync<SimilarSearch.Failed>(() => SimilarSearch.LikeAsync(Path.Combine(s, "bin", "not-there"), a, items, 5)), "an add-on that cannot be started is a failure with a message, not a crash");
@@ -292,6 +380,9 @@ async Task Engines()
 }
 
 string Dir(string name) => Directory.CreateDirectory(Path.Combine(s, name)).FullName;
+
+static Item Make(Pack p, string path, string cls = "StaticMesh", bool raw = true) =>
+    new() { Pack = p, Path = path, Package = path, Name = Path.GetFileNameWithoutExtension(path), Class = cls, Kind = Library.KindOf(cls), Raw = raw };
 
 static string? OnPath(string exe) => Path.IsPathRooted(exe) ? (File.Exists(exe) ? exe : null)
     : (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries).Select(d => Path.Combine(d, exe)).FirstOrDefault(File.Exists);

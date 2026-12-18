@@ -41,7 +41,7 @@ public sealed partial class MainWindow
 
     private async Task SendToGodotAsync()
     {
-        List<Item> targets = [.. Targets().Where(t => t.Raw || t.Kind == "Mesh").Take(GroundworkSender.MaxFiles)];
+        List<Item> targets = [.. Targets().Where(GodotSender.Takes).Take(GroundworkSender.MaxFiles)];
         if (targets.Count == 0)
         {
             _status.Text = "Send to Godot takes meshes";
@@ -64,7 +64,7 @@ public sealed partial class MainWindow
         _toGodot.IsEnabled = false;
         Busy(targets.Count > 1 ? 0 : null);
         var sent = new List<Item>();
-        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);  // two picked assets of one name do not share a file
+        Dictionary<Item, string> names = GodotSender.Names(targets, _lib.Items);
         string last = "";
         int done = 0;
         try
@@ -85,17 +85,8 @@ public sealed partial class MainWindow
                     part = new(item, models, dir, true);
                 }
 
-                // A file name is cut at 80 characters. What tells two assets apart sits at the end (a hash-named asset is
-                // called by its pack's title plus the hash's start; a second asset of one name gets a number): keep the end.
-                string model = GroundworkSender.Model(item);
-                string first = GodotSender.Safe(model.Length > 80 ? model[..72] + model[^8..] : model), name = first;
-                for (int n = 2; !used.Add($"{item.Pack.Id}/{name}"); n++)
-                {
-                    name = $"{first[..Math.Min(first.Length, 72)]}_{n}";
-                }
-
                 _status.Text = $"{item.Name}: to .glb for Godot{of}…";
-                var (placed, written) = await GodotSender.SendAsync(part, name, _settings, blenderDir);
+                var (placed, written) = await GodotSender.SendAsync(part, names[item], _settings, blenderDir);
                 string res = GodotSender.ResPath(project, placed);
                 last = written ? $"{item.Name}: in Godot at {res}" : $"{item.Name}: {res} is already in the Godot project, left as it is";
                 Log.Write("godot", last);
@@ -345,51 +336,134 @@ public static partial class SimilarSearch
     /// <summary>An asset's id as shelf and shelf-meaning write it: &lt;pack id&gt;/&lt;asset path&gt;.</summary>
     public static string Id(Item i) => $"{i.Pack.Id}/{i.Path}";
 
+    private static string Exe => OperatingSystem.IsWindows() ? "shelf-meaning.exe" : "shelf-meaning";
+
+    private static IEnumerable<string> OnPath() =>
+        (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries).Select(d => Path.Combine(d, Exe));
+
     /// <summary>The add-on program: SHELF_MEANING, beside the app, in a checkout its build output, or on the PATH;
     /// null when it is not installed.</summary>
     public static string? AddOn(Settings s)
     {
-        string exe = OperatingSystem.IsWindows() ? "shelf-meaning.exe" : "shelf-meaning";
-        IEnumerable<string?> places = [Environment.GetEnvironmentVariable("SHELF_MEANING"), Path.Combine(AppContext.BaseDirectory, exe),
-            s.Tools.Length > 0 ? Path.Combine(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(s.Tools))!, "addons", "ShelfMeaning", "bin", "Release", "net10.0", exe) : null,
-            .. (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries).Select(d => Path.Combine(d, exe))];
+        IEnumerable<string?> places = [Environment.GetEnvironmentVariable("SHELF_MEANING"), Path.Combine(AppContext.BaseDirectory, Exe),
+            s.Tools.Length > 0 ? Path.Combine(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(s.Tools))!, "addons", "ShelfMeaning", "bin", "Release", "net10.0", Exe) : null,
+            .. OnPath()];
         return places.FirstOrDefault(p => p is { Length: > 0 } && File.Exists(p));
     }
 
-    /// <summary>The line that makes the add-on read a pack's pictures, or null when the pack's id is not plain enough
-    /// to hand out as a command (ids are folder names from stores: one with a quote or a $ in it must not be pasted
-    /// into a terminal).</summary>
-    public static string? EmbedCommand(Pack pack) => PlainRx().IsMatch(pack.Id) ? $"shelf-meaning embed --pack {pack.Id}" : null;
+    /// <summary>What starts the add-on when typed in a terminal: its name when the PATH leads to this very program (or it
+    /// is not installed yet, and will be put there), else its full path, since the app also finds it beside itself and
+    /// in a checkout, where a terminal does not look. Null when that path is not plain (a space, a quote, a $): such a
+    /// line would not do in a terminal what it says.</summary>
+    private static string? Typed(string? addOn)
+    {
+        if (addOn is null)
+        {
+            return "shelf-meaning";
+        }
+
+        string full = Path.GetFullPath(addOn);
+        return OnPath().Where(Path.IsPathRooted).FirstOrDefault(File.Exists) is { } first && Path.GetFullPath(first) == full ? "shelf-meaning"
+            : (OperatingSystem.IsWindows() ? WindowsPathRx() : PathRx()).IsMatch(full) ? full : null;
+    }
+
+    [GeneratedRegex(@"^/[A-Za-z0-9_./-]+$")]
+    private static partial Regex PathRx();
+
+    [GeneratedRegex(@"^[A-Za-z]:\\[A-Za-z0-9_.\\-]+$")]
+    private static partial Regex WindowsPathRx();
+
+    /// <summary>The line that makes the add-on read a pack's pictures, started the way a terminal finds the program
+    /// that <see cref="AddOn"/> found (<paramref name="addOn"/>; null: not installed yet). Null when the line cannot be
+    /// handed out word for word: the pack's id is not plain (ids are folder names from stores: one with a quote or a $
+    /// in it must not be pasted into a terminal), or the program's path is not.</summary>
+    public static string? EmbedCommand(Pack pack, string? addOn = null) =>
+        PlainRx().IsMatch(pack.Id) && Typed(addOn) is { } program ? $"{program} embed --pack {pack.Id}" : null;
 
     [GeneratedRegex(@"^[A-Za-z0-9_.][A-Za-z0-9_.-]*$")]
     private static partial Regex PlainRx();
 
-    private static string Embed(Item item) => EmbedCommand(item.Pack) is null
-        ? " Run \"shelf-meaning embed --pack\" with this pack's id (its folder's name in the library) in a terminal." : " Run this in a terminal:";
-
-    public static Failed NotInstalled(Item item) => new(
-        "Find similar needs the shelf-meaning add-on, which is its own download on Asset Shelf's release page (shelf-meaning-<version>-<platform>). "
-        + "Put shelf-meaning beside Asset Shelf or on the PATH. It then has to read a pack's pictures once before that pack's assets can be compared (the first run downloads its model, about 1.5 GB)."
-        + Embed(item), setup: true, EmbedCommand(item.Pack));
-
-    /// <summary>What the add-on said when it stopped without an answer, as something the user can act on.</summary>
-    public static Failed Explain(int exitCode, string stderr, Item item)
+    /// <summary>How a pack's pictures get read: the sentence that ends a message, and the line to copy when there is one.</summary>
+    private static (string Say, string? Command) Embed(Item item, string? addOn)
     {
-        string said = Untrusted.Text(stderr, 4000).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? "";
-        if (said.StartsWith("shelf-meaning: ", StringComparison.Ordinal))
+        if (Team.Base is not null)
         {
-            said = said["shelf-meaning: ".Length..];
+            // the add-on refuses to embed a team library: its vectors are made where the library is, by its owner
+            return (" In a team library that is done by the library's owner, on the computer that holds it: ask them to run shelf-meaning embed for this pack.", null);
         }
 
-        if (said.Contains("no vector yet", StringComparison.Ordinal) || said.Contains("No pack has meaning vectors", StringComparison.Ordinal))
+        if (EmbedCommand(item.Pack, addOn) is { } command)
         {
-            return new Failed($"shelf-meaning has not read the pictures of {item.Name}'s pack yet, so it has nothing to compare (the first run downloads its model, about 1.5 GB)."
-                + Embed(item), setup: true, EmbedCommand(item.Pack));
+            return (" Run this in a terminal:", command);
         }
 
-        return new Failed(said.Length > 0 ? $"shelf-meaning said: {said[..Math.Min(said.Length, 300)]}"
+        string pack = PlainRx().IsMatch(item.Pack.Id) ? $" embed --pack {item.Pack.Id}\"" : " embed --pack\" with this pack's id (its folder's name in the library)";
+        return Typed(addOn) is { } program ? ($" Run \"{program}{pack} in a terminal.", null)
+            : ($" shelf-meaning is in {Path.GetDirectoryName(Path.GetFullPath(addOn!))}, which is not on the PATH: open a terminal in that folder and run \"{(OperatingSystem.IsWindows() ? @".\" : "./")}{Exe}{pack}.", null);
+    }
+
+    /// <summary>Without the add-on: where to get it, and what it has to do once before a pack's assets can be compared.</summary>
+    public static Failed NotInstalled(Item item)
+    {
+        const string Get = "Find similar needs the shelf-meaning add-on, which is its own download on Asset Shelf's release page (shelf-meaning-<version>-<platform>). "
+            + "Put shelf-meaning beside Asset Shelf or on the PATH. It then has to read a pack's pictures once before that pack's assets can be compared";
+        var (say, command) = Embed(item, null);
+        if (command is not null)
+        {
+            // the line starts the program by its name, which only the PATH finds; beside the app, the next click gives the line with its folder
+            say = " With shelf-meaning beside Asset Shelf, click Find similar again for the line to run; with it on the PATH, run this in a terminal:";
+        }
+
+        return new Failed(Get + (Team.Base is null ? " (the first run downloads its model, about 1.5 GB)." : ".") + say, setup: true, command);
+    }
+
+    /// <summary>What the add-on said when it stopped without an answer, as something the user can act on.
+    /// <paramref name="addOn"/>: the program that was asked, for the line to run.</summary>
+    public static Failed Explain(int exitCode, string stderr, Item item, string? addOn = null)
+    {
+        // Its own message ("shelf-meaning: …") may come after any number of warnings, and when it crashes .NET prints
+        // "Unhandled exception. <what>" and then the stack: the whole of it is looked through, and a stack frame is never
+        // what the user is shown.
+        string? own = null, crash = null, last = null;
+        foreach (ReadOnlySpan<char> line in stderr.AsSpan().EnumerateLines())
+        {
+            ReadOnlySpan<char> l = line.Trim();
+            if (l.StartsWith("shelf-meaning: ", StringComparison.Ordinal))
+            {
+                own = Short(l["shelf-meaning: ".Length..]);
+            }
+            else if (l.StartsWith("Unhandled exception.", StringComparison.Ordinal))
+            {
+                crash = Short(l["Unhandled exception.".Length..].Trim());
+            }
+            else if (l.Length > 0 && !line.StartsWith("   at ", StringComparison.Ordinal) && !l.StartsWith("--- End of ", StringComparison.Ordinal))
+            {
+                last = Short(l);
+            }
+        }
+
+        if (own is not null && (own.Contains("no vector yet", StringComparison.Ordinal) || own.Contains("No pack has meaning vectors", StringComparison.Ordinal)))
+        {
+            var (say, command) = Embed(item, addOn);
+            return new Failed($"shelf-meaning has not read the pictures of {item.Name}'s pack yet, so it has nothing to compare{(Team.Base is null ? " (the first run downloads its model, about 1.5 GB)" : "")}." + say, setup: true, command);
+        }
+
+        if (own is null && crash is not null)
+        {
+            // For Find similar the add-on only reads the library's index and the packs' vector files, so a vector file
+            // that is missing or cut short is the likely cause. It makes a pack's vectors again when a file is missing,
+            // and leaves a pack alone whose list of assets is unchanged, hence the second sentence.
+            var (say, command) = Embed(item, addOn);
+            return new Failed($"shelf-meaning stopped with an error ({crash}). The vectors of {item.Name}'s pack may be incomplete or damaged; if so, making them again puts that right."
+                + (Team.Base is null ? " If the error stays, delete the meaning-* files in the pack's index folder first." : "") + say, setup: true, command);
+        }
+
+        return new Failed((own ?? last) is { Length: > 0 } said ? $"shelf-meaning said: {said}"
             : $"shelf-meaning stopped without an answer (exit code {exitCode}); it runs under a {Memory} memory cap and may have run out");
     }
+
+    /// <summary>A line of the add-on's as plain text, 300 characters at most.</summary>
+    private static string Short(ReadOnlySpan<char> line) => Untrusted.Text(line[..Math.Min(line.Length, 600)].ToString(), 300).Replace('\t', ' ').Trim();
 
     /// <summary>Asks the add-on for the assets nearest to <paramref name="item"/> and returns those of
     /// <paramref name="items"/> it names, nearest first. Throws <see cref="Failed"/> with what to do otherwise.</summary>
@@ -424,7 +498,7 @@ public static partial class SimilarSearch
             }
 
             string json = await answer.ConfigureAwait(false), said = await err.ConfigureAwait(false);
-            return p.ExitCode == 0 ? Parse(json, items, limit) : throw Explain(p.ExitCode, said, item);
+            return p.ExitCode == 0 ? Parse(json, items, limit) : throw Explain(p.ExitCode, said, item, addOn);
         }
     }
 
