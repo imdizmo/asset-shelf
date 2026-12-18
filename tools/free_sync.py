@@ -9,11 +9,16 @@ being "same", "updated" or null against the packs on disk). download fetches the
 <packs>/<source>_<id>/raw/ (Poly Haven: glTF or the texture maps; ambientCG: the material's zip), checks every file
 (Poly Haven's MD5, ambientCG's size), and writes <pack>/free.json (what was fetched, so a later catalog knows what
 changed), and in <index>/<pack>/ the pack.json, the source's picture as cover.png, and provenance.json (where it came
-from, by whom, CC0, a copy of the CC0 text in the library's licences/ folder).
+from, by whom, CC0, a copy of the CC0 text in the library's licences/ folder). An asset is picked by hand, so one that was
+removed from the library before is wanted again: when it has arrived, its folder comes off the library's removed list
+(removed.json), as "Allow again" does, and the indexer takes it like any other pack.
 Poly Haven's API asks every app to identify itself (the User-Agent below) and to credit it where its content shows
 ("Powered by Poly Haven"), which the app does.
 """
 import datetime, hashlib, json, os, re, shutil, sys, time, urllib.parse, urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
+from removed import allow, removed
 
 UA = {'User-Agent': 'AssetShelf (+https://github.com/imdizmo/asset-shelf)'}
 MAX_FILE = 2 << 30   # bytes: one downloaded file, streamed to disk
@@ -213,6 +218,9 @@ def download(source, row, packs, index, res):
             'acquired': {'how': 'free download', 'date': datetime.date.today().isoformat(), 'account': '', 'via': site, 'purchase': ''},
             'receipts': []}
     write_json(os.path.join(out, 'provenance.json'), prov)
+    # last, when all of it is in place: the indexer leaves alone every folder that is still on the removed list
+    if allow(packs, s):
+        log('  it was removed before: taken off the removed list')
     return s
 
 
@@ -233,6 +241,10 @@ def main():
         log(f'{len(rows)} in {SOURCES[source]}, {sum(1 for r in rows if r.get("have"))} already here')
         return
     packs, index = opt('--packs'), opt('--index')
+    try:
+        removed(packs)  # read before anything is fetched: a pack that arrives must be able to come off the list
+    except ValueError as e:
+        sys.exit(f'{os.path.join(packs, "removed.json")} cannot be read ({e}): nothing downloaded')
     ids = [l.strip() for l in open(opt('--ids')) if l.strip()]
     rows = {r['id']: r for r in (catalog_polyhaven() if source == 'polyhaven' else catalog_ambientcg())}
     changed, failed = [], []
@@ -254,8 +266,9 @@ def main():
 
 def _check():
     """Offline: names a source gives never leave the asset's folder; pack names stay plain; a download is written
-    whole or not at all; the licence record carries its date."""
-    import http.client, io
+    whole or not at all; the licence record carries its date; an asset that was removed and is picked again comes
+    off the removed list and is indexed."""
+    import base64, contextlib, http.client, io, subprocess
     assert safe_rel('textures/a_1k.jpg') == 'textures/a_1k.jpg'
     for bad in ('../x', '/etc/passwd', 'a/../../b', 'a//b', 'C:/x', ''):
         assert safe_rel(bad) is None, bad
@@ -329,6 +342,69 @@ def _check():
         rec = cc0_copy(os.path.join(root, 'lib', 'index'))
         assert set(rec) == {'file', 'from', 'saved', 'sha256', 'kind'}, rec
         assert rec['saved'] == datetime.date.fromtimestamp(86400 * 365).isoformat() and rec['sha256'] == hashlib.sha256(b'the text').hexdigest(), rec
+        # An asset that was removed from the library and is picked again, in a made-up library with stand-ins for the
+        # source: it is downloaded, comes off the removed list, and index_library.py, started as the app starts it
+        # after a download, indexes it. (Left on the list, its folder is passed over by the indexer for good.) One
+        # whose download fails stays on the list, and so does every other pack.
+        packs, index, work = os.path.join(root, 'again', 'packs'), os.path.join(root, 'again', 'index'), os.path.join(root, 'again', 'work')
+        os.makedirs(packs)
+        os.makedirs(work)
+        png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==')
+        asked = []
+
+        def source_get(url, binary=False):
+            asked.append(url)
+            if '/assets?t=' in url:
+                names = {'pebbles_a': 'Pebbles A', 'moss_b': 'Moss B'} if url.endswith('textures') else {}
+                return {i: {'name': n, 'categories': ['ground'], 'authors': {'A Maker': 'All'}, 'files_hash': 'v1'} for i, n in names.items()}
+            aid = url.rsplit('/', 1)[1]
+            md5 = hashlib.md5(png).hexdigest() if aid == 'pebbles_a' else '0' * 32  # the other one arrives damaged
+            return {m: {'2k': {'png': {'url': f'https://source.invalid/{aid}_{m}_2k.png', 'md5': md5, 'size': len(png)}}} for m in ('diff', 'nor_gl', 'rough')}
+
+        def source_fetch(url, dest, md5=None, size=None):
+            return save(io.BytesIO(b'the licence text' if url == CC0_URL else png), dest, md5, size)
+
+        def listed():
+            with open(os.path.join(packs, 'removed.json')) as f:
+                return json.load(f)
+
+        def run_download():
+            g, real, said = globals(), (get, fetch, sys.argv), io.StringIO()
+            g.update(get=source_get, fetch=source_fetch)
+            sys.argv = ['free_sync.py', 'download', '--source', 'polyhaven', '--packs', packs, '--index', index, '--ids', os.path.join(work, 'ids.txt'),
+                        '--res', '2k', '--changed', os.path.join(work, 'changed.txt')]
+            try:
+                with contextlib.redirect_stdout(said):
+                    main()
+            finally:
+                g['get'], g['fetch'], sys.argv = real
+            return said.getvalue()
+        gone = {n: {'title': n, 'removed': '2026-01-01'} for n in ('polyhaven_pebbles_a', 'polyhaven_moss_b', 'Other_Pack_3')}
+        with open(os.path.join(packs, 'removed.json'), 'w') as f:
+            json.dump(gone, f)
+        with open(os.path.join(work, 'ids.txt'), 'w') as f:
+            f.write('pebbles_a\nmoss_b\n')
+        said = run_download()
+        assert open(os.path.join(work, 'changed.txt')).read() == 'polyhaven_pebbles_a\n' and 'SYNC DONE 1 downloaded, 1 failed' in said, said
+        assert 'taken off the removed list' in said and sorted(listed()) == ['Other_Pack_3', 'polyhaven_moss_b'], (said, listed())
+        assert listed()['Other_Pack_3'] == gone['Other_Pack_3'] and os.listdir(packs).count('removed.json.part') == 0
+        ran = subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index_library.py'), '--kind', 'raw',
+                              '--redo', os.path.join(work, 'changed.txt'), '--order', os.path.join(work, 'changed.txt'), '--limit', '1',
+                              '--packs', packs, '--index', index, '--host', os.path.join(work, 'host', 'host')], capture_output=True, text=True, timeout=600,
+                             env={k: v for k, v in os.environ.items() if k != 'SHELF_LOCK_PID'})
+        assert ran.returncode == 0 and 'DONE  polyhaven_pebbles_a' in ran.stdout and 'INDEX LIBRARY DONE 1 indexed, 0 failed' in ran.stdout, (ran.returncode, ran.stdout, ran.stderr)
+        with open(os.path.join(index, 'polyhaven_pebbles_a', 'index.json')) as f:
+            assets = json.load(f)['assets']
+        assert [(a['class'], a['tags']) for a in assets] == [('Material', {'Maps': '3'})], assets
+        # a removed list that cannot be read stops the run before the source is asked anything
+        with open(os.path.join(packs, 'removed.json'), 'w') as f:
+            f.write('{broken')
+        del asked[:]
+        try:
+            run_download()
+            raise AssertionError('a broken removed list must stop the download')
+        except SystemExit as e:
+            assert 'cannot be read' in str(e.code) and not asked, (e.code, asked)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print('free_sync.py: ok')
