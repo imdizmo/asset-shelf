@@ -2119,7 +2119,7 @@ public sealed partial class MainWindow : Window
 
         if (Safety.Of(item.Pack) is null)
         {
-            about.Body.Children.Add(Caption("Not checked for code yet (no safety scan for this pack)."));
+            about.Body.Children.Add(Caption(Safety.NotChecked));
         }
 
         if (!item.Raw)
@@ -2507,7 +2507,7 @@ public sealed partial class MainWindow : Window
                 plan = await Task.Run(() => Sender.PlanUnreal(all, project));
             }
 
-            var warnings = targets.Select(t => t.Pack).Distinct().SelectMany(p => EngineCheck.Check(p, project).Concat(Safety.Lines(p))).Distinct().ToList();
+            var warnings = targets.Select(t => t.Pack).Distinct().SelectMany(p => EngineCheck.Check(p, project).Concat(Safety.Lines(p, orNotChecked: true))).Distinct().ToList();
             if (!await SendPreview.Ask(this, label, project, plan, warnings))
             {
                 _status.Text = $"{label}: not sent";

@@ -6,7 +6,9 @@ using AssetShelf.Look;
 
 namespace AssetShelf;
 
-/// <summary>Shows what Send to Unreal is about to do (files to copy, packages already there, missing) and asks.</summary>
+/// <summary>Shows what Send to Unreal is about to do (files to copy, packages already there, missing) and asks. The
+/// warnings are the engine check's and the safety scan's lines, "Not checked" for a pack nobody scanned included: this
+/// is where the user decides, so nothing here stops a send.</summary>
 public sealed class SendPreview : Window
 {
     private const int ListMax = 60;

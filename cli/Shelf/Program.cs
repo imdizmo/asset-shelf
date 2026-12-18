@@ -491,9 +491,24 @@ public static class Cli
             throw new InvalidOperationException($"{item.Name} ({item.Kind}) can be pulled as {string.Join(" or ", Formats(item))}, not {format}.");
         }
 
-        if (Safety.Lines(item.Pack).Where(l => l.Blocking).Select(l => l.Text).ToList() is { Count: > 0 } risky && !args.Contains("--force"))
+        // nothing leaves a pack that runs code by itself, or one nobody scanned (no verdict is not a clean one), unless
+        // the user says so
+        if (!args.Contains("--force"))
         {
-            throw new InvalidOperationException($"{item.Pack.Title} holds something that can run code ({risky[0]}). Look at it in Asset Shelf; --force pulls anyway.");
+            if (Safety.Of(item.Pack) is null)
+            {
+                string scan = _settings!.Tools is { Length: > 0 } tools ? Path.Combine(tools, "safety_scan.py") : "tools/safety_scan.py";
+                // a member's mirror holds only the files fetched so far: a scan of it would say nothing about the pack
+                string how = Team.Base is not null
+                    ? "Ask the library's owner to scan it (tools/safety_scan.py, or indexing it again)"
+                    : $"Check it with: python3 -I \"{scan}\" \"{item.Pack.FilesDir}\" \"{item.Pack.IndexDir}\"";
+                throw new InvalidOperationException($"{T(item.Pack.Title)} was never checked for code (no safety scan result for this pack). {T(how, 2000)}; --force pulls anyway.");
+            }
+
+            if (Safety.Lines(item.Pack).Where(l => l.Blocking).Select(l => l.Text).ToList() is { Count: > 0 } risky)
+            {
+                throw new InvalidOperationException($"{T(item.Pack.Title)} holds something that can run code ({risky[0]}). Look at it in Asset Shelf; --force pulls anyway.");
+            }
         }
 
         to = Path.GetFullPath(to);
@@ -504,9 +519,10 @@ public static class Cli
             await Team.FetchAsync(needs.Prepend(item));
         }
 
+        var leftOut = new LeftOut();
         List<string> written = format switch
         {
-            "raw" => CopyRaw(item, to),
+            "raw" => CopyRaw(item, to, leftOut),
             "unreal" => CopyUnreal(needs.Prepend(item), to),
             _ => await Export(item, to),
         };
@@ -528,18 +544,57 @@ public static class Cli
         string credit = item.Pack.Provenance?.Licence.Credit ?? "";
         if (args.Contains("--json"))
         {
-            Console.WriteLine(JsonSerializer.Serialize(new { id = Id(item), format, files = written, licence = LicenceOf(item.Pack), credit, provenance = Path.Combine(to, "AssetShelf.provenance.jsonl") }, Pretty));
+            Console.WriteLine(JsonSerializer.Serialize(new { id = Id(item), format, files = written, leftOut = leftOut.Count, leftOutWhy = leftOut.Count > 0 ? LeftOutWhy : "", leftOutFiles = leftOut.First, licence = LicenceOf(item.Pack), credit, provenance = Path.Combine(to, "AssetShelf.provenance.jsonl") }, Pretty));
         }
         else
         {
             Console.WriteLine($"{T(item.Name)}: {written.Count} files into {to} ({T(LicenceOf(item.Pack))}){(credit.Length > 0 ? $"\ncredit: {T(credit)}" : "")}");
+            if (leftOut.Count > 0)
+            {
+                Console.WriteLine($"left out: {leftOut.Count} {(leftOut.Count == 1 ? "file" : "files")} ({LeftOutWhy}): {T(string.Join(", ", leftOut.First.Take(3)))}{(leftOut.Count > 3 ? "…" : "")}");
+            }
         }
 
         return 0;
     }
 
-    /// <summary>A loose file (FBX, glTF, OBJ…) with the folder its textures are in, as the app hands Blender.</summary>
-    private static List<string> CopyRaw(Item item, string to)
+    // What a loose model needs, and nothing else. A pack's other files stay in the library: a game engine compiles and
+    // runs scripts it finds in a project by itself (Unity: any .cs, at once under an Editor folder), so a pull must
+    // never carry one in. Models and pictures as tools/index_raw.py lists them (MODELS, IMAGES), plus the other picture
+    // formats models point at; a list of what is let through, so a new kind of file is left out until someone adds it.
+    private static readonly HashSet<string> RawModels = new(StringComparer.OrdinalIgnoreCase) { ".fbx", ".glb", ".gltf", ".obj", ".blend" };
+
+    private static readonly HashSet<string> RawPictures = new(StringComparer.OrdinalIgnoreCase)
+        { ".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".exr", ".webp", ".bmp", ".psd", ".hdr", ".dds", ".ktx2" };
+
+    // files that only mean something beside their model: a glTF's buffers, an OBJ's material list
+    private static readonly Dictionary<string, string> RawBeside = new(StringComparer.OrdinalIgnoreCase) { [".bin"] = ".gltf", [".mtl"] = ".obj" };
+
+    private const string LeftOutWhy = "not a model, a picture, or a glTF's .bin or an OBJ's .mtl beside it: scripts and everything else stay in the library";
+
+    /// <summary>The files a pull did not copy: how many, and the first few by name (the same ones on every run; a
+    /// pack can hold any number of them).</summary>
+    private sealed class LeftOut
+    {
+        public int Count { get; private set; }
+
+        public SortedSet<string> First { get; } = new(StringComparer.Ordinal);
+
+        public void Add(string path)
+        {
+            Count++;
+            First.Add(path);
+            if (First.Count > 20)
+            {
+                First.Remove(First.Max!);
+            }
+        }
+    }
+
+    /// <summary>A loose file (FBX, glTF, OBJ…) with the folder its textures are in, as the app hands Blender: model
+    /// and picture files only. Every other file under that folder is counted in <paramref name="leftOut"/> (by its
+    /// path in the pack) and is not copied.</summary>
+    private static List<string> CopyRaw(Item item, string to, LeftOut leftOut)
     {
         string raw = Path.Combine(item.Pack.FilesDir, "raw");
         string[] parts = item.Path.Split('/');
@@ -551,9 +606,37 @@ public static class Cli
         string top = Path.Combine(raw, Path.Combine(parts[..Math.Min(2, parts.Length - 1)]));
         string dest = Path.Combine(to, SafeName(item.Pack.Id));
         var written = new List<string>();
+        var kinds = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal); // per folder, the extensions in it
+        bool Wanted(string f)
+        {
+            string ext = Path.GetExtension(f);
+            if (RawModels.Contains(ext) || RawPictures.Contains(ext))
+            {
+                return true;
+            }
+
+            if (!RawBeside.TryGetValue(ext, out string? model) || Path.GetDirectoryName(f) is not { } dir || !Directory.Exists(dir))
+            {
+                return false;
+            }
+
+            if (!kinds.TryGetValue(dir, out HashSet<string>? there))
+            {
+                kinds[dir] = there = Directory.EnumerateFiles(dir).Select(Path.GetExtension).ToHashSet(StringComparer.OrdinalIgnoreCase)!;
+            }
+
+            return there.Contains(model);
+        }
+
         // never a link (followed out of the pack), never outside the pack or the target, never over a file already there
         foreach (string f in Directory.Exists(top) ? Directory.EnumerateFiles(top, "*", NoLinks) : [Path.Combine(raw, item.Path)])
         {
+            if (!Wanted(f))
+            {
+                leftOut.Add(Path.GetRelativePath(raw, f));
+                continue;
+            }
+
             string d = Path.Combine(dest, Path.GetRelativePath(raw, f));
             if (CopyInside(raw, f, to, d))
             {

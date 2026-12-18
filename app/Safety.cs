@@ -39,10 +39,21 @@ public static class Safety
         return Cache[pack.Id] = r;
     }
 
-    /// <summary>Lines for the details panel and the send preview; empty when the pack is clean or was not scanned.</summary>
-    public static List<(string Text, bool Blocking)> Lines(Pack pack)
+    /// <summary>What is said about a pack with no scan result (never scanned, or a result that cannot be read): no
+    /// verdict is not a clean one.</summary>
+    public const string NotChecked = "Not checked for code yet (no safety scan for this pack).";
+
+    /// <summary>Lines for the details panel and the send preview; empty when the pack is clean. A pack that was not
+    /// scanned gives no line either, unless <paramref name="orNotChecked"/> asks for the "Not checked" one (the send
+    /// preview does; the details panel writes that line itself, and shelf pull refuses such a pack on its own).</summary>
+    public static List<(string Text, bool Blocking)> Lines(Pack pack, bool orNotChecked = false)
     {
-        if (Of(pack) is not { } s || s.Level == "ok")
+        if (Of(pack) is not { } s)
+        {
+            return orNotChecked ? [(NotChecked, false)] : [];
+        }
+
+        if (s.Level == "ok")
         {
             return [];
         }
