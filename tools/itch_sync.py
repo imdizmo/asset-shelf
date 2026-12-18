@@ -17,15 +17,17 @@ could not run at all: 3 when another job is changing the library (--download tak
 Per game, one model format is kept (FBX, else Blend, glTF, OBJ, else a zip of unknown content; engine copies skipped),
 in <packs>/itch_<creator>_<title>_<game id>/raw/<format>/; a game shipping only a .unitypackage gets its models and
 textures pulled out into raw/unity. <pack>/itch.json records each kept file's upload id and MD5, so a later sync knows
-what changed; files from before it existed are recognised by name and size. Every download is checked against the MD5
+what changed; files from before it existed are recognised by name and size. A file keeps its upload's name as far as
+that is plain Latin letters, and always a stem and its ending. Every download is checked against the MD5
 itch.io gives. The store page (cover, screenshots, licence words) goes to <index>/<pack>/pack.json. A game is known by
-the id in its itch.json: when its creator renames it, it stays in the folder it has.
+the id in its itch.json: when its creator renames it, it stays in the folder it has. A --free game is picked by hand:
+when it has arrived it comes off the library's removed list, if it was on it.
 """
 import contextlib, gzip, html, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.parse, urllib.request, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
 from library_lock import Busy, held
-from removed import without_removed
+from removed import allow, removed, without_removed
 
 UA = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0'}
 RANK = ['fbx', 'blender', 'gltf', 'obj', 'other']
@@ -38,6 +40,7 @@ UNPACK_TOTAL = 64 << 30  # everything inside one .unitypackage, unpacked
 UNPACK_ENTRY = 8 << 30   # one entry of it
 UNPACK_COUNT = 400000    # its entries (four to an asset)
 UNPACK_HEADER = 1 << 20  # one extended header in it (a long name, pax records): the tar reader holds those in memory
+UNPACK_HEADERS = 8       # extended headers in a row before one entry (a real one has two or three): held together
 PATHNAME_MAX = 4096      # an asset's path inside it: a path is short
 FREE_MARGIN = 1 << 30    # left free on a disk after a download
 
@@ -116,6 +119,27 @@ def slug(s):
 
 def short(s):
     return re.sub(r'[^A-Za-z0-9]+', '_', re.sub(r'[\(\[].*?[\)\]]', '', s)).strip('_')[:50]
+
+
+def leaf(name, mark=''):
+    """The file name an upload is kept under in raw/<format>/: its own as slug() leaves it, while that still has a
+    stem and its ending. A name that loses one of them (no Latin letter before the ending, or too long to keep
+    whole) gets "x" for the stem and keeps the ending: the indexer and the safety scan know an archive by it, and a
+    file named just ".zip" once made download() take the whole format folder for its old unpacked copy.
+    mark goes between the stem and the ending."""
+    ext = re.search(r'(\.[A-Za-z0-9]{1,12})?\Z', name).group()
+    plain = slug(name)
+    if not mark and plain.lower().endswith(ext.lower()) and plain[:len(plain) - len(ext)].strip('.'):
+        return plain
+    return (slug(name[:len(name) - len(ext)])[:90 - len(ext) - len(mark)].strip('.') or 'x') + mark + ext
+
+
+def names(keep):
+    """{upload id: file name} for the uploads kept of one game. Two that come out as one name (also when only the
+    case differs: not every disk tells) get their upload id into it, so the second is not written over the first."""
+    plain = [leaf(u['filename']) for u, _ in keep]
+    low = [n.lower() for n in plain]
+    return {u['id']: n if low.count(n.lower()) == 1 else leaf(u['filename'], f"_{u['id']}") for (u, _), n in zip(keep, plain)}
 
 
 def fmt(name):
@@ -250,9 +274,9 @@ def known(packs, g, keep):
     raw = os.path.join(packs, g['slug'], 'raw')
     if not os.path.isdir(raw):
         return None
-    files = {}
+    files, name = {}, names(keep)
     for u, f in keep:
-        p = os.path.join(raw, f, slug(u['filename']))
+        p = os.path.join(raw, f, name[u['id']])
         # itch.io gives no size for some uploads (externally stored ones): then the file being there is enough
         same_size = os.path.exists(p) and (not u.get('size') or os.path.getsize(p) == u.get('size'))
         if f == 'unity' and os.path.isdir(os.path.join(raw, 'unity')) or same_size:
@@ -395,7 +419,8 @@ def unity_materials(paths, mats, metas, prefabs=None):
 class Entry(tarfile.TarInfo):
     """The limits tarfile needs before from_unitypackage's loop sees an entry: it reads an extended header (pax
     records, a GNU long name) and a sparse file's map whole into memory, whatever size the package claims for them.
-    Headers are capped; sparse files, which no Unity package holds, are refused."""
+    Headers are capped, one by one and as a run before one entry; sparse files, which no Unity package holds, are
+    refused."""
 
     def _proc_member(self, t):
         if self.type == tarfile.GNUTYPE_SPARSE:
@@ -404,8 +429,15 @@ class Entry(tarfile.TarInfo):
             size = self.size
             if self.type == tarfile.XGLTYPE:  # a global header stays for the rest of the archive: they share one allowance
                 size = t.global_headers = getattr(t, 'global_headers', 0) + self.size
-            if size > UNPACK_HEADER:
-                raise RuntimeError(f'{os.path.basename(t.name)}: past the unpacking limit ({UNPACK_HEADER >> 10} KB for an extended header)')
+            # tarfile reads what follows such a header from inside the call that still holds it, so a run of them
+            # before one entry is in memory all at once, and a long run ends in the reader's stack running out: a
+            # run shares the allowance of one header and has an end
+            t.run, t.run_size = getattr(t, 'run', 0) + 1, getattr(t, 'run_size', 0) + self.size
+            if max(size, t.run_size) > UNPACK_HEADER or t.run > UNPACK_HEADERS:
+                raise RuntimeError(f'{os.path.basename(t.name)}: past the unpacking limit ({UNPACK_HEADER >> 10} KB for the extended headers '
+                                   f'before one entry, {UNPACK_HEADERS} of them)')
+        else:
+            t.run = t.run_size = 0  # an entry itself: the next one starts a new run
         return super()._proc_member(t)
 
     def _proc_gnusparse_10(self, *a):  # the map of a sparse file in pax form: read from the archive without end
@@ -619,6 +651,7 @@ def download(g, packs, index):
     raw = os.path.join(packs, g['slug'], 'raw')
     rec = known(packs, g, keep) or {'game': g['game']['id'], 'files': {}}
     todo = [(u, f) for u, f in keep if not (u.get('md5_hash') and rec['files'].get(str(u['id']), {}).get('md5') == u['md5_hash'])]
+    name = names(keep)
     room(todo, packs, g['game']['title'])
     for u, f in todo:
         log(f"  {u['filename']} ({(u.get('size') or 0) / 1e6:.0f} MB)")
@@ -637,10 +670,12 @@ def download(g, packs, index):
                 with contextlib.suppress(OSError):
                     os.remove(pkg)
         else:
-            dest = os.path.join(raw, f, slug(u['filename']))
+            dest = os.path.join(raw, f, name[u['id']])
             fetch(g, u, dest)
+            # the old unpacked copy is the folder named like the archive without its ending: never, whatever the
+            # archive is called, the format folder itself with everything else that was downloaded into it
             unpacked = dest[:-4] if dest.lower().endswith('.zip') else None
-            if unpacked and os.path.isdir(unpacked):
+            if unpacked and os.path.basename(unpacked) and os.path.isdir(unpacked):
                 shutil.rmtree(unpacked)  # the indexer unpacks it again from the new archive
         rec['files'][str(u['id'])] = {'md5': u.get('md5_hash'), 'filename': u['filename'], 'format': f}
         write_json(record_path(packs, g['slug']), rec)  # after each file: the record says what is on disk, also when the next one fails
@@ -688,7 +723,11 @@ def sync(args, opt):
     skip = [a.lower() for i, a in enumerate(args) if i and args[i - 1] == '--skip']  # --skip <text>, any number of times
     games = [g for g in games if not any(t in g['slug'].lower() for t in skip)]
     p = plan(games, packs)
-    if not opt('--free'):  # a free pack picked by hand is wanted, removed before or not
+    if opt('--free'):
+        # a free pack picked by hand is wanted, removed before or not, and comes off the removed list when it has
+        # arrived: the list is read here, so one that cannot be read stops the run before anything is fetched
+        removed(packs)
+    else:
         p = without_removed(p, packs, log)
     log(f"{len(p['new'])} new, {len(p['updated'])} updated, {len(p['same'])} up to date")
     for r in p['new'][:20]:
@@ -705,6 +744,9 @@ def sync(args, opt):
         log(f"DOWNLOAD {row['title']}")
         try:
             download(by[row['slug']], packs, index)
+            # the indexer leaves alone every folder that is still on the removed list
+            if opt('--free') and allow(packs, row['slug'], row['game']):
+                log('  it was removed before: taken off the removed list')
             changed.append(row['slug'])
         except Exception as e:  # one game failing does not stop the others
             log(f"FAIL {row['title']}: {e}")
@@ -718,12 +760,13 @@ def sync(args, opt):
 
 def _check():
     """The tool against stand-ins for itch.io, curl and the disk, in a made-up library: the redirect rule, renamed
-    games, a record that cannot be read, the unpacking and download limits, packages cut short, the swap of a Unity
-    copy under failures, the disk space check, the lock and the failure report."""
-    import email.message, hashlib, io, tempfile, urllib.response
+    games, a record that cannot be read, upload names that do not make a file name, the unpacking and download
+    limits, packages cut short, the swap of a Unity copy under failures, the disk space check, the lock, the failure
+    report, and a free game that was removed and is picked again."""
+    import email.message, hashlib, io, tempfile, urllib.response, zipfile
     g = globals()
     saved = {k: g[k] for k in ('STAGE', 'UNPACK_TOTAL', 'UNPACK_ENTRY', 'UNPACK_COUNT', 'curl', 'download_url', 'store_page',
-                               'library', 'free_bytes', 'log')}
+                               'library', 'free', 'free_bytes', 'log')}
     served, said, calls = {}, [], []
 
     def fake_curl(url, out, cap):
@@ -743,9 +786,10 @@ def _check():
         return {'game': {'id': gid, 'title': title, 'url': 'https://maker.itch.io/x'}, 'key': None, 'acquired': '', 'creator': 'Maker',
                 'uploads': list(uploads), 'slug': f'itch_Maker_{short(title)}_{gid}'}
 
-    def package(*files, before=()):
+    def package(*files, before=(), pax=None):
         """A .unitypackage: <guid>/asset and <guid>/pathname for each (path, bytes), after the entries of the tar
-        format's own kinds in before, each a (type, bytes)."""
+        format's own kinds in before, each a (type, bytes). pax: records every entry gets in an extended header of
+        its own."""
         out = io.BytesIO()
         with tarfile.open(fileobj=out, mode='w:gz') as t:
             for kind, b in before:
@@ -755,7 +799,7 @@ def _check():
             for i, (path, data) in enumerate(files):
                 for kind, b in (('asset', data), ('pathname', path.encode())):
                     m = tarfile.TarInfo(f'{i:032x}/{kind}')
-                    m.size = len(b)
+                    m.size, m.pax_headers = len(b), pax or {}
                     t.addfile(m, io.BytesIO(b))
         return out.getvalue()
 
@@ -835,6 +879,35 @@ def _check():
             assert open(os.path.join(old, 'raw', 'fbx', 'crates_fbx.zip'), 'rb').read() == b'second build' and not os.path.exists(os.path.join(packs, 'itch_Maker_New_Name_7'))
             assert plan(games, packs)['same'] and not [x for x in os.listdir(packs) if x.startswith('itch_') and x != 'itch_Maker_Old_Name_7']
 
+            # An upload's name does not always make a file name: with no Latin letter before its ending it came out
+            # as ".zip", and the "old unpacked copy" deleted after the download was then the format folder itself,
+            # with every file of the game in it. Such a file gets a stem, a long name keeps its ending, an ordinary
+            # name stays as it always was, and two uploads that come out as one name are kept apart.
+            for same in ('crates_fbx.zip', 'Stone Kit (FBX).zip', 'a .zip', 'tree.FBX', 'kit.z01', 'fbx'):
+                assert leaf(same) == slug(same), (same, leaf(same))
+            for name, want in (('\u6a21\u578b.zip', 'x.zip'), ('..7z', 'x.7z'), ('.fbx', 'x.fbx'), ('L' * 97 + '.zip', 'L' * 86 + '.zip'),
+                               ('\u6a21\u578b.Z01', 'x.Z01')):
+                assert leaf(name) == want and len(want) <= 90, (name, leaf(name))
+            mixed = game(3, 'Mixed', upload(30, 'kit.zip', b'kit one'), upload(31, '\u6a21\u578b.zip', b'models'),
+                         upload(32, '\u041c\u043e\u0434\u0435\u043b\u0438.zip', b'more models'))
+            assert names(wanted(mixed['uploads'])) == {30: 'kit.zip', 31: 'x_31.zip', 32: 'x_32.zip'}, names(wanted(mixed['uploads']))
+            assert names([(upload(1, 'Set.zip', b''), 'other'), (upload(2, 'set.zip', b''), 'other')]) == {1: 'Set_1.zip', 2: 'set_2.zip'}
+            other = os.path.join(packs, mixed['slug'], 'raw', 'other')
+            for unpacked in ('kit', 'x_31', 'x_32'):  # as the indexer left them after an earlier download
+                os.makedirs(os.path.join(other, unpacked))
+                open(os.path.join(other, unpacked, 'old.png'), 'wb').write(b'old')
+            download(mixed, packs, index)
+            assert tree(other) == ['kit.zip', 'x_31.zip', 'x_32.zip'], tree(other)  # each archive there, its old unpacked copy gone
+            assert [open(os.path.join(other, n), 'rb').read() for n in tree(other)] == [b'kit one', b'models', b'more models']
+            assert plan([mixed], packs)['same']
+            os.makedirs(os.path.join(other, 'x_32'))
+            open(os.path.join(other, 'x_32', 'new.png'), 'wb').write(b'unpacked')
+            mixed['uploads'][1] = upload(31, '\u6a21\u578b.zip', b'models, second build')
+            download(mixed, packs, index)  # an update of one of them leaves the others, and what was unpacked of them
+            assert tree(other) == ['kit.zip', 'x_31.zip', 'x_32.zip', 'x_32/new.png'], tree(other)
+            assert open(os.path.join(other, 'x_31.zip'), 'rb').read() == b'models, second build' and plan([mixed], packs)['same']
+            shutil.rmtree(os.path.join(packs, mixed['slug']))
+
             # downloads: curl gets a ceiling, and a file that is not what itch.io says is not kept
             argv = []
             curl_real = saved['curl']
@@ -869,9 +942,21 @@ def _check():
                                  ('sparse file', [(tarfile.GNUTYPE_SPARSE, b'')]), ('sparse file', [(tarfile.XHDTYPE, sparse10)])):
                 open(os.path.join(tmp, 'odd.unitypackage'), 'wb').write(package(('Assets/a.fbx', b'mesh'), before=before))
                 fails(what, from_unitypackage, os.path.join(tmp, 'odd.unitypackage'), un + '2')
-            open(os.path.join(tmp, 'odd.unitypackage'), 'wb').write(package(('Assets/a.fbx', b'mesh'), before=[(tarfile.XHDTYPE, b'16 comment=fine\n')]))
-            shutil.rmtree(un + '2')
-            assert from_unitypackage(os.path.join(tmp, 'odd.unitypackage'), un + '2') == 1  # an ordinary one is read
+            # A run of such headers before one entry is held in memory together: headers that are each under the cap
+            # but not together, or just many small ones (which also ran the tar reader out of stack), are refused.
+            fine = (tarfile.XHDTYPE, b'16 comment=fine\n')
+            for before in ([(tarfile.GNUTYPE_LONGNAME, bytes(UNPACK_HEADER // 2))] * 3, [(tarfile.XHDTYPE, b'%d comment=%s\n' % (UNPACK_HEADER // 2, b'c' * (UNPACK_HEADER // 2 - 16)))] * 3,
+                           [(tarfile.GNUTYPE_LONGNAME, b'name\0')] * (UNPACK_HEADERS + 1), [fine] * (UNPACK_HEADERS + 1), [(tarfile.GNUTYPE_LONGNAME, b'name\0')] * 3000):
+                open(os.path.join(tmp, 'odd.unitypackage'), 'wb').write(package(('Assets/a.fbx', b'mesh'), before=before))
+                fails('extended header', from_unitypackage, os.path.join(tmp, 'odd.unitypackage'), un + '2')
+            # an ordinary one is read: a header or a short run of them, and a package where every entry has its own
+            # (together far over the allowance of one run: each entry starts a new one)
+            assert 8 * (UNPACK_HEADER // 3) > 2 * UNPACK_HEADER and UNPACK_HEADERS >= 3
+            for count, odd in ((1, package(('Assets/a.fbx', b'mesh'), before=[fine])), (1, package(('Assets/a.fbx', b'mesh'), before=[fine] * UNPACK_HEADERS)),
+                               (4, package(*((f'Assets/m{i}.fbx', b'mesh') for i in range(4)), pax={'comment': 'c' * (UNPACK_HEADER // 3)}))):
+                open(os.path.join(tmp, 'odd.unitypackage'), 'wb').write(odd)
+                shutil.rmtree(un + '2')
+                assert from_unitypackage(os.path.join(tmp, 'odd.unitypackage'), un + '2') == count
             shutil.rmtree(un + '2')
 
             # a Unity copy is swapped only for a whole new one: every failure on the way leaves the old copy as it was
@@ -942,6 +1027,45 @@ def _check():
             served['broken_fbx.zip'] = b'x'
             main(run + ['--download'])
             assert json.load(open(out['failed'])) == [] and open(out['changed']).read() == 'itch_Maker_Broken_2\n'
+
+            # Free games that were removed from the library and are picked again by hand (--free), in a library of
+            # their own: each is downloaded and comes off the removed list, also one that was removed under an earlier
+            # name, and index_library.py, started as the app starts it after a download, then indexes them. (Left on
+            # the list, their folders are passed over by the indexer for good.) One whose download fails stays on the
+            # list, and so do the others.
+            def tiles(name):
+                z = io.BytesIO()
+                with zipfile.ZipFile(z, 'w') as f:
+                    f.writestr(name + '/floor.png', b'not much of a picture')
+                return z.getvalue()
+            picked = [game(11, 'Tiles', upload(110, 'tiles.zip', tiles('tiles'))), game(12, 'Lost', upload(120, 'lost.zip', b'x')),
+                      game(13, 'Walls', upload(130, 'walls.zip', tiles('walls')))]
+            served['lost.zip'] = 22
+            g['free'] = lambda listing: [dict(x) for x in picked]
+            gone = {'itch_Maker_Tiles_11': {'title': 'Tiles', 'game': 11}, 'itch_Maker_Lost_12': {'title': 'Lost', 'game': 12},
+                    'itch_Maker_Fences_13': {'title': 'Fences', 'game': '13'}, 'Other_Pack_9': {'title': 'Other', 'listing': 'L9'}}
+            packs2, index2 = os.path.join(tmp, 'free', 'packs'), os.path.join(tmp, 'free', 'index')
+            os.makedirs(packs2)
+            json.dump(gone, open(os.path.join(packs2, 'removed.json'), 'w'))
+            pick = ['sync', '--packs', packs2, '--index', index2, '--free', os.path.join(tmp, 'pages.txt'), '--changed', out['changed'], '--failed', out['failed']]
+            del said[:]
+            main(pick + ['--download'])
+            assert open(out['changed']).read() == 'itch_Maker_Tiles_11\nitch_Maker_Walls_13\n' and [r['slug'] for r in json.load(open(out['failed']))] == ['itch_Maker_Lost_12']
+            assert json.load(open(os.path.join(packs2, 'removed.json'))) == {k: gone[k] for k in ('itch_Maker_Lost_12', 'Other_Pack_9')}
+            assert sum('taken off the removed list' in line for line in said) == 2, said
+            ran = subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index_library.py'), '--kind', 'raw',
+                                  '--redo', out['changed'], '--order', out['changed'], '--limit', '2', '--packs', packs2, '--index', index2,
+                                  '--host', os.path.join(tmp, 'host', 'host')], capture_output=True, text=True, timeout=600,
+                                 env={k: v for k, v in os.environ.items() if k != 'SHELF_LOCK_PID'})
+            assert ran.returncode == 0 and 'INDEX LIBRARY DONE 2 indexed, 0 failed' in ran.stdout, (ran.returncode, ran.stdout, ran.stderr)
+            for pack, folder in (('itch_Maker_Tiles_11', 'other/tiles/tiles'), ('itch_Maker_Walls_13', 'other/walls/walls')):
+                assert [a['path'] for a in json.load(open(os.path.join(index2, pack, 'index.json')))['assets']] == [folder], ran.stdout
+            # a removed list that cannot be read stops such a run before anything is fetched
+            open(os.path.join(packs2, 'removed.json'), 'w').write('{broken')
+            picked.append(game(14, 'More', upload(140, 'more.zip', b'more')))
+            n = len(calls)
+            fails('JSONDecodeError', main, pick + ['--download'])
+            assert len(calls) == n and not os.path.exists(os.path.join(packs2, 'itch_Maker_More_14'))
             json.dump({'host': 'another computer', 'pid': 1, 'what': 'index', 'since': time.time()}, open(os.path.join(packs, '.shelf-lock'), 'w'))
             n = len(calls)
             try:
