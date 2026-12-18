@@ -37,6 +37,7 @@ public sealed partial class MainWindow
             {
                 _settings.HideAutoTags = !on;
                 _settings.Save();
+                _similar = null;  // a Find similar grid would swallow the refresh: the tag list is redrawn in the usual grid
                 Refresh();
             }));
     }
