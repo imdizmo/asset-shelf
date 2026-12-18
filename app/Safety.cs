@@ -10,6 +10,9 @@ public static class Safety
 
     private static readonly Dictionary<string, (string Level, List<Finding> Findings)?> Cache = [];
 
+    /// <summary>Drops what was read for the pack: it was scanned again.</summary>
+    public static void Forget(Pack pack) => Cache.Remove(pack.Id);
+
     /// <summary>The pack's level ("danger", "review", "ok") and findings, or null when it was not scanned or its
     /// result cannot be read as one of those three.</summary>
     public static (string Level, List<Finding> Findings)? Of(Pack pack)

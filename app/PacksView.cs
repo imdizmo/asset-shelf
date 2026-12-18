@@ -40,6 +40,33 @@ public sealed class PacksView
     /// <summary>Asked to remove a pack from the library; null when this user cannot change the library. Set by the window.</summary>
     public Action<Pack>? Remove { get; set; }
 
+    /// <summary>Asked to look through a pack again for anything that runs code (tools/safety_scan.py); null when this
+    /// user cannot change the library. Set by the window.</summary>
+    public Action<Pack>? Check { get; set; }
+
+    /// <summary>Asked to compare a Fab pack's files with the manifest it was downloaded from; null when not offered.
+    /// Set by the window.</summary>
+    public Action<Pack>? Verify { get; set; }
+
+    // what the last job on a pack found (a file comparison, say): shown on that pack's page until the next one
+    private (string Pack, IReadOnlyList<string> Lines, bool Bad)? _note;
+
+    /// <summary>Shows what a job found on the pack's page, in place of the last such note.</summary>
+    public void Note(Pack p, IReadOnlyList<string> lines, bool bad)
+    {
+        _note = (p.Id, lines, bad);
+        Redraw(p);
+    }
+
+    /// <summary>Draws the pack's page again when it is the one shown (its verdict or its note changed).</summary>
+    public void Redraw(Pack p)
+    {
+        if (_picked is { } now && now.Id == p.Id)
+        {
+            ShowPack(now);
+        }
+    }
+
     /// <summary>Whether the current project's words hide a pack; set by the window.</summary>
     public Func<Pack, bool> Hidden { get; set; } = _ => false;
 
@@ -479,6 +506,23 @@ public sealed class PacksView
             buttons.Children.Add(page);
         }
 
+        if (Check is { } check && !p.Published)
+        {
+            Button scan = Look.Chrome.TextButton("Check this pack", "Look through this pack's files for anything that can run code once it is in a project (startup scripts, programs, plugins), and show what was found here.");
+            scan.HorizontalAlignment = HorizontalAlignment.Stretch;
+            scan.Click += (_, _) => check(p);
+            buttons.Children.Add(scan);
+        }
+
+        // only a pack downloaded by the Fab sync has the manifest to compare with
+        if (Verify is { } verify && !p.Published && File.Exists(Path.Combine(p.FilesDir, "unreal.manifest")))
+        {
+            Button files = Look.Chrome.TextButton("Verify files", "Compare every file of this pack with the list it was downloaded from: all there, the right size, the right content. Reads the whole pack, so a large one takes a while.");
+            files.HorizontalAlignment = HorizontalAlignment.Stretch;
+            files.Click += (_, _) => verify(p);
+            buttons.Children.Add(files);
+        }
+
         if (Remove is { } take && !p.Published)
         {
             Button remove = Look.Chrome.TextButton("Remove from the library…", "Delete this pack's files and index from the library, and keep the syncs from downloading it again.");
@@ -488,6 +532,31 @@ public sealed class PacksView
         }
 
         Details.Children.Add(buttons);
+
+        if (_note is { } note && note.Pack == p.Id)
+        {
+            var found = new StackPanel { Margin = new Thickness(10, 0, 10, 10), Spacing = 1 };
+            foreach (string text in note.Lines)
+            {
+                found.Children.Add(new SelectableTextBlock { Text = text, FontSize = Look.Theme.Label, Foreground = note.Bad ? Look.Theme.Warning : Look.Theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
+            }
+
+            Details.Children.Add(found);
+        }
+
+        var verdict = Safety.Of(p);
+        if (!p.Published && (verdict is null || verdict.Value.Level == "ok"))
+        {
+            // the clean and the never-scanned pack each say so: otherwise "Check this pack" would seem to do nothing
+            Details.Children.Add(new TextBlock
+            {
+                Text = verdict is null ? "Not checked for code yet (no safety scan for this pack)." : "Checked: nothing in it runs code.",
+                Margin = new Thickness(10, 0, 10, 10),
+                FontSize = Look.Theme.Caption,
+                Foreground = Look.Theme.TextTertiary,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
 
         if (Safety.Lines(p) is { Count: > 0 } safety)
         {

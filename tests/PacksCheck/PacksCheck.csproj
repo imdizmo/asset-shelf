@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The pack actions' check, run by tests/pack-actions-check.sh -->
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <!-- As the app has it: numbers are written the same way whatever the computer's language, so the check reads what
+       the app shows and passes on a computer that is not set to English -->
+  <PropertyGroup><InvariantGlobalization>true</InvariantGlobalization></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../../app/AssetShelf.csproj" /></ItemGroup>
+</Project>
