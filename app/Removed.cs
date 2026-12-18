@@ -9,8 +9,8 @@ using AssetShelf.Look;
 namespace AssetShelf;
 
 /// <summary>Packs taken out of the library on purpose: &lt;packs&gt;/removed.json, one entry per pack folder (title, Fab
-/// listing, date). The sync tools read it (tools/removed.py) and leave those packs alone although the source still has
-/// them. It lives in the library, so every computer and the nightly check follow the same list.</summary>
+/// listing, itch.io game id, date). The sync tools read it (tools/removed.py) and leave those packs alone although the
+/// source still has them. It lives in the library, so every computer and the nightly check follow the same list.</summary>
 public static class Removed
 {
     private static string FileOf(string packs) => Path.Combine(packs, "removed.json");
@@ -28,17 +28,48 @@ public static class Removed
     }
 
     /// <summary>Notes the pack as removed, then deletes its index folder and its files. The note is written first, so
-    /// a sync that runs meanwhile does not fetch the pack again; whatever a failed delete leaves can be deleted by hand.</summary>
+    /// a sync that runs meanwhile does not fetch the pack again; whatever a failed delete leaves shows in the Removed
+    /// packs window as "files still on disk", with "Delete again" (<see cref="Finish"/>).</summary>
     public static void Take(Settings s, string folder, string title, string url)
     {
-        if (folder.Length == 0 || folder is "." or ".." || folder != Path.GetFileName(folder))
+        if (!Named(folder))
         {
             throw new IOException($"Not a pack folder: {folder}");
         }
 
         JsonObject list = Load(s.Packs);
-        list[folder] = new JsonObject { ["title"] = title, ["listing"] = Listing(Path.Combine(s.Packs, folder), url), ["removed"] = DateTime.Now.ToString("yyyy-MM-dd") };
+        var row = new JsonObject { ["title"] = title, ["listing"] = Listing(Path.Combine(s.Packs, folder), url) };
+        if (Game(Path.Combine(s.Packs, folder)) is { } game)
+        {
+            row["game"] = game;
+        }
+
+        row["removed"] = DateTime.Now.ToString("yyyy-MM-dd");
+        list[folder] = row;
         Save(s.Packs, list);
+        Delete(s, folder);
+    }
+
+    /// <summary>True when a pack on the list still has a folder in the library: its removal did not get to delete
+    /// everything (a file in use, the share dropping out), or the pack was put back by hand.</summary>
+    public static bool Left(Settings s, string folder) =>
+        Named(folder) && new[] { s.Index, s.Packs }.Any(root => root.Length > 0 && Directory.Exists(Path.Combine(root, folder)));
+
+    /// <summary>Deletes what is left of a pack that is on the list; the list stays as it is.</summary>
+    public static void Finish(Settings s, string folder)
+    {
+        if (!Named(folder) || !Load(s.Packs).ContainsKey(folder))
+        {
+            throw new IOException($"Not a removed pack: {folder}");
+        }
+
+        Delete(s, folder);
+    }
+
+    private static bool Named(string folder) => folder.Length > 0 && folder is not ("." or "..") && folder == Path.GetFileName(folder);
+
+    private static void Delete(Settings s, string folder)
+    {
         foreach (string root in new[] { s.Index, s.Packs })
         {
             string dir = Path.Combine(root, folder);
@@ -75,12 +106,30 @@ public static class Removed
         Match m = Regex.Match(url, "listings/([0-9a-f-]{36})");
         return m.Success ? m.Groups[1].Value : null;
     }
+
+    /// <summary>The pack's itch.io game id (the sync's record of the pack, itch.json), as that file has it, or null.
+    /// A game's folder name holds its title, which the seller can change: the id is what keeps it out.</summary>
+    private static JsonNode? Game(string packDir)
+    {
+        try
+        {
+            string f = Path.Combine(packDir, "itch.json");
+            return File.Exists(f) && JsonNode.Parse(File.ReadAllBytes(f))?["game"] is JsonValue g
+                && g.GetValueKind() is JsonValueKind.Number or JsonValueKind.String && g.ToString().Length > 0 ? g.DeepClone() : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
 }
 
-/// <summary>File &gt; Removed packs…: the list, each pack with "Allow again".</summary>
+/// <summary>File &gt; Removed packs…: the list, each pack with "Allow again". With <paramref name="index"/> given, a
+/// pack whose removal left files behind is marked, and "Delete again" (<paramref name="deleteAgain"/>: takes the pack
+/// folder, answers why it failed or null) finishes it.</summary>
 public sealed class RemovedDialog : Window
 {
-    public RemovedDialog(string packs)
+    public RemovedDialog(string packs, string? index = null, Func<string, Task<string?>>? deleteAgain = null)
     {
         Title = "Removed packs";
         Width = 560;
@@ -113,7 +162,30 @@ public sealed class RemovedDialog : Window
                 var line = new DockPanel();
                 DockPanel.SetDock(allow, Dock.Right);
                 line.Children.Add(allow);
-                line.Children.Add(Line($"{row?["title"] ?? folder}  ·  removed {row?["removed"]}"));
+                string title = row?["title"]?.ToString() ?? folder;
+                bool left = index is not null && Removed.Left(new Settings { Packs = packs, Index = index }, folder);
+                if (left && deleteAgain is not null)
+                {
+                    Button again = Chrome.TextButton("Delete again", "Its folder is still in the library: the removal did not get to delete everything, or the pack was put back by hand. This deletes what is there.");
+                    again.Click += async (_, _) =>
+                    {
+                        if (await Prompt.Confirm(this, "Delete again", $"Delete what is left of {title}? Its folders in {packs} and {index} are deleted for good. If you put this pack back yourself, use Allow again instead.", "Delete"))
+                        {
+                            again.IsEnabled = false;
+                            Fill(await deleteAgain(folder) is { } why ? $"{title} could not be deleted: {why}" : null);
+                        }
+                    };
+                    DockPanel.SetDock(again, Dock.Right);
+                    line.Children.Add(again);
+                }
+
+                TextBlock text = Line($"{title}  ·  removed {row?["removed"]}{(left ? "  ·  files still on disk" : "")}");
+                if (left)
+                {
+                    text.Foreground = Look.Theme.Warning;
+                }
+
+                line.Children.Add(text);
                 rows.Children.Add(line);
             }
         }

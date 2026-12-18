@@ -347,6 +347,8 @@ public sealed partial class MainWindow : Window
             ("Sign in to itch.io…", null, () => _ = ItchSignInAsync()),
             ("Sync itch.io library…", null, () => _ = SyncAsync(itch: true)),
             ("Index new packs", null, () => _ = IndexAsync()),
+            (AddPackEntry, null, () => _ = AddPickedAsync()),
+            (AddInboxEntry, null, () => _ = AddPacksAsync([], inbox: true)),
             ("Removed packs…", null, () => _ = RemovedAsync()),
             ("Browse free assets…", null, () => _ = BrowseFreeAsync()),
             ("Get free assets from Poly Haven…", null, () => _ = FreeAsync("polyhaven")),
@@ -607,6 +609,7 @@ public sealed partial class MainWindow : Window
         }
 
         _packsView.Remove = _canIndex ? p => _ = RemovePackAsync(p) : null;
+        UsePackActions();
 
         _suggest.IsVisible = Team.Who?.Role is not null;
         _status.Text = Team.Who is { } who ? $"Ready · team library as {who.Name} ({who.Role})"
@@ -3145,7 +3148,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            await new RemovedDialog(_settings.Packs).ShowDialog(this);
+            await new RemovedDialog(_settings.Packs, _settings.Index, DeleteLeftAsync).ShowDialog(this);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException)
         {
