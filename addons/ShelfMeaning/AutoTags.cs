@@ -13,11 +13,22 @@ namespace AssetShelf;
 
 public static class AutoTags
 {
-    /// <summary>How close a label must be to a picture (cosine of their vectors) to become a tag. Set on a small
-    /// sample: there SigLIP 2 gave a picture and the sentence that names it 0.14 to 0.18, a sentence that is only
-    /// near it (a pickaxe for an axe) about 0.13, an unrelated one under 0.10. The line is drawn high on purpose: a
-    /// missing tag costs less than a wrong one.</summary>
+    /// <summary>How close a label must be to a picture (cosine of their vectors) to become a tag. SigLIP 2's cosines
+    /// are small: on some 160 drawings of single things the sentence that names the picture scored 0.11 to 0.19 (half
+    /// of them over 0.14) and the best wrong sentence mostly 0.10 to 0.12; at this line no picture's best label was
+    /// wrong. It is drawn high on purpose (a missing tag costs less than a wrong one), and it does leave about four
+    /// clear pictures in ten without a tag. It has not been judged on many real asset previews: read a few packs'
+    /// tags before trusting a whole library's.</summary>
     public const float Threshold = 0.14f;
+
+    /// <summary>A second or third tag must be nearly as close as the best one: within this of its score. On the same
+    /// drawings a label that close was another name for the thing (monitor beside computer, sword beside dagger); a
+    /// look-alike came further behind (hammer 0.14 beside pickaxe 0.19) and was the only kind of wrong tag over the
+    /// threshold.</summary>
+    public const float Near = 0.01f;
+
+    /// <summary>The most a score can be, with room for the rounding of the stored vectors.</summary>
+    private const float MaxCosine = 1.01f;
 
     /// <summary>At most this many tags per asset, the closest ones.</summary>
     public const int Top = 3;
@@ -103,11 +114,11 @@ public static class AutoTags
         return ReadLabels(lines);
     }
 
-    /// <summary>Names what a tags file was made with (model, list, sentences, threshold, top): when any of them
+    /// <summary>Names what a tags file was made with (model, list, sentences, threshold, near, top): when any of them
     /// changes, the packs' tags are made again.</summary>
     public static string Fingerprint(string model, IReadOnlyList<Label> labels)
     {
-        var text = new StringBuilder($"{model}\n{Threshold.ToString(CultureInfo.InvariantCulture)}\n{Top}\n");
+        var text = new StringBuilder($"{model}\n{Threshold.ToString(CultureInfo.InvariantCulture)}\n{Near.ToString(CultureInfo.InvariantCulture)}\n{Top}\n");
         foreach (Label l in labels)
         {
             text.Append(l.Name).Append('\t').Append(l.Sentence).Append('\n');
@@ -118,14 +129,16 @@ public static class AutoTags
 
     // ---- choosing ----
 
-    /// <summary>The labels that fit, from one picture's score for every label: those at or over the threshold, the
-    /// closest <see cref="Top"/> of them, closest first.</summary>
+    /// <summary>The labels that fit, from one picture's score for every label: those at or over the threshold and
+    /// within <see cref="Near"/> of the best one, the closest <see cref="Top"/> of them, closest first.</summary>
     public static List<(int Label, float Score)> Pick(ReadOnlySpan<float> scores)
     {
         var fit = new List<(int Label, float Score)>();
         for (int l = 0; l < scores.Length; l++)
         {
-            if (scores[l] >= Threshold)
+            // a cosine is never over 1: a damaged row of the vector file (huge numbers, an infinity, not a number)
+            // gives its asset no tag rather than a wrong one, and nothing that cannot be written down
+            if (scores[l] >= Threshold && scores[l] <= MaxCosine)
             {
                 fit.Add((l, scores[l]));
             }
@@ -135,6 +148,12 @@ public static class AutoTags
         if (fit.Count > Top)
         {
             fit.RemoveRange(Top, fit.Count - Top);
+        }
+
+        if (fit.Count > 1)
+        {
+            float best = fit[0].Score;
+            fit.RemoveAll(x => best - x.Score > Near);
         }
 
         return fit;
@@ -189,9 +208,9 @@ public static class AutoTags
     {
         var (vecFile, listFile) = Store(indexDir, model);
         int dim = vectors[0].Length;
-        string[] paths = JsonSerializer.Deserialize<string[]>(File.ReadAllText(listFile)) ?? [];
+        string?[] paths = JsonSerializer.Deserialize<string?[]>(File.ReadAllText(listFile)) ?? [];
         using FileStream f = File.OpenRead(vecFile);
-        if (f.Length != (long)paths.Length * dim * 2)
+        if (f.Length != (long)paths.Length * dim * 2 || paths.Contains(null))
         {
             throw new InvalidOperationException($"{Path.GetFileName(indexDir)}: its vectors do not match its list of assets (run shelf-meaning embed on it again).");
         }
@@ -208,12 +227,13 @@ public static class AutoTags
                 w.WriteString("model", model);
                 w.WriteString("fingerprint", fingerprint);
                 w.WriteNumber("threshold", Math.Round((double)Threshold, 3));
+                w.WriteNumber("near", Math.Round((double)Near, 3));
                 w.WriteNumber("top", Top);
                 w.WriteStartObject("assets");
                 var row = new byte[dim * 2];
                 var v = new float[dim];
                 var scores = new float[labels.Count];
-                foreach (string path in paths)
+                foreach (string? path in paths)
                 {
                     f.ReadExactly(row);
                     for (int d = 0; d < dim; d++)
@@ -233,7 +253,7 @@ public static class AutoTags
                     }
 
                     tagged++;
-                    w.WriteStartObject(path);
+                    w.WriteStartObject(path!);
                     foreach (var (label, score) in fit)
                     {
                         w.WriteNumber(labels[label].Name, Math.Round((double)score, 3));
@@ -258,13 +278,14 @@ public static class AutoTags
 
     /// <summary>Tags every pack under <paramref name="indexRoot"/> that has vectors (or only the named ones) and whose
     /// tags are missing or older than its vectors. <paramref name="embed"/> turns the sentences into vectors; it is
-    /// asked once, and not at all when no pack needs doing. Returns (packs done, assets tagged).</summary>
-    public static async Task<(int Packs, int Tagged)> TagAllAsync(string indexRoot, string model, IReadOnlyList<Label> labels,
+    /// asked once, and not at all when no pack needs doing. A pack that cannot be done is said, counted and passed
+    /// over. Returns (packs done, assets tagged, packs that failed).</summary>
+    public static async Task<(int Packs, int Tagged, int Failed)> TagAllAsync(string indexRoot, string model, IReadOnlyList<Label> labels,
         Func<IReadOnlyList<string>, Task<float[][]>> embed, IReadOnlySet<string>? only = null, Action<string>? say = null)
     {
         string fingerprint = Fingerprint(model, labels);
         float[][]? vectors = null;
-        int packs = 0, total = 0;
+        int packs = 0, total = 0, failed = 0;
         foreach (string dir in Directory.EnumerateDirectories(indexRoot).Order(StringComparer.Ordinal))
         {
             string id = Path.GetFileName(dir);
@@ -282,12 +303,89 @@ public static class AutoTags
                 total += tagged;
                 say?.Invoke($"{id}: {tagged} of {assets} assets tagged");
             }
-            catch (Exception e) when (e is InvalidOperationException or IOException or JsonException or UnauthorizedAccessException)
+            catch (Exception e) when (e is InvalidOperationException or IOException or JsonException or UnauthorizedAccessException or ArgumentException)
             {
-                say?.Invoke(e is InvalidOperationException ? e.Message : $"{id}: not tagged ({e.Message})");  // one bad pack does not stop the rest
+                failed++;  // one bad pack does not stop the rest, but the run says so at its end
+                say?.Invoke(e is InvalidOperationException ? e.Message : $"{id}: not tagged ({e.Message})");
             }
         }
 
-        return (packs, total);
+        return (packs, total, failed);
+    }
+
+    // ---- the command ----
+
+    public const string Usage = "shelf-meaning tags --pack <pack id> [--pack ...]   (or --all: every pack that has vectors)";
+
+    /// <summary>`shelf-meaning tags` once the library's index folder is known. Only "--pack &lt;id&gt;" and "--all" are
+    /// taken: a pack id left out, or a word the command does not know, must not turn into a run over the whole
+    /// library. Returns the exit code: 0 done, 1 when a pack could not be tagged or a named pack is not there or has
+    /// no vectors, 2 when the arguments are refused (nothing is read or written then).</summary>
+    public static async Task<int> RunAsync(string[] args, string indexRoot, string model, IReadOnlyList<Label> labels,
+        Func<IReadOnlyList<string>, Task<float[][]>> embed, Action<string> say)
+    {
+        var ids = new SortedSet<string>(StringComparer.Ordinal);
+        bool all = false;
+        string? refused = null;
+        for (int i = 0; i < args.Length && refused is null; i++)
+        {
+            if (args[i] == "--all")
+            {
+                all = true;
+            }
+            else if (args[i] != "--pack")
+            {
+                refused = $"tags does not take \"{args[i]}\".";
+            }
+            else if (i + 1 >= args.Length || args[i + 1].Length == 0 || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                refused = "--pack needs a pack id after it.";
+            }
+            else
+            {
+                ids.Add(args[++i]);
+            }
+        }
+
+        refused ??= all == (ids.Count > 0) ? "Name packs with --pack <id>, or give --all alone for every pack that has vectors." : null;
+        if (refused is not null)
+        {
+            say($"{refused}\nusage: {Usage}");
+            return 2;
+        }
+
+        var (packs, tagged, failed) = await TagAllAsync(indexRoot, model, labels, embed, all ? null : ids, say);
+        int missing = 0;
+        foreach (string id in ids)
+        {
+            string dir = Path.Combine(indexRoot, id);
+            var (vecFile, listFile) = Store(dir, model);
+            if (id != Path.GetFileName(id) || id is "." or ".." || !Directory.Exists(dir))
+            {
+                missing++;
+                say($"{id}: no such pack in the library's index.");
+            }
+            else if (!File.Exists(vecFile) || !File.Exists(listFile))
+            {
+                missing++;
+                say($"{id}: no vectors yet (shelf-meaning embed --pack {id} gives it some).");
+            }
+        }
+
+        if (failed > 0)
+        {
+            say(failed == 1 ? "1 pack could not be tagged (named above)." : $"{failed} packs could not be tagged (named above).");
+        }
+
+        if (packs > 0)
+        {
+            say($"{tagged} assets tagged in {packs} packs. Asset Shelf shows the tags the next time it reads the library.");
+        }
+        else if (failed == 0 && missing == 0)
+        {
+            say(all ? "Nothing to do: every pack with vectors has its tags (shelf-meaning embed gives a pack vectors)." : "Nothing to do: the named packs have their tags.");
+        }
+
+        return failed > 0 || missing > 0 ? 1 : 0;
     }
 }

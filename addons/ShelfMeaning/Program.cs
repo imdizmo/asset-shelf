@@ -37,8 +37,8 @@ public static class MeaningCli
               shelf-meaning embed --pack <pack id> [--pack ...]   reads the packs' pictures once (--all: every pack, slow)
               shelf-meaning query "<description>" [--limit 100]   assets by how well their picture fits, as JSON
               shelf-meaning like <asset id> [--limit 100]         assets whose picture looks like this one's, as JSON
-              shelf-meaning tags [--pack <pack id> ...]           automatic tags for the packs that have vectors (every
-                                                                  one, or those named); only new or re-read packs are done
+              shelf-meaning tags --pack <pack id> [--pack ...]    automatic tags for the packs named (--all: every pack
+                                                                  that has vectors); only new or re-read packs are done
             The model (Google's SigLIP 2, about 1.5 GB) is downloaded on first use and checked by SHA-256.
             """);
         return 2;
@@ -88,12 +88,7 @@ public static class MeaningCli
             throw new InvalidOperationException($"No library index at {settings.Index}: set Packs and Index in Asset Shelf first.");
         }
 
-        var ids = args.Select((a, i) => (a, i)).Where(x => x.a == "--pack" && x.i + 1 < args.Length).Select(x => args[x.i + 1]).ToHashSet(StringComparer.Ordinal);
-        var (packs, tagged) = await AutoTags.TagAllAsync(settings.Index, Meaning.Model, AutoTags.BuiltInLabels(), Meaning.TextsAsync,
-            ids.Count > 0 ? ids : null, Console.Error.WriteLine);
-        Console.Error.WriteLine(packs == 0 ? "Nothing to do: every pack with vectors has its tags (shelf-meaning embed gives a pack vectors)."
-            : $"{tagged} assets tagged in {packs} packs. Asset Shelf shows the tags the next time it reads the library.");
-        return 0;
+        return await AutoTags.RunAsync(args, settings.Index, Meaning.Model, AutoTags.BuiltInLabels(), Meaning.TextsAsync, Console.Error.WriteLine);
     }
 
     private static async Task<int> Query(string[] args, float[] q, Library? loaded = null, string? except = null)

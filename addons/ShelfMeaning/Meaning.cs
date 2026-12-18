@@ -82,7 +82,9 @@ public static class Meaning
             List<Item> withPicture = [.. items.Where(i => i.Pack == pack && i.Thumb is not null && File.Exists(i.Thumb)).OrderBy(i => i.Path, StringComparer.Ordinal)];
             var (vecFile, listFile) = Store(pack);
             string[] paths = [.. withPicture.Select(i => i.Path)];
-            if (File.Exists(listFile) && File.Exists(vecFile) && JsonSerializer.Deserialize<string[]>(File.ReadAllText(listFile)) is { } done && done.SequenceEqual(paths))
+            // done already: the same assets, and a vector file of the size they make (a cut-off one is read again)
+            if (File.Exists(listFile) && File.Exists(vecFile) && new FileInfo(vecFile).Length == (long)paths.Length * Dim * 2
+                && JsonSerializer.Deserialize<string?[]>(File.ReadAllText(listFile)) is { } done && done.SequenceEqual(paths))
             {
                 continue;
             }

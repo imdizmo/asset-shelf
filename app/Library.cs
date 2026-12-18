@@ -66,6 +66,10 @@ public sealed class Item
     /// <summary>The tags among <see cref="Tags"/> that were guessed from the asset's picture (tags-auto.json, written
     /// by the shelf-meaning add-on) and not read from its name, folders or store page: a list can leave them out.</summary>
     public IReadOnlyList<string> AutoTags { get; set; } = [];
+
+    /// <summary><see cref="Tags"/> without the guessed ones: what the asset's name, folders and store page say. For
+    /// anything that decides from the tags (where a sent asset is filed), which a guess must not change.</summary>
+    public IEnumerable<string> RealTags => AutoTags.Count == 0 ? Tags : Tags.Where(t => !AutoTags.Contains(t));
     public string SearchText { get; set; } = "";
 
     /// <summary>The views the asset belongs in (Sorting.Views keys); for logic the game features its name fits; for a clip

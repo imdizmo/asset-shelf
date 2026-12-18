@@ -788,7 +788,7 @@ public sealed partial class MainWindow : Window
         Project pr = _projects.Now;
         Dictionary<string, string>? fit = _fitOn.Count == 0 ? null : _lib.Packs.ToDictionary(p => p.Id, pr.FitOf);
         return _lib.Items.Where(i => !_packOff.Contains(i.Pack.Id) && !_licenceOff.Contains(LicenceOf(i.Pack)) && OriginMatch(i.Pack)
-            && _tagOn.All(t => i.Tags.Contains(t)) && Sorting.Matches(i.SearchText, words) && SoundFacts.Fits(i.Sound, _soundOn)
+            && _tagOn.All(t => HasTag(i, t)) && Sorting.Matches(i.SearchText, words) && SoundFacts.Fits(i.Sound, _soundOn)
             && (fit is null || _fitOn.Contains(fit[i.Pack.Id])) && !pr.Hides(i)
             && (_collection is null || (_keep.Members(_collection)?.Contains(Collections.Key(i)) ?? false)));
     }
@@ -1069,7 +1069,7 @@ public sealed partial class MainWindow : Window
         string want = (_tagFilter.Box.Text ?? "").Trim().ToLowerInvariant();
         _tagsGroup.Body.Children.Clear();
         int total = _shown.Count;
-        var tags = _shown.SelectMany(i => i.Tags.Select(t => t.ToLowerInvariant()).Distinct())
+        var tags = _shown.SelectMany(i => TagsListed(i).Select(t => t.ToLowerInvariant()).Distinct())
             .Where(t => !_tagOn.Contains(t) && !Library.Kinds.Contains(t, StringComparer.OrdinalIgnoreCase) && (want.Length == 0 || t.Contains(want, StringComparison.Ordinal)))
             .CountBy(t => t)
             .Where(t => t.Value < total || total < 2)  // a tag every shown asset has narrows nothing
@@ -1081,6 +1081,7 @@ public sealed partial class MainWindow : Window
         }
 
         _tagsGroup.Body.Children.Add(wrap);
+        AddAutoTagsRow();
         _tagsGroup.Count = tags.Count == 0 ? "" : $"{tags.Count}";
     }
 

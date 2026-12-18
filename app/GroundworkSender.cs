@@ -83,10 +83,11 @@ public static partial class GroundworkSender
         return "Waiting in Groundwork's inbox (open a map in Groundwork to take it in)";
     }
 
-    /// <summary>Groundwork's category from the asset's name, kind and tags; meshes default to Props.</summary>
+    /// <summary>Groundwork's category from the asset's name, kind and tags; meshes default to Props. Tags guessed from
+    /// its picture are left out: a guessed "bush" must not file a mesh named Tree under Bushes.</summary>
     public static string Category(Item item)
     {
-        string words = string.Join(' ', [item.Name, .. item.Tags]).ToLowerInvariant();
+        string words = string.Join(' ', [item.Name, .. item.RealTags]).ToLowerInvariant();
         foreach (var (category, pattern) in Categories)
         {
             if (pattern.IsMatch(words))
