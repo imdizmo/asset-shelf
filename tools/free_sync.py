@@ -96,13 +96,17 @@ def fetch(url, dest, md5=None, size=None):
     if not url.startswith('https://'):
         raise ValueError('only https: ' + url)
     with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
-        return save(r, dest, md5, size)
+        # a connection that ends early reads as the end of the file, not as an error: where the source gave no size
+        # (the licence text, a pack's picture), the length the answer itself announces is what must arrive
+        announced = r.headers.get('Content-Length', '').strip()
+        return save(r, dest, md5, size or (int(announced) if announced.isdigit() else None))
 
 
 def save(stream, dest, md5=None, size=None, most=MAX_FILE):
-    """A download goes to <dest>.part a piece at a time (never whole in memory), stops at `most` bytes, is checked,
-    and only then takes the file's name: a download that is cut short, too large or wrong leaves nothing behind and
-    an older good file in place."""
+    """A download goes to <dest>.part a piece at a time (never whole in memory), stops at `most` bytes, is checked
+    against md5 and size, and only then takes the file's name: one that is too large or fails a check leaves nothing
+    behind and an older good file in place. Cut short, it is caught by those checks only: with neither given (and
+    fetch passes the answer's own length as size), a shorter file cannot be told from a whole one."""
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     seen, n = hashlib.md5(), 0
     try:
@@ -251,7 +255,7 @@ def main():
 def _check():
     """Offline: names a source gives never leave the asset's folder; pack names stay plain; a download is written
     whole or not at all; the licence record carries its date."""
-    import io
+    import http.client, io
     assert safe_rel('textures/a_1k.jpg') == 'textures/a_1k.jpg'
     for bad in ('../x', '/etc/passwd', 'a/../../b', 'a//b', 'C:/x', ''):
         assert safe_rel(bad) is None, bad
@@ -282,6 +286,32 @@ def _check():
             raise AssertionError('an endless download was kept')
         except ValueError:
             assert endless.asked <= 6 << 20, endless.asked
+        # a connection that ends early, for a file the source gave no MD5 or size for (the licence text, a picture):
+        # the answer announced 1,000 bytes and 10 came. Nothing of it is kept, here or as a new file
+        class Cut:
+            def makefile(self, *a, **k):
+                return io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n' + b'x' * 10)
+
+        def answer(*a, **k):
+            r = http.client.HTTPResponse(Cut())
+            r.begin()
+            return r
+        real, urllib.request.urlopen = urllib.request.urlopen, answer
+        try:
+            for to in (dest, os.path.join(os.path.dirname(dest), 'cover.png')):
+                try:
+                    fetch('https://source.invalid/file', to)
+                    raise AssertionError('a download that was cut short was kept')
+                except ValueError as e:
+                    assert 'size' in str(e), e
+                assert open(dest, 'rb').read() == good and os.listdir(os.path.dirname(dest)) == ['map.jpg']
+            try:
+                fetch('http://source.invalid/file', dest)
+                raise AssertionError('fetched without https')
+            except ValueError as e:
+                assert 'https' in str(e), e
+        finally:
+            urllib.request.urlopen = real
         # a write that stops half-way leaves the old file as it was
         pack = os.path.join(root, 'pack.json')
         write_json(pack, {'title': 'old'})
