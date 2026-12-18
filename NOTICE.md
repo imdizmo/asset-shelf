@@ -52,6 +52,13 @@ CUE4Parse decodes Oodle-compressed data (Kraken, Mermaid, Selkie, Leviathan) wit
 (https://github.com/NotOfficer/OodleSharp), a C# port by NotOfficer, used as a NuGet package under the MIT licence.
 Asset Shelf does not modify it.
 
+## Model Context Protocol C# SDK
+
+`shelf mcp` uses the official Model Context Protocol C# SDK (https://github.com/modelcontextprotocol/csharp-sdk), its
+`ModelContextProtocol.Core` NuGet package, under the Apache License 2.0
+(https://www.apache.org/licenses/LICENSE-2.0), with the Microsoft.Extensions libraries it needs (MIT). Asset Shelf does
+not modify them.
+
 ## Python
 
 Release packages include CPython 3.13 in `python/` (a python-build-standalone build,

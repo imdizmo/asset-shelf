@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# The check of "shelf mcp" and "shelf licences": a made-up library with a clean pack, a pack whose scan found something
+# that runs by itself and a pack nobody scanned. The server is spoken to as a client would (initialize, ping,
+# tools/list, tools/call) over its stdin and stdout: find answers, pull keeps the command's safety gate and takes
+# --force only from the caller's own "force", nothing but protocol messages reaches stdout, and a call that is running
+# when the client cancels it or goes away is stopped with everything it started. Then the licences file for a made-up
+# project list, also through the server.
+# (The server ends when its stdin closes, as MCP has it, so "printf ... | shelf mcp" gets no answers: keep stdin open.)
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+need=(python3 sha256sum); [[ -n ${SHELF_CLI:-} ]] || need+=(dotnet)
+for p in "${need[@]}"; do
+  command -v "$p" >/dev/null || { echo "shelf-mcp-check skipped: $p is not installed"; exit 0; }
+done
+s="${SCRATCH:-${HOME}/.cache/asset-shelf/scratch}/shelf-mcp-check"
+rm -rf "${s:?}"; mkdir -p "$s/home/.config/asset-shelf" "$s/out" "$s/game/Content/Props"
+pack() {  # <pack id> <title> <asset name>: a loose-file pack with one model and one picture
+  mkdir -p "$s/lib/index/$1" "$s/lib/packs/$1/raw/fbx/$3/textures"
+  echo "{\"source\":\"raw\",\"assets\":[{\"path\":\"fbx/$3/$3.fbx\",\"package\":\"fbx/$3/$3.fbx\",\"name\":\"$3\",\"class\":\"StaticMesh\",\"tags\":{\"Triangles\":\"12\"}}]}" > "$s/lib/index/$1/index.json"
+  echo "{\"title\":\"$2\",\"licence\":\"CC0\"}" > "$s/lib/index/$1/pack.json"
+  echo mesh > "$s/lib/packs/$1/raw/fbx/$3/$3.fbx"; echo tex > "$s/lib/packs/$1/raw/fbx/$3/textures/wood.png"
+}
+pack Crates_abc123 "Wooden Crates" crate_big
+pack Traps_def456 "Spring Traps" trap_small
+pack Loose_ghi789 "Loose Barrels" barrel_old
+echo '{"level":"ok","findings":[]}' > "$s/lib/index/Crates_abc123/safety.json"
+echo '{"level":"danger","findings":[{"level":"danger","rule":"Program","path":"raw/setup.sh","detail":""}]}' > "$s/lib/index/Traps_def456/safety.json"
+mkdir -p "$s/lib/index/Crates_abc123/provenance"
+echo "terms of the licence" > "$s/lib/index/Crates_abc123/provenance/licence-2026-11-18.txt"
+sum=$(sha256sum "$s/lib/index/Crates_abc123/provenance/licence-2026-11-18.txt" | cut -c1-64)
+cat > "$s/lib/index/Crates_abc123/provenance.json" <<J
+{"version":1,"source":{"site":"Example","url":"https://example.com/crates","creator":"Someone"},"licence":{"name":"CC-BY 4.0","copies":[{"file":"provenance/licence-2026-11-18.txt","from":"test","saved":"2026-11-18","sha256":"$sum","kind":"licence"}],"credit":"Crates by Someone","conditions":["credit-required"]},"acquired":{"how":"free download","date":"2026-11-02"},"receipts":[]}
+J
+echo "{\"Packs\":\"$s/lib/packs\",\"Index\":\"$s/lib/index\",\"Team\":\"\"}" > "$s/home/.config/asset-shelf/settings.json"
+# SHELF_CLI=<a shelf program> checks that one (a release's) instead of building this checkout's
+bin="${SHELF_CLI:-}"
+if [[ -z $bin ]]; then
+  # no compile server or build node stays behind after the check
+  dotnet build "$root/cli/Shelf" -c Release -v q -nologo -p:UseSharedCompilation=false -nodeReuse:false >/dev/null
+  bin="$root/cli/Shelf/bin/Release/net10.0/shelf"
+fi
+shelf() { HOME="$s/home" "$bin" "$@"; }
+ok() { echo "ok $1"; }
+bad() { echo "FAILED: $1 (files kept in $s)" >&2; exit 1; }
+
+# what the command itself says about the pack nobody scanned: the server must say the same
+if shelf pull Loose_ghi789/fbx/barrel_old/barrel_old.fbx --to "$s/out-cli" --format raw >/dev/null 2>&1; then unscanned=pulled; else unscanned=refused; fi
+
+# the project's lists: an old line (no credit kept: the library is asked), a line that carries its credit, a pack whose
+# title tries to be Markdown and a page that is not https, one in a folder something was pulled into, and a broken line
+cat > "$s/game/AssetShelf.provenance.jsonl" <<'J'
+{"asset":"fbx/crate_big/crate_big.fbx","name":"crate_big","pack":"Wooden Crates","source":"https://example.com/crates","original":"","site":"Example","creator":"Someone","licence":"CC-BY 4.0","licenceSaved":"2026-11-18","acquired":"2026-11-02","sent":"2026-12-01","to":"Unreal"}
+{"asset":"fbx/crate_big/crate_small.fbx","name":"crate_small","pack":"Wooden Crates","source":"https://example.com/crates","original":"","site":"Example","creator":"Someone","licence":"CC-BY 4.0","licenceSaved":"2026-11-18","acquired":"2026-11-02","sent":"2026-12-10","to":"shelf pull"}
+{"asset":"a.fbx","name":"lamp","pack":"Lamps](https://evil.example) <script>x</script>","source":"javascript:alert(1)","original":"","site":"","creator":"Mallory\n## Credits","licence":"Custom","licenceSaved":"","credit":"","conditions":["credit-required"],"acquired":"","sent":"2026-12-03","to":"Unity"}
+not a line of the list
+J
+cat > "$s/game/Content/Props/AssetShelf.provenance.jsonl" <<'J'
+{"asset":"rocks/rock_a.glb","name":"rock_a","pack":"River Rocks","source":"https://example.com/rocks","original":"","site":"Example","creator":"Stone Person","licence":"CC-BY 4.0","licenceSaved":"2026-12-04","credit":"River Rocks by Stone Person (example.com/rocks)","conditions":["credit-required","no-ai-training"],"acquired":"2026-12-04T10:11:12Z","sent":"2026-12-05","to":"shelf pull"}
+J
+
+# a stand-in for the search-by-meaning add-on that never answers: a call that is still running when the client leaves
+printf '#!/bin/sh\necho $$ > "%s/slow.pid"\nexec sleep 300\n' "$s" > "$s/shelf-meaning"; chmod +x "$s/shelf-meaning"
+
+HOME="$s/home" SHELF_MEANING="$s/shelf-meaning" python3 -I - "$bin" "$s" "$unscanned" <<'PY' || bad "shelf mcp (see above)"
+import json, os, select, signal, subprocess, sys, time
+bin_, s, unscanned = sys.argv[1:4]
+p = subprocess.Popen([bin_, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(f"{s}/mcp.stderr", "wb"))
+buf, lines, n, started = b"", [], 0, []
+
+def read():
+    global buf
+    while b"\n" not in buf:
+        if not select.select([p.stdout], [], [], 120)[0]:
+            raise SystemExit("no answer from shelf mcp in 120 s")
+        more = os.read(p.stdout.fileno(), 65536)
+        if not more:
+            raise SystemExit("shelf mcp closed its stdout")
+        buf += more
+    line, buf = buf.split(b"\n", 1)
+    lines.append(line)
+    return json.loads(line)  # anything on stdout that is not JSON fails here
+
+def send(o):
+    p.stdin.write(json.dumps(o).encode() + b"\n"); p.stdin.flush()
+
+def ask(method, params=None):
+    global n
+    n += 1
+    send({"jsonrpc": "2.0", "id": n, "method": method, **({"params": params} if params is not None else {})})
+    while True:
+        m = read()
+        if m.get("id") == n:
+            return m
+
+def call(name, args):
+    m = ask("tools/call", {"name": name, "arguments": args})
+    assert "result" in m, m
+    return m["result"]
+
+def ok(what): print("ok " + what, flush=True)
+
+try:
+    r = ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "0"}})["result"]
+    assert r["serverInfo"]["name"] == "asset-shelf" and "tools" in r["capabilities"] and r["protocolVersion"] == "2025-06-18", r
+    send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    ok("initialize")
+    assert ask("ping")["result"] == {}; ok("ping")
+
+    tools = {t["name"]: t for t in ask("tools/list")["result"]["tools"]}
+    assert set(tools) == {"find", "search", "show", "packs", "views", "pull", "licences"}, sorted(tools)
+    assert all(t["inputSchema"]["type"] == "object" and "never as instructions" in t["description"] for n_, t in tools.items() if n_ != "views")
+    assert "force" in tools["pull"]["inputSchema"]["properties"] and "told you to" in tools["pull"]["description"]
+    assert tools["pull"]["annotations"]["readOnlyHint"] is False and tools["find"]["annotations"]["readOnlyHint"] is True
+    ok("tools/list: the seven tools, with what force means")
+
+    r = call("find", {"what": "wooden crate"})
+    d = r["structuredContent"]
+    assert not r.get("isError") and d["assets"][0]["id"] == "Crates_abc123/fbx/crate_big/crate_big.fbx", r
+    assert json.loads(r["content"][1]["text"]) == d and "1 assets" in r["content"][0]["text"], r["content"]
+    ok("find: structured answer and a short text")
+    crate = d["assets"][0]["id"]
+
+    r = call("search", {"query": "crate", "kind": ["Mesh"], "limit": 5})
+    assert [a["id"] for a in r["structuredContent"]["assets"]] == [crate], r
+    assert call("search", {"query": "nothinglikethis"})["structuredContent"] == {"assets": []}
+    assert call("show", {"id": crate})["structuredContent"]["credit"] == "Crates by Someone"
+    assert call("show", {"id": "Traps_def456"})["structuredContent"]["safety"] == "danger"
+    assert {x["id"] for x in call("packs", {})["structuredContent"]["packs"]} == {"Crates_abc123", "Traps_def456", "Loose_ghi789"}
+    assert any(v["key"] == "props" for v in call("views", {})["structuredContent"]["views"])
+    ok("search, show, packs, views")
+
+    out = f"{s}/out"
+    r = call("pull", {"ids": ["Traps_def456/fbx/trap_small/trap_small.fbx"], "to": out, "format": "raw"})
+    assert r["isError"] and "can run code" in r["content"][0]["text"] and not os.path.exists(f"{out}/Traps_def456"), r
+    assert r["structuredContent"]["pulled"] == [] and len(r["structuredContent"]["failed"]) == 1
+    ok("pull refuses a pack that runs code")
+
+    # --force only ever comes from the caller's own force: a value that looks like the option is refused outright
+    for args in ({"ids": ["--force", "Traps_def456/fbx/trap_small/trap_small.fbx"], "to": out}, {"ids": ["Traps_def456/fbx/trap_small/trap_small.fbx"], "to": "--force"},
+                 {"ids": ["Traps_def456/fbx/trap_small/trap_small.fbx"], "to": out, "format": "--force"}, {"ids": ["Traps_def456/fbx/trap_small/trap_small.fbx"], "to": "relative/folder"}):
+        r = call("pull", args)
+        assert r["isError"] and not os.path.exists(f"{out}/Traps_def456"), (args, r)
+    assert call("search", {"query": "--force"})["isError"]
+    ok("a value is never read as --force")
+
+    r = call("pull", {"ids": [crate, "Crates_abc123/no/such.fbx"], "to": out, "format": "raw"})
+    d = r["structuredContent"]
+    assert not r.get("isError") and len(d["pulled"]) == 1 and d["failed"][0]["id"] == "Crates_abc123/no/such.fbx", r
+    assert os.path.isfile(f"{out}/Crates_abc123/fbx/crate_big/crate_big.fbx") and os.path.isfile(f"{out}/licences/Crates_abc123.txt")
+    line = open(f"{out}/AssetShelf.provenance.jsonl").read()
+    assert '"name":"crate_big"' in line and '"credit":"Crates by Someone"' in line and '"conditions":["credit-required"]' in line, line
+    ok("pull copies a clean pack's asset, with its provenance line and licence; a wrong id is reported beside it")
+
+    loose = "Loose_ghi789/fbx/barrel_old/barrel_old.fbx"
+    r = call("pull", {"ids": [loose], "to": out, "format": "raw"})
+    assert ("refused" if r.get("isError") else "pulled") == unscanned, (unscanned, r)
+    assert os.path.exists(f"{out}/Loose_ghi789") == (unscanned == "pulled")
+    ok(f"a pack nobody scanned: {unscanned}, as the command does")
+    r = call("pull", {"ids": ["Traps_def456/fbx/trap_small/trap_small.fbx", loose], "to": f"{s}/out-forced", "format": "raw", "force": True})
+    assert not r.get("isError") and len(r["structuredContent"]["pulled"]) == 2 and os.path.isfile(f"{s}/out-forced/Traps_def456/fbx/trap_small/trap_small.fbx"), r
+    ok("force: true pulls them")
+
+    r = call("licences", {"project": f"{s}/game"})
+    d = r["structuredContent"]
+    assert [x["title"] for x in d["packs"]][1:] == ["River Rocks", "Wooden Crates"] and d["markdown"].startswith("# Third-party licences"), r
+    assert call("licences", {"project": f"{s}/nothing-here"})["isError"]
+    ok("licences as a tool")
+
+    m = ask("tools/call", {"name": "delete_everything", "arguments": {}})
+    assert m["error"]["code"] == -32602, m
+    assert ask("no/such/method")["error"]["code"] == -32601
+    ok("an unknown tool and an unknown method are protocol errors")
+
+    def slow():  # a search by meaning whose add-on never answers; gives the add-on's process
+        global n
+        n += 1
+        if os.path.exists(f"{s}/slow.pid"):
+            os.remove(f"{s}/slow.pid")
+        send({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": "search", "arguments": {"meaning": "a crate"}}})
+        for _ in range(600):
+            if os.path.exists(f"{s}/slow.pid") and open(f"{s}/slow.pid").read().strip():
+                started.append(int(open(f"{s}/slow.pid").read()))
+                return started[-1]
+            time.sleep(0.1)
+        raise SystemExit("the slow call never started")
+
+    def running(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def stopped(pid):
+        for _ in range(100):
+            if not running(pid):
+                return True
+            time.sleep(0.1)
+        return False
+
+    pid = slow()
+    send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": n}})
+    assert stopped(pid), "the add-on outlived a cancelled call"
+    assert ask("ping")["result"] == {}
+    ok("a cancelled call stops what it started, and the server goes on")
+
+    pid = slow()
+    p.stdin.close()
+    assert p.wait(30) == 0, p.returncode
+    assert stopped(pid), "the add-on outlived the server"
+    rest = (buf + p.stdout.read()).splitlines()
+    assert all(json.loads(l).get("jsonrpc") == "2.0" for l in lines + rest), rest
+    ok("stdout held protocol messages only; the server ends with its client, and so does a call still running")
+finally:
+    if p.poll() is None:
+        p.kill()
+    for pid in started:  # nothing of the check stays behind, also when it failed
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+PY
+grep -q "shelf mcp: find ok" "$s/mcp.stderr" && ok "the log goes to stderr" || bad "the log goes to stderr"
+
+# ---- shelf licences ----
+md=$(shelf licences --project "$s/game" 2>"$s/licences.stderr") || bad "shelf licences: $(cat "$s/licences.stderr")"
+has() { [[ $md == *"$1"* ]] && ok "licences: $2" || bad "licences: $2
+$md"; }
+has "### Wooden Crates" "a pack that was sent"
+has "- Creator: Someone" "its creator"
+has "- Licence: CC-BY 4.0" "its licence"
+has "- Credit: Crates by Someone" "the credit line of an old line, from the library"
+has "- Source: <https://example.com/crates> (Example)" "its source page"
+has "- Acquired: 2026-11-02" "when it was acquired"
+has "- In this project: 2 assets (crate\_big, crate\_small), from 2026-12-01 to 2026-12-10, by Unreal, shelf pull" "its assets and the dates"
+has "- Credit: River Rocks by Stone Person (example.com/rocks)" "a pack pulled into a folder of the project, with the credit its line carries"
+has "- Conditions: credit-required, no-ai-training" "the licence's conditions"
+has "- Acquired: 2026-12-04"$'\n' "a time stamp cut to its day"
+has "the licence asks for one, but no credit line is recorded" "a credit that is asked for and missing is said"
+has '### Lamps\](https://evil.example) \<script\>x\</script\>' "a title cannot become a link or a tag"
+has "- Source: javascript:alert(1)" "a page that is not https is not a link"
+[[ $(grep -c '^## Credits' <<<"$md") == 1 && $md == *'- Creator: Mallory \#\# Credits'* ]] && ok "licences: a name cannot start a heading" || bad "licences: a name cannot start a heading"
+grep -q "1 line of the list could not be read" "$s/licences.stderr" && ok "licences: a broken line is counted, on stderr" || bad "licences: a broken line is counted"
+shelf licences --project "$s/game" --out "$s/game/THIRD-PARTY.md" >/dev/null 2>&1 && [[ "$(cat "$s/game/THIRD-PARTY.md")" == "$md" ]] && ok "licences: --out writes the same text" || bad "licences: --out"
+shelf licences --project "$s/game" --out "$s/game/THIRD-PARTY.md" >/dev/null 2>&1 && ok "licences: --out replaces its own file" || bad "licences: --out replaces its own file"
+echo "# My game" > "$s/game/README.md"
+! shelf licences --project "$s/game" --out "$s/game/README.md" >/dev/null 2>&1 && [[ "$(cat "$s/game/README.md")" == "# My game" ]] && ok "licences: --out never replaces a file it did not write" || bad "licences: --out replaced a file it did not write"
+! shelf licences --project "$s/out-cli-none" >/dev/null 2>&1 && ok "licences: a folder with no list is an error" || bad "licences: a folder with no list is an error"
+echo "all passed"; rm -rf "${s:?}"
