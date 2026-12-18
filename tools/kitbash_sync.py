@@ -21,6 +21,9 @@ one person, so keep those packs out of a library other people can read.
 import concurrent.futures as cf, glob, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
 import urllib.error, urllib.parse, urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
+from removed import without_removed
+
 HOST = 'https://cargo-app.kitbash3d.com'
 PAGE = HOST + '/settings/kits'
 UA = 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0'
@@ -308,7 +311,7 @@ def main():
     if '--only' in args:
         only = {a.lower() for a in args[args.index('--only') + 1:] if not a.startswith('--')}
         all_kits = [k for k in all_kits if k['kit'].lower() in only or k['slug'] in only]
-    p = plan(all_kits, packs)
+    p = without_removed(plan(all_kits, packs), packs, log)
     log(f"{len(p['new'])} new, {len(p['updated'])} updated, {len(p['same'])} up to date")
     for r in p['new']:
         log(f"  new: {r['title']} ({r['kit']})")

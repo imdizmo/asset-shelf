@@ -21,6 +21,9 @@ These are Epic's launcher endpoints: undocumented, used by the community launche
 import base64, collections, concurrent.futures as cf, datetime, hashlib, json, os, re, shutil, subprocess, sys, threading, time
 import urllib.parse, urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
+from removed import without_removed
+
 CLIENT_ID = '34a02cf8f4414e29b15921876da36f9a'      # launcherAppClient2: the public launcher client legendary uses
 CLIENT_SECRET = 'daafbccc737745039dffe53d94fc76cf'
 TOKEN_URL = 'https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token'
@@ -309,7 +312,7 @@ def sync(args):
         sys.exit('sync needs --packs <packs dir>')
     token, account, name = session()
     log(f'signed in as {name}; reading the library')
-    p = plan(library(token, account), packs)
+    p = without_removed(plan(library(token, account), packs), packs, log)
     only = {a for i, a in enumerate(args) if i and args[i - 1] == '--only'}
     if only:
         p = {k: [r for r in v if r['listing'] in only] for k, v in p.items()}

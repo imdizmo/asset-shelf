@@ -50,6 +50,9 @@ Status: 0.1, used daily on Linux; Windows and macOS are untested.
   free packs whose page is on itch.io, can be added to the library there. With a team or shared library, members browse and the owner adds.
 - **Library sync.** Fab (sign in with your Epic account) and itch.io (an API key): what is new or updated, downloaded
   and checked file by file, then indexed. A preview first; nothing is downloaded until you say so.
+- **Remove a pack for good.** A pack's page in the Packs view has **Remove from the library…**: its files and index
+  are deleted and the pack goes on the library's removed list, so no sync downloads it again although the source
+  still has it. File > Removed packs… shows the list and lets a pack back in.
 - **Debug log** (View > Debug log, Ctrl+Shift+L): every step with its timing.
 
 ## Download
@@ -154,6 +157,7 @@ finds and pulls assets the same way, and never copies from the library by hand.
 ```
 <packs>/<pack>/unreal/Content/...        an Unreal pack (or a whole sample project)
 <packs>/<pack>/unreal.manifest           the Epic manifest it was downloaded from (Fab sync, verify_pack.py)
+<packs>/removed.json                     packs removed on purpose: the syncs do not download them again
 <packs>/<pack>/raw/<format>/...          loose model files and archives (unpacked beside themselves)
 <index>/<pack>/index.json                one entry per asset: class, details, dependencies, who uses it, picture
 <index>/<pack>/thumbs/                   pictures
@@ -175,6 +179,7 @@ finds and pulls assets the same way, and never copies from the library by hand.
 | `tools/free_catalog.py` | builds the catalog behind File > Browse free assets… (the Free Game Dev Assets catalog, Poly Haven, ambientCG); downloads no assets |
 | `tools/check_updates.py` | asks Fab and itch.io what is new or updated, downloads nothing; `scripts/install-nightly-check.sh` runs it each night (Linux) and the File menu shows the counts |
 | `tools/kitbash_sync.py` | the KitBash3D kits you bought, downloaded with your browser session (command line only) |
+| `tools/removed.py` | the library's removed list (`<packs>/removed.json`), which the three syncs above leave alone |
 | `tools/verify_pack.py` | checks a downloaded Fab pack against its manifest |
 | `tools/picture_report.py` | which assets have a picture, and from where |
 

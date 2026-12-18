@@ -37,6 +37,9 @@ public sealed class PacksView
     /// <summary>The current project's fit for a pack ("Good", "Maybe", "Unknown", "Unlikely"); set by the window.</summary>
     public Func<Pack, string> Fit { get; set; } = _ => "Unknown";
 
+    /// <summary>Asked to remove a pack from the library; null when this user cannot change the library. Set by the window.</summary>
+    public Action<Pack>? Remove { get; set; }
+
     /// <summary>Whether the current project's words hide a pack; set by the window.</summary>
     public Func<Pack, bool> Hidden { get; set; } = _ => false;
 
@@ -474,6 +477,14 @@ public sealed class PacksView
             page.HorizontalAlignment = HorizontalAlignment.Stretch;
             page.Click += (_, _) => OpenPage?.Invoke(url);
             buttons.Children.Add(page);
+        }
+
+        if (Remove is { } take && !p.Published)
+        {
+            Button remove = Look.Chrome.TextButton("Remove from the library…", "Delete this pack's files and index from the library, and keep the syncs from downloading it again.");
+            remove.HorizontalAlignment = HorizontalAlignment.Stretch;
+            remove.Click += (_, _) => take(p);
+            buttons.Children.Add(remove);
         }
 
         Details.Children.Add(buttons);

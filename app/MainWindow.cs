@@ -347,6 +347,7 @@ public sealed class MainWindow : Window
             ("Sign in to itch.io…", null, () => _ = ItchSignInAsync()),
             ("Sync itch.io library…", null, () => _ = SyncAsync(itch: true)),
             ("Index new packs", null, () => _ = IndexAsync()),
+            ("Removed packs…", null, () => _ = RemovedAsync()),
             ("Browse free assets…", null, () => _ = BrowseFreeAsync()),
             ("Get free assets from Poly Haven…", null, () => _ = FreeAsync("polyhaven")),
             ("Get free assets from ambientCG…", null, () => _ = FreeAsync("ambientcg")),
@@ -600,7 +601,12 @@ public sealed class MainWindow : Window
 
         // indexing writes into the library in the settings: for whoever can change it, on a team only its owner or an admin
         _canIndex = Shared.Writable(_settings.Index) && (Team.Base is null || Team.CanDelete);
-        ((MenuFlyout)_fileMenu.Flyout!).Items.OfType<MenuItem>().First(m => m.Header is "Index new packs").IsVisible = _canIndex;
+        foreach (MenuItem mi in ((MenuFlyout)_fileMenu.Flyout!).Items.OfType<MenuItem>().Where(m => m.Header is "Index new packs" or "Removed packs…"))
+        {
+            mi.IsVisible = _canIndex;
+        }
+
+        _packsView.Remove = _canIndex ? p => _ = RemovePackAsync(p) : null;
 
         _suggest.IsVisible = Team.Who?.Role is not null;
         _status.Text = Team.Who is { } who ? $"Ready · team library as {who.Name} ({who.Role})"
@@ -3092,6 +3098,58 @@ public sealed class MainWindow : Window
         {
             _syncing = false;
             Idle();
+        }
+    }
+
+    /// <summary>A pack's "Remove from the library…": its files and index are deleted and it goes on the library's
+    /// removed list (Removed.cs), so no sync downloads it again.</summary>
+    private async Task RemovePackAsync(Pack p)
+    {
+        if (_syncing)
+        {
+            _status.Text = "A sync or an index run is going: remove the pack when it is done.";
+            return;
+        }
+
+        if (!await Prompt.Confirm(this, "Remove from the library", $"Remove {p.Title} from the library? Its files and its index are deleted from {_settings.Packs} and {_settings.Index}, "
+            + "and the syncs will not download it again although the source still has it. File > Removed packs… lets it back in (it is then downloaded again).", "Remove"))
+        {
+            return;
+        }
+
+        _syncing = true;
+        try
+        {
+            Busy(null);
+            _status.Text = $"Removing {p.Title}…";
+            _packsView.Select(null);  // its page goes with it
+            await Task.Run(() => Removed.Take(_settings, p.Id, p.Title, p.Url));
+            Log.Write("library", $"removed {p.Id}");
+            await ReloadAsync();
+            _status.Text = $"Removed {p.Title}: the syncs leave it alone (File > Removed packs…)";
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            Log.Write("library", $"removing {p.Id}: {e.Message}");
+            await ReloadAsync();
+            _status.Text = $"{p.Title} could not be removed completely: {e.Message}";
+        }
+        finally
+        {
+            _syncing = false;
+            Idle();
+        }
+    }
+
+    private async Task RemovedAsync()
+    {
+        try
+        {
+            await new RemovedDialog(_settings.Packs).ShowDialog(this);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException)
+        {
+            _status.Text = $"The removed list in {_settings.Packs} cannot be read: {e.Message}";
         }
     }
 

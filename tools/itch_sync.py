@@ -16,6 +16,9 @@ itch.io gives. The store page (cover, screenshots, licence words) goes to <index
 """
 import html, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.parse, urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: the tools' own folder is not on the path
+from removed import without_removed
+
 UA = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0'}
 RANK = ['fbx', 'blender', 'gltf', 'obj', 'other']
 MODEL_EXT = ('.fbx', '.obj', '.blend', '.glb', '.gltf', '.png', '.jpg', '.jpeg', '.tga', '.tif', '.tiff')
@@ -422,6 +425,8 @@ def main():
     skip = [a.lower() for i, a in enumerate(args) if i and args[i - 1] == '--skip']  # --skip <text>, any number of times
     games = [g for g in games if not any(t in g['slug'].lower() for t in skip)]
     p = plan(games, packs)
+    if not opt('--free'):  # a free pack picked by hand is wanted, removed before or not
+        p = without_removed(p, packs, log)
     log(f"{len(p['new'])} new, {len(p['updated'])} updated, {len(p['same'])} up to date")
     for r in p['new'][:20]:
         log(f"  new: {r['title']}")

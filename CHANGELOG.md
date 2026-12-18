@@ -7,6 +7,10 @@ Entries before 0.2.0 were written afterwards, from the git history.
 
 ## [Unreleased]
 
+### New
+
+- **Remove a pack for good.** A pack's page in the Packs view has **Remove from the library…**: its files and its index are deleted, and the pack goes on the library's removed list, so the Fab, itch.io and KitBash3D syncs (and the nightly check) leave it alone although the source still has it. **File > Removed packs…** shows the list; "Allow again" takes a pack off it and the next sync offers it as new. The list is kept in the library (`removed.json` in the packs folder), so every computer that syncs the library follows it. A free pack you pick by hand in Browse free assets is added even if it was removed before.
+
 ## [0.7.0] - 2026-12-17
 
 ### New
