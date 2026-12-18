@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Every check in one go: tests/run-all.sh [sh] [cs] [py]   (no argument: all three kinds)
 #   sh  every tests/*.sh but this one
-#   cs  every C# check project under tests/ (tests/<Name>/<Name>.csproj), with dotnet run
+#   cs  every C# check project under tests/ (tests/<Name>/<Name>.csproj), with dotnet run; not one that a tests/*.sh
+#       names outside its comments: that script builds it and runs it with the arguments it needs, and is its check
 #   py  every tests/*.py, and "python3 -I tools/<tool>.py --self-check" for every tool that has that string in it
 #       (tools/removed.py and tools/library_lock.py check themselves when run with no argument)
 # The checks are found by those names, not listed here: a new one only needs the right name. One line per check:
 # passed, failed (with the end of what it printed) or skipped. A check that cannot run because a program it needs is
-# missing says so on a line that starts with "skipped" and exits 0. A failure does not stop the others; the exit
-# code is 1 when any check failed.
+# missing says so and exits 0: it is told from the last line it printed, "skipped: <why>" (also read: "<its name>
+# skipped: <why>", "<its name>: skipped, <why>", "... nothing checked"). A check that only leaves a part out says
+# more after that line and counts as passed. A failure does not stop the others; the exit code is 1 when any failed.
 set -uo pipefail
 shopt -s nullglob
 cd "$(dirname "$0")/.."
@@ -26,14 +28,27 @@ passed=0; failed=0; skipped=0
 
 have() { command -v "$1" >/dev/null 2>&1; }
 skip() { skipped=$((skipped + 1)); echo "skipped  $1: $2"; }
+skipline='^[[:space:]]*(skip(ped|ping)?([:,][[:space:]]*|[[:space:]]+|$)|[^[:space:]]+[[:space:]]+skipped[:,][[:space:]]*)'
+whyskipped() { # sets why and succeeds when the last line the check printed says that it did not run
+    local last low
+    last="$(grep -v '^[[:space:]]*$' "$out" | tail -n 1)"; last="${last%$'\r'}"
+    low="$(tr '[:upper:]' '[:lower:]' <<<"$last")"
+    if [[ "$low" =~ $skipline ]]; then why="${last:${#BASH_REMATCH[0]}}"
+    elif [[ "$low" =~ nothing\ checked\.?[[:space:]]*$ ]]; then why="$last"
+    else return 1; fi
+}
+wrapped() { # <project>: one of the tests/*.sh names its folder in a command
+    local name; name="$(basename "$(dirname "$1")")"
+    # to /dev/null, not -q: with pipefail a grep that stops reading at the first match fails the one before it
+    grep -h -v '^[[:space:]]*#' tests/*.sh | grep -E "tests/$name([^[:alnum:]_.-]|\$)" >/dev/null
+}
 run() { # <name shown> <command...>
     local name="$1" code=0 start=$SECONDS why; shift
     "$@" >"$out" 2>&1 </dev/null || code=$?
     if ((code != 0)); then
         failed=$((failed + 1)); echo "failed   $name (exit code $code, $((SECONDS - start)) s)"
         tail -n 30 "$out" | sed 's/^/    | /'
-    elif why="$(grep -i -m1 -E '^[[:space:]]*skip(ped|ping)?([^[:alnum:]]|$)' "$out")"; then
-        why="$(sed -E 's/^[[:space:]]*[A-Za-z]+[: ]*//' <<<"$why")"
+    elif whyskipped; then
         skip "$name" "${why:-it did not say why}"
     else
         passed=$((passed + 1)); echo "passed   $name ($((SECONDS - start)) s)"
@@ -47,6 +62,7 @@ if [[ "$kinds" == *" sh "* ]]; then
 fi
 if [[ "$kinds" == *" cs "* ]]; then
     for p in tests/*/*.csproj; do
+        if wrapped "$p"; then continue; fi
         if have dotnet; then run "$p" dotnet run --project "$p" -c Release; else skip "$p" "dotnet is not installed"; fi
     done
 fi
