@@ -3,6 +3,7 @@
 // daemon who is behind each connection and looks them up in the team list (team.json, written by Questlog).
 // See README.md beside this file for the API and how to run it.
 using System.Collections.Concurrent;
+using System.IO.Enumeration;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
@@ -163,6 +164,11 @@ public static partial class Server
     static async Task Handle(Req req, Res res)
     {
         Who? who = null;
+        // On every answer (pages, JSON, files, errors): a browser takes the content type as sent, so nothing a
+        // teammate published or a pack holds is ever read as a page or a script; and no other site may show this
+        // server's pages inside its own, where a click could be steered onto them.
+        res.Headers["X-Content-Type-Options"] = "nosniff";
+        res.Headers["Content-Security-Policy"] = "frame-ancestors 'none'";
         try
         {
             if (req.HttpMethod is "GET" or "HEAD" && req.Url.AbsolutePath == "/healthz")
@@ -174,7 +180,8 @@ public static partial class Server
 
             if (!Hosts.Contains(req.Host))
             {
-                await Error(res, 421, $"This server answers only at its own address ({string.Join(", ", Hosts.Order())}).");
+                // the names stay out of the answer: whoever asks under another name has no business learning them
+                await Error(res, 421, "This server answers only at its own address (its start-up log line lists the names; --hosts adds one).");
                 return;
             }
 
@@ -880,17 +887,43 @@ public static partial class Server
             t.Start();
         }
 
+        /// <summary>Areas whose last measuring failed (touched by the measuring thread only): one log line when an
+        /// area starts failing, not one every round.</summary>
+        static readonly HashSet<string> Failing = [];
+
         static void Measure(string area, string? dir)
         {
             long bytes = 0;
-            if (dir is not null && Directory.Exists(dir))
+            try
             {
-                foreach (FileInfo f in new DirectoryInfo(dir).EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+                if (dir is not null && Directory.Exists(dir))
                 {
-                    bytes += f.Length;
+                    // Sizes as the listing gives them: a file that went away since it was listed (an upload's
+                    // temporary file) or cannot be read counts as 0 here, where a FileInfo would throw.
+                    var sizes = new FileSystemEnumerable<long>(dir, (ref FileSystemEntry e) => e.Length,
+                        new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint })
+                    {
+                        ShouldIncludePredicate = (ref FileSystemEntry e) => !e.IsDirectory,
+                    };
+                    foreach (long size in sizes)
+                    {
+                        bytes += size;
+                    }
                 }
             }
+            catch (Exception e)
+            {
+                // Anything else (the library's mount gone, a disk error): an exception that leaves this thread ends
+                // the whole server, and nothing starts it again. The last size stays, and the next round tries again.
+                if (Failing.Add(area))
+                {
+                    Console.Error.WriteLine($"{DateTime.UtcNow:O} storage sizes: {area} not measured ({e.GetType().Name}: {e.Message}); trying again next round");
+                }
 
+                return;
+            }
+
+            Failing.Remove(area);
             lock (Gate)
             {
                 Sizes[area] = bytes;
@@ -958,19 +991,19 @@ public static partial class Server
         }
     }
 
-    [GeneratedRegex(@"^(https://[A-Za-z0-9.-]+(:\d+)?/[^\s""'\\]+|git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+)$")]
+    [GeneratedRegex(@"^(https://[A-Za-z0-9.-]+(:\d+)?/[^\s""'\\]+|git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+)\z")]
     private static partial Regex GitUrl();
 
-    [GeneratedRegex("^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_.-]+)*$")]
+    [GeneratedRegex(@"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_.-]+)*\z")]
     private static partial Regex RepoPath();
 
-    [GeneratedRegex("^[A-Za-z0-9_][A-Za-z0-9._/-]*$")]
+    [GeneratedRegex(@"^[A-Za-z0-9_][A-Za-z0-9._/-]*\z")]
     private static partial Regex Branch();
 
-    [GeneratedRegex("^[A-Za-z0-9_][A-Za-z0-9 ._-]*$")]
+    [GeneratedRegex(@"^[A-Za-z0-9_][A-Za-z0-9 ._-]*\z")]
     private static partial Regex Folder();
 
-    [GeneratedRegex("^[1-9][0-9]{0,5}[KMG]$")]
+    [GeneratedRegex(@"^[1-9][0-9]{0,5}[KMG]\z")]
     private static partial Regex Memory();
 
     // ---- the library ----
@@ -1182,7 +1215,9 @@ public static partial class Server
 
     // ---- maps and props ----
 
-    [GeneratedRegex("^[A-Za-z0-9_-]{1,64}$")]
+    // Every rule in the server ends in \z, not $: in .NET "$" also matches before a newline that ends the text, so
+    // an id sent as "abc%0A" would pass and become a folder name with a line break in it.
+    [GeneratedRegex(@"^[A-Za-z0-9_-]{1,64}\z")]
     private static partial Regex IdRule();
 
     static readonly Lock PublishGate = new();

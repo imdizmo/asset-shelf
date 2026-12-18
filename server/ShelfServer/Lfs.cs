@@ -14,7 +14,7 @@ public static partial class Lfs
 {
     const string Mime = "application/vnd.git-lfs+json";
 
-    [GeneratedRegex("^[0-9a-f]{64}$")]
+    [GeneratedRegex(@"^[0-9a-f]{64}\z")]
     private static partial Regex OidRule();
 
     static readonly Lock LockGate = new();
@@ -74,17 +74,15 @@ public static partial class Lfs
 
     static Task Out(Res res, int status, JsonNode body) => Server.JsonOut(res, status, body, Mime);
 
-    static async Task<JsonNode?> Body(Req req)
+    /// <summary>git-lfs's own content type (or plain JSON): a web page can only send text/plain or a form without a
+    /// preflight, and this server answers none, so a page on another site cannot post in the visitor's name.</summary>
+    static bool JsonType(Req req)
     {
-        // git-lfs's own content type (or plain JSON): a web page can only send text/plain or a form without a preflight
         string type = req.ContentType ?? "";
-        if (!(type.StartsWith(Mime, StringComparison.OrdinalIgnoreCase) || type.StartsWith("application/json", StringComparison.OrdinalIgnoreCase)))
-        {
-            return null;
-        }
-
-        return await Server.ReadJson(req, 16 << 20);
+        return type.StartsWith(Mime, StringComparison.OrdinalIgnoreCase) || type.StartsWith("application/json", StringComparison.OrdinalIgnoreCase);
     }
+
+    static async Task<JsonNode?> Body(Req req) => JsonType(req) ? await Server.ReadJson(req, 16 << 20) : null;
 
     static async Task Batch(Req req, Res res, string project, string root, bool write)
     {
@@ -288,6 +286,14 @@ public static partial class Lfs
 
     static async Task Unlock(Req req, Res res, string root, string id, Who who, string role)
     {
+        // Unlocking needs nothing from the body, so the content type is asked for by itself: without it, a form on
+        // any web page could drop the visitor's own lock (git-lfs always sends its type).
+        if (!JsonType(req))
+        {
+            await Fail(res, 415, $"Send the unlock as {Mime} (or application/json), as git-lfs does.");
+            return;
+        }
+
         bool force = (await Body(req))?["force"]?.GetValue<bool>() == true;
         JsonNode? l;
         string? refused = null;
