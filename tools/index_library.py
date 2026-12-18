@@ -18,6 +18,19 @@ SHELF_INDEX_CMD = [_PACKAGED] if os.path.isfile(_PACKAGED) else ['dotnet', os.pa
 DDC_LIMIT = 30e9
 
 
+def cut_short(index):
+    """True when an index.json is empty or does not end the way a JSON object does: what a write that was stopped
+    half-way leaves. The app shows such a pack under "Not shown properly"; taking it for indexed here would leave it
+    there for good, so it is indexed again. Only the end of the file is read: every pack is asked on every run, and
+    the library may be on a network drive."""
+    try:
+        with open(index, 'rb') as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - 512))
+            return not f.read().rstrip().endswith(b'}')
+    except OSError:
+        return False  # cannot tell (the drive, a permission): indexing again would not mend that
+
+
 def dir_size(p):
     return sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(p) for f in fs if os.path.isfile(os.path.join(d, f)))
 
@@ -66,7 +79,7 @@ def main():
     done = failed = 0
     for n in names:
         src, out = os.path.join(o.packs, n), os.path.join(o.index, n)
-        if os.path.exists(os.path.join(out, 'index.json')) and n not in redo:
+        if os.path.exists(os.path.join(out, 'index.json')) and n not in redo and not cut_short(os.path.join(out, 'index.json')):
             continue
         if o.ready_file and os.path.isdir(os.path.join(src, 'unreal')) and not os.path.exists(os.path.join(src, o.ready_file)):
             continue  # still downloading

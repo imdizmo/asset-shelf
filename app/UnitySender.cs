@@ -68,18 +68,39 @@ public static class UnitySender
         return t.Length == 0 ? "_" : t;
     }
 
+    /// <summary>What to say when the asset's folder is already in the Unity project with something in it (it is never
+    /// replaced or deleted here: it may be the user's), or null when the send can go ahead.</summary>
+    public static string? Occupied(string dest, string name, string where)
+    {
+        string[] top = Directory.Exists(dest) ? [.. Directory.EnumerateFileSystemEntries(dest).Select(e => Path.GetFileName(e))] : [];
+        if (top.Length == 0)
+        {
+            return null;
+        }
+
+        if (top.Any(f => ModelExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()) && File.Exists(Path.Combine(dest, f))))
+        {
+            return $"{name}: already in Unity ({where}), left as it is";
+        }
+
+        // A send that failed part-way used to leave its folder behind with Textures/ and Materials/ and no model
+        // (Unity adds a .meta beside each): only that is called a failed send, and even then deleting is the
+        // user's call, since they may have moved the model away themselves. Anything else is not ours to judge: with
+        // the pack's own folders, one asset's folder can hold another finished asset (a/tree.fbx and a/tree/leaf.fbx).
+        bool failed = top.All(f => f is "Textures" or "Materials" or "Textures.meta" or "Materials.meta") && top.Any(f => f is "Textures" or "Materials");
+        return failed
+            ? $"{name}: {where} holds textures and materials but no model (an earlier send that failed?), left as it is: delete that folder if nothing in the project uses it, then send again"
+            : $"{name}: {where} is already in the Unity project with other things in it, left as it is";
+    }
+
     /// <summary>Sends one asset; returns a line for the status bar.</summary>
     public static async Task<string> SendAsync(Item item, IReadOnlyList<string> files, string? texDir, bool unreal, Settings settings, string blenderDir)
     {
         string dest = Destination(item, settings);
         string where = Path.GetRelativePath(settings.UnityProject, dest);
-        if (Directory.Exists(dest) && Directory.EnumerateFileSystemEntries(dest).Any())
+        if (Occupied(dest, item.Name, where) is { } taken)
         {
-            // a send that failed part-way used to leave its folder behind (textures, no model): say so, since
-            // "already in Unity" sent people looking for a model that is not there. Never deleted here: it may be theirs.
-            return Directory.EnumerateFiles(dest).Any(f => ModelExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                ? $"{item.Name}: already in Unity ({where}), left as it is"
-                : $"{item.Name}: {where} is in the Unity project but holds no model (an earlier send that failed?): delete that folder, then send again";
+            return taken;
         }
 
         string[] models = [.. files.Where(f => ModelExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))];

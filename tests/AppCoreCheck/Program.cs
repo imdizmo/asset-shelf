@@ -1,7 +1,8 @@
 // Checks the app's core on a made-up library, with no window, network, Blender, Unreal or Unity:
 //   - a library with unreadable index files still loads, and says which packs it could not read
 //   - cached exports: one folder per asset (not per name), a new one once the pack is indexed again, a size limit
-//   - a Unity send that fails leaves nothing behind and works when tried again; two textures of one name both arrive
+//   - a Unity send that fails leaves nothing behind and works when tried again; two textures of one name both arrive;
+//     a folder that is already there is only called a failed send when it looks like one
 //   - tools: both pipes read at once, a time limit that stops the whole tree, a parent that outlives a child killed
 //     for memory
 // Run: tests/app-core-check.sh (it gives the scratch folder as the only argument).
@@ -141,6 +142,36 @@ catch (IOException)
 {
     Check(File.ReadAllText(Tex("wood.png")) == "picture A" && Directory.GetDirectories(Path.GetDirectoryName(dest)!).Length == 1, "a folder that is already there is left as it is");
 }
+
+// a folder that is already there: only one that looks like a failed send gets the advice to delete it. With the
+// pack's own folders an asset's folder can hold another finished asset, and that one must never be called a leftover.
+// (No files are given, so a send that wrongly went ahead would stop before it starts Blender.)
+var mirror = new Settings { UnityProject = unity, UnityMirrorPack = true };
+Task<string> Send(Item item, Settings to) => UnitySender.SendAsync(item, [], null, false, to, src);
+string nest = UnitySender.Destination(crates[0], mirror), lid = Path.Combine(nest, "lid", "lid.fbx");
+Check(nest == Path.Combine(unity, "Assets", "AssetShelf", "Good_1", "red", "crate"), "with the pack's own folders the asset goes under its folder in the pack");
+Directory.CreateDirectory(Path.Combine(nest, "lid", "Textures"));
+File.WriteAllText(lid, "mesh");
+string line = await Send(crates[0], mirror);
+Check(line.Contains("left as it is", StringComparison.Ordinal) && !line.Contains("delete", StringComparison.Ordinal) && !line.Contains("failed", StringComparison.Ordinal) && File.Exists(lid),
+    $"a folder that holds another asset is left alone, with no advice to delete it (said: {line})");
+string half = UnitySender.Destination(crates[1], mirror);
+Directory.CreateDirectory(Path.Combine(half, "Materials"));
+Directory.CreateDirectory(Path.Combine(half, "Textures"));
+File.WriteAllText(Path.Combine(half, "Textures", "wood.png"), "picture A");
+File.WriteAllText(Path.Combine(half, "Textures.meta"), "folderAsset: yes");  // Unity saw the folder
+line = await Send(crates[1], mirror);
+Check(line.Contains("an earlier send that failed?", StringComparison.Ordinal) && line.Contains("left as it is", StringComparison.Ordinal) && Directory.Exists(Path.Combine(half, "Textures")),
+    $"what a failed send of an earlier version left is called that, and kept (said: {line})");
+File.WriteAllText(Path.Combine(half, "notes.txt"), "mine");
+line = await Send(crates[1], mirror);
+Check(!line.Contains("delete", StringComparison.Ordinal) && line.Contains("left as it is", StringComparison.Ordinal), "with anything else in it the folder is not called a failed send");
+line = await Send(crates[0], new Settings { UnityProject = unity });
+Check(line.Contains("already in Unity", StringComparison.Ordinal), "an asset that is in the project says so");
+Directory.Delete(half, recursive: true);
+Directory.CreateDirectory(half);
+line = await Send(crates[1], mirror);
+Check(!line.Contains("left as it is", StringComparison.Ordinal), "an empty folder does not stand in the way of a send");
 
 // ---- running tools ---------------------------------------------------------------------------------------------
 if (OperatingSystem.IsWindows() || !OnPath("bash"))
