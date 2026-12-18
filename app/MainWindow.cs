@@ -110,7 +110,7 @@ public sealed partial class MainWindow : Window
     private StackPanel? _progressRowPanel;
 
     // "Reading 12 of 687" and an 80 px bar, at the left of the status bar's counters
-    private StackPanel _progressRow => _progressRowPanel ??= new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center, Children = { _progressText, _progress } };
+    private StackPanel _progressRow => _progressRowPanel ??= new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center, Children = { _progressText, _progress, _stop } };
 
     // the split send button: the main half sends to the last-used target, the menu half picks another
     private readonly Button _sendMain = Chrome.PrimaryButton("download", "Send to Unreal", "Send the picked asset to the last-used target.");
@@ -2811,19 +2811,24 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _syncing = true;
+        if (!await BeginJobAsync(null))
+        {
+            return;
+        }
+
         string name = FreePicker.Sources.First(s => s.Key == source).Name;
         string work = Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, "sync-free");
         Directory.CreateDirectory(work);
         string catalog = Path.Combine(work, $"{source}.json");
-        void Status(string l) => Dispatcher.UIThread.Post(() => _status.Text = $"{name}: " + (l.Length > 9 && l[2] == ':' ? l[9..] : l));
+        void Status(string l) => Dispatcher.UIThread.Post(() => _status.Text = $"{name}: " + FabSync.Text(l));
+        Fetched? got = null;
         try
         {
             Busy(null);
             File.Delete(catalog);
-            if (await FabSync.RunAsync(_settings, "free_sync.py", ["catalog", "--source", source, "--out", catalog, "--packs", _settings.Packs], Status) != 0 || !File.Exists(catalog))
+            if (await FabSync.RunAsync(_settings, "free_sync.py", ["catalog", "--source", source, "--out", catalog, "--packs", _settings.Packs], Status, cancel: JobToken) != 0 || !File.Exists(catalog))
             {
-                _status.Text = $"{name}: the catalog could not be read (see the debug log)";
+                _status.Text = Stopped ? $"{name}: stopped, nothing downloaded" : $"{name}: the catalog could not be read (see the debug log)";
                 return;
             }
 
@@ -2834,66 +2839,50 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            int done = await FreeDownloadAsync(source, picked, res, Status);
-            _status.Text = $"{name}: {done} of {picked.Count} downloaded and indexed";
+            if (!await HoldLibraryAsync($"{name} download"))
+            {
+                return;
+            }
+
+            got = await FreeDownloadAsync(source, picked, res, Status);
+            _status.Text = got.Told(name);
         }
         finally
         {
-            _syncing = false;
-            Idle();
+            EndJob();
         }
+
+        ShowFailures(name, got);
     }
 
-    /// <summary>Downloads the picked ids of a free source into the library and indexes them; how many arrived.</summary>
-    private async Task<int> FreeDownloadAsync(string source, IReadOnlyCollection<string> picked, string res, Action<string> status)
+    /// <summary>Downloads the picked ids of a free source into the library and indexes them; what came of it.</summary>
+    private async Task<Fetched> FreeDownloadAsync(string source, IReadOnlyCollection<string> picked, string res, Action<string> status)
     {
         string work = Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, "sync-free");
         Directory.CreateDirectory(work);
-        string ids = Path.Combine(work, "ids.txt"), changed = Path.Combine(work, "changed.txt");
+        string ids = Path.Combine(work, "ids.txt");
         await File.WriteAllLinesAsync(ids, picked);
-        Busy(null);
-        File.Delete(changed);
-        await FabSync.RunAsync(_settings, "free_sync.py", ["download", "--source", source, "--packs", _settings.Packs, "--index", _settings.Index, "--ids", ids, "--res", res, "--changed", changed], status);
-        string[] slugs = File.Exists(changed) ? File.ReadAllLines(changed).Where(l => l.Length > 0).ToArray() : [];
-        if (slugs.Length > 0)
-        {
-            await FabSync.RunAsync(_settings, "index_library.py", ["--kind", "raw", "--redo", changed, "--order", changed, "--limit", $"{slugs.Length}",
-                "--packs", _settings.Packs, "--index", _settings.Index], status, "6G");
-            await ReloadAsync();
-        }
-
-        return slugs.Length;
+        return await FetchAndIndexAsync(work, "free_sync.py", ["download", "--source", source, "--packs", _settings.Packs, "--index", _settings.Index, "--ids", ids, "--res", res], "raw", status);
     }
 
     /// <summary>A free pack on itch.io, by its page: the itch.io sync fetches it as it does a list of free pages.</summary>
-    private async Task<int> FreeItchAsync(string page)
+    private async Task<Fetched> FreeItchAsync(string page)
     {
         if (!Uri.TryCreate(page, UriKind.Absolute, out Uri? u) || u.Scheme != Uri.UriSchemeHttps || !u.Host.EndsWith(".itch.io", StringComparison.OrdinalIgnoreCase))
         {
-            return 0;
+            return new Fetched { Ended = "not an itch.io page" };
         }
 
         string work = Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, "sync-free");
         Directory.CreateDirectory(work);
-        string pages = Path.Combine(work, "itch-pages.txt"), changed = Path.Combine(work, "changed.txt");
+        string pages = Path.Combine(work, "itch-pages.txt");
         await File.WriteAllTextAsync(pages, u.GetLeftPart(UriPartial.Path) + "\n");
-        Busy(null);
-        File.Delete(changed);
-        await FabSync.RunAsync(_settings, "itch_sync.py", ["sync", "--packs", _settings.Packs, "--index", _settings.Index, "--free", pages, "--download", "--changed", changed], FreeStatus);
-        string[] slugs = File.Exists(changed) ? File.ReadAllLines(changed).Where(l => l.Length > 0).ToArray() : [];
-        if (slugs.Length > 0)
-        {
-            await FabSync.RunAsync(_settings, "index_library.py", ["--kind", "raw", "--redo", changed, "--order", changed, "--limit", $"{slugs.Length}",
-                "--packs", _settings.Packs, "--index", _settings.Index], FreeStatus, "6G");
-            await ReloadAsync();
-        }
-
-        return slugs.Length;
+        return await FetchAndIndexAsync(work, "itch_sync.py", ["sync", "--packs", _settings.Packs, "--index", _settings.Index, "--free", pages, "--download"], "raw", FreeStatus, report: true);
     }
 
     private FreeBrowser? _freeBrowser;
 
-    private void FreeStatus(string l) => Dispatcher.UIThread.Post(() => _status.Text = "Free assets: " + (l.Length > 9 && l[2] == ':' ? l[9..] : l));
+    private void FreeStatus(string l) => Dispatcher.UIThread.Post(() => _status.Text = "Free assets: " + FabSync.Text(l));
 
     /// <summary>Builds the free-assets catalog from its sources (tools/free_catalog.py); false when none answered.</summary>
     private async Task<bool> FreeCatalogAsync()
@@ -2940,17 +2929,26 @@ public sealed partial class MainWindow : Window
             return "A sync is already running.";
         }
 
-        _syncing = true;
+        if (!await BeginJobAsync("adding a free pack"))
+        {
+            return _status.Text ?? "";  // who holds the library
+        }
+
         try
         {
-            int done = r.Get == "itch" ? await FreeItchAsync(r.GetId) : await FreeDownloadAsync(r.Get, [r.GetId], res, FreeStatus);
-            return done > 0 ? "Added: it is in the library now." : r.Get == "itch" ? "It could not be added: sign in to itch.io first (File menu), or the pack is not free there (see the debug log)."
+            Fetched got = r.Get == "itch" ? await FreeItchAsync(r.GetId) : await FreeDownloadAsync(r.Get, [r.GetId], res, FreeStatus);
+            _status.Text = got.Told("Free assets");
+            string why = got.Failed.Count > 0 ? got.Failed[0].Why : got.Ended ?? "";
+            return got.Stopped ? "Stopped. Add it again to go on."
+                : got.Downloaded > 0 && got.Indexed > 0 && got.Failed.Count == 0 ? "Added: it is in the library now."
+                : got.Downloaded > 0 ? $"Downloaded, but not indexed{(why.Length > 0 ? $" ({why})" : "")}: File > Index new packs tries again."
+                : why.Length > 0 ? $"It could not be added: {why}"
+                : r.Get == "itch" ? "It could not be added: sign in to itch.io first (File menu), or the pack is not free there (see the debug log)."
                 : "It could not be added (see the debug log).";
         }
         finally
         {
-            _syncing = false;
-            Idle();
+            EndJob();
         }
     }
 
@@ -2985,72 +2983,79 @@ public sealed partial class MainWindow : Window
 
     private async Task SyncAsync(bool itch = false)
     {
-        if (_syncing)
+        if (!await BeginJobAsync(null))
         {
-            return;
-        }
-
-        _syncing = true;
-        if (!await FabSync.ReadyAsync(this, _settings, l => Dispatcher.UIThread.Post(() => _status.Text = $"Sync: {l}")))
-        {
-            _syncing = false;
             return;
         }
 
         string work = Path.Combine(Path.GetDirectoryName(Sender.Outbox())!, itch ? "sync-itch" : "sync");
         string script = itch ? "itch_sync.py" : "fab_sync.py", source = itch ? "itch.io" : "Fab";
-        Directory.CreateDirectory(work);
-        string planFile = Path.Combine(work, "plan.json"), changed = Path.Combine(work, "changed.txt");
-        void Status(string l) => Dispatcher.UIThread.Post(() => _status.Text = $"{source} sync: " + (l.Length > 9 && l[2] == ':' ? l[9..] : l));
+        string planFile = Path.Combine(work, "plan.json");
+        void Status(string l) => Dispatcher.UIThread.Post(() => _status.Text = $"{source} sync: " + FabSync.Text(l));
+        Fetched? got = null;
         try
         {
+            if (!await FabSync.ReadyAsync(this, _settings, l => Dispatcher.UIThread.Post(() => _status.Text = $"Sync: {l}")) || !await PacksThereAsync(source))
+            {
+                return;
+            }
+
+            Directory.CreateDirectory(work);
             Busy(null);
             using (Log.Time("fab", "compare the library"))
             {
                 string[] args = itch ? ["sync", "--packs", _settings.Packs, "--index", _settings.Index, "--plan", planFile] : ["sync", "--packs", _settings.Packs, "--plan", planFile];
                 File.Delete(planFile);
-                if (await FabSync.RunAsync(_settings, script, args, Status) != 0 || !File.Exists(planFile))
+                if (await FabSync.RunAsync(_settings, script, args, Status, cancel: JobToken) != 0 || !File.Exists(planFile))
                 {
-                    _status.Text = $"{source} sync failed: sign in first (File > Sign in to {(itch ? "itch.io" : "Epic")}…), or see the debug log";
+                    _status.Text = Stopped ? $"{source} sync stopped: nothing downloaded"
+                        : $"{source} sync failed: sign in first (File > Sign in to {(itch ? "itch.io" : "Epic")}…), or see the debug log";
                     return;
                 }
             }
 
             Idle();
-            if (!await SyncPreview.Ask(this, planFile, source))
+            List<string> folders = FabSync.PlanFolders(planFile);
+            // nothing to download, but a sync that was stopped (or cut off by the app closing) left packs that are not
+            // indexed yet, or that failed to index: go on with those
+            string packs = _settings.Packs;
+            bool leftover = folders.Count == 0 && await Task.Run(() =>
+            {
+                FabSync.Arrived(work, packs);
+                return Lines(FabSync.ToIndex(work)).Length > 0;
+            });
+            if (!leftover && !await SyncPreview.Ask(this, planFile, source))
             {
                 _status.Text = $"{source} sync: nothing downloaded";
                 return;
             }
 
-            Busy(null);
-            File.Delete(changed);
-            using (Log.Time("fab", "download"))
+            if (!await HoldLibraryAsync($"{source} sync"))
             {
-                await FabSync.RunAsync(_settings, script, ["sync", "--packs", _settings.Packs, "--index", _settings.Index, "--download", "--changed", changed], Status);
+                return;
             }
 
-            File.Delete(planFile);  // what it listed is downloaded: the File menu stops counting it
-
-            string[] slugs = File.Exists(changed) ? File.ReadAllLines(changed).Where(l => l.Length > 0).ToArray() : [];
-            if (slugs.Length > 0)
+            if (leftover)
             {
-                using (Log.Time("fab", $"index {slugs.Length} packs"))
-                {
-                    await FabSync.RunAsync(_settings, "index_library.py", ["--kind", itch ? "raw" : "unreal", "--redo", changed, "--order", changed, "--limit", $"{slugs.Length}",
-                        "--packs", _settings.Packs, "--index", _settings.Index], Status, "6G");
-                }
-
-                await ReloadAsync();
+                got = new Fetched();
+                await IndexWaitingAsync(got, work, itch ? "raw" : "unreal", Status, sync: true);
+            }
+            else
+            {
+                got = await FetchAndIndexAsync(work, script, ["sync", "--packs", _settings.Packs, "--index", _settings.Index, "--download"], itch ? "raw" : "unreal", Status,
+                    report: true, folders, itch ? "itch.json" : "pack.json");
             }
 
-            _status.Text = $"{source} sync: {slugs.Length} packs downloaded and indexed";
+            // the plan keeps what is still missing, so the File menu goes on counting it
+            FabSync.TrimPlan(planFile, got.Folders);
+            _status.Text = got.Told($"{source} sync");
         }
         finally
         {
-            _syncing = false;
-            Idle();
+            EndJob();
         }
+
+        ShowFailures($"{source} sync", got);
     }
 
     /// <summary>File > Index new packs: indexes every pack that has no index yet (tools/index_library.py skips the ones
@@ -3063,8 +3068,12 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _syncing = true;
-        string last = "";
+        if (!await BeginJobAsync("indexing new packs"))
+        {
+            return;
+        }
+
+        var said = new IndexLines();
         try
         {
             Busy(null);
@@ -3074,31 +3083,41 @@ public sealed partial class MainWindow : Window
             {
                 exit = await FabSync.RunAsync(_settings, "index_library.py", ["--packs", _settings.Packs, "--index", _settings.Index], l =>
                 {
-                    last = l;
-                    Dispatcher.UIThread.Post(() => _status.Text = "Indexing: " + (l.Length > 9 && l[2] == ':' ? l[9..] : l));
-                }, "6G");
+                    said.Add(l);
+                    Dispatcher.UIThread.Post(() => _status.Text = "Indexing: " + FabSync.Text(l));
+                }, "6G", cancel: JobToken);
             }
 
             // the tool's last line: INDEX LIBRARY DONE <n> indexed, <m> failed
-            string[] w = last.Split(' ');
-            if (exit != 0 || w.Length < 7 || !last.StartsWith("INDEX LIBRARY DONE", StringComparison.Ordinal))
+            if (Stopped || exit != 0 || said.Total is not var (indexed, failed))
             {
-                await ReloadAsync();
-                _status.Text = "Indexing stopped early (see the debug log); the packs it finished are kept. Start it again to go on.";
+                if (said.Done.Count > 0 || (!Stopped && exit != 3))
+                {
+                    await ReloadAsync();
+                }
+
+                string kept = $"{said.Done.Count} {(said.Done.Count == 1 ? "pack" : "packs")} indexed, {said.Failed.Count} failed";
+                _status.Text = Stopped ? $"Indexing stopped: {kept}. What is finished is kept; start it again to go on from there."
+                    : exit == 3 ? $"Indexing did not run: {(said.Last.Length > 0 ? said.Last : "the library is in use")}"  // the tool found the library taken
+                    : $"Indexing ended early (see the debug log): {kept}. What is finished is kept; start it again to go on.";
                 return;
             }
 
-            if (w[3] != "0")
+            if (indexed > 0)
             {
                 await ReloadAsync();
             }
 
-            _status.Text = w[3] == "0" && w[5] == "0" ? "Indexing: nothing to do, every pack the indexer can read has an index" : $"Indexing: {w[3]} {(w[3] == "1" ? "pack" : "packs")} indexed, {w[5]} failed";
+            _status.Text = indexed == 0 && failed == 0 ? "Indexing: nothing to do, every pack the indexer can read has an index" : $"Indexing: {indexed} {(indexed == 1 ? "pack" : "packs")} indexed, {failed} failed";
         }
         finally
         {
-            _syncing = false;
-            Idle();
+            EndJob();
+        }
+
+        if (said.Failed.Count > 0)
+        {
+            new JobFailures("Index new packs", [.. said.Failed.Select(n => (n, $"Not indexed: its log is {IndexLog(n)}"))]).Show(this);
         }
     }
 
@@ -3118,7 +3137,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _syncing = true;
+        if (!await BeginJobAsync("removing a pack", stop: false))
+        {
+            return;  // someone else is changing the library: the status says who
+        }
+
         try
         {
             Busy(null);
@@ -3137,8 +3160,7 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            _syncing = false;
-            Idle();
+            EndJob();
         }
     }
 
