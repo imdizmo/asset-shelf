@@ -9,8 +9,9 @@ public static class Safety
     public sealed record Finding(string Level, string Rule, string Path, string Detail);
 
     /// <summary>What was read for a pack, with the safety.json it was read from (its time and size; null: no file).
-    /// <see cref="Unfinished"/>: there is a scan result, but not one that stands as a verdict.</summary>
-    private sealed record Kept((DateTime Written, long Size)? File, (string Level, List<Finding> Findings)? Verdict, bool Unfinished);
+    /// <see cref="Found"/> is what the scan wrote; with <see cref="Unfinished"/> it does not stand as a verdict (the
+    /// scan did not see all of the pack), but what it did find is still true of the pack.</summary>
+    private sealed record Kept((DateTime Written, long Size)? File, (string Level, List<Finding> Findings)? Found, bool Unfinished);
 
     // by pack id. An entry holds only while safety.json is what it was: a scan, a sync, an index run or another
     // program writes or removes that file while the app is open, and the old verdict must not be shown for the new files
@@ -59,11 +60,16 @@ public static class Safety
 
     /// <summary>The pack's level ("danger", "review", "ok") and findings, or null when it was not scanned, its result
     /// cannot be read as one of those three, or the result is not a finished one (see <see cref="Unfinished"/>).</summary>
-    public static (string Level, List<Finding> Findings)? Of(Pack pack) => Read(pack).Verdict;
+    public static (string Level, List<Finding> Findings)? Of(Pack pack) => Read(pack) is { Unfinished: false } r ? r.Found : null;
 
     /// <summary>True when the pack has a scan result that does not stand as a verdict: the scan could not see all of
     /// the pack, or the result is marked as not final. Such a pack counts as not checked.</summary>
     public static bool Unfinished(Pack pack) => Read(pack).Unfinished;
+
+    /// <summary>What the pack's scan found, finished or not; null when there is no result that can be read. An
+    /// unfinished scan clears nothing (<see cref="Of"/> is null for it), but a file it found that runs code is there
+    /// all the same: its level and findings are shown and refused on like a finished one's.</summary>
+    public static (string Level, List<Finding> Findings)? Seen(Pack pack) => Read(pack).Found;
 
     private static Kept Read(Pack pack)
     {
@@ -135,7 +141,7 @@ public static class Safety
                 if (!fine)
                 {
                     Log.Write("safety", $"{id}: safety.json is not a finished verdict (\"{p.Name}\"); read as not checked");
-                    return new Kept(null, null, true);
+                    return new Kept(null, (level, list), true);  // what it found is kept: see Seen
                 }
             }
 
@@ -154,29 +160,35 @@ public static class Safety
     /// did not see all of the pack): no verdict is not a clean one.</summary>
     public const string NotChecked = "Not checked for code yet (no finished safety scan for this pack).";
 
+    /// <summary>What is said after the findings of a scan that is no verdict: they are not all there is to know.</summary>
+    public const string NotAllSeen = "The safety scan did not see all of this pack (a folder it could not read, or a result that is not final): the rest is not checked for code.";
+
     /// <summary>Lines for the details panel and the send preview; empty when the pack is clean. A pack that was not
     /// scanned gives no line either, unless <paramref name="orNotChecked"/> asks for the "Not checked" one (the send
-    /// preview does; the details panel writes that line itself, and shelf pull refuses such a pack on its own).</summary>
+    /// preview does; the details panel writes that line itself, and shelf pull refuses such a pack on its own).
+    /// A scan that did not see all of the pack gives what it found, as a finished one does, and then says so.</summary>
     public static List<(string Text, bool Blocking)> Lines(Pack pack, bool orNotChecked = false)
     {
-        if (Of(pack) is not { } s)
+        Kept r = Read(pack);
+        if (r.Found is not { } s)
         {
             return orNotChecked ? [(NotChecked, false)] : [];
         }
 
-        if (s.Level == "ok")
+        var lines = new List<(string, bool)>();
+        if (s.Level != "ok")
         {
-            return [];
+            lines.Add((s.Level == "danger" ? "This pack has files that run code by themselves once in a project (look before you use them):" : "This pack has things to look at before you use it (code that runs once it is built or enabled, or parts the scan could not look into):", s.Level == "danger"));
+            foreach (var g in s.Findings.GroupBy(f => f.Rule).Take(6))
+            {
+                Finding first = g.First();
+                lines.Add(($"  · {g.Key}: {first.Path}{(g.Count() > 1 ? $" (+{g.Count() - 1} more)" : "")}{(first.Detail.Length > 0 ? $" — {first.Detail}" : "")}", false));
+            }
         }
 
-        var lines = new List<(string, bool)>
+        if (r.Unfinished)
         {
-            (s.Level == "danger" ? "This pack has files that run code by themselves once in a project (look before you use them):" : "This pack has things to look at before you use it (code that runs once it is built or enabled, or parts the scan could not look into):", s.Level == "danger"),
-        };
-        foreach (var g in s.Findings.GroupBy(f => f.Rule).Take(6))
-        {
-            Finding first = g.First();
-            lines.Add(($"  · {g.Key}: {first.Path}{(g.Count() > 1 ? $" (+{g.Count() - 1} more)" : "")}{(first.Detail.Length > 0 ? $" — {first.Detail}" : "")}", false));
+            lines.Add((NotAllSeen, false));
         }
 
         return lines;

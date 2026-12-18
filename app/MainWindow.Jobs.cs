@@ -153,6 +153,32 @@ public sealed partial class MainWindow
 
     private static string[] Lines(string file) => JobFiles.Lines(file);
 
+    /// <summary>Called when a library is put to use. A sync that ended without the app getting to do anything more
+    /// (killed, out of memory, the power gone) left the packs it had put in place under the verdict of the files they
+    /// held before, and nothing would take it away until the next sync got past its preview: it goes now, and the
+    /// packs go on the waiting list, as the job's own end would have done it.</summary>
+    private async Task AfterCutOffAsync()
+    {
+        if (_syncing || _member)
+        {
+            return;  // a job of ours does this itself; a library someone else syncs is theirs to put right
+        }
+
+        string packs = _settings.Packs, index = _settings.Index, cache = Path.GetDirectoryName(Sender.Outbox())!;
+        try
+        {
+            string[] made = await Task.Run(() => JobFiles.AfterCutOff([Path.Combine(cache, "sync"), Path.Combine(cache, "sync-itch")], packs, index));
+            if (made.Length > 0)
+            {
+                Log.Write("library", $"a sync was cut off: {made.Length} {(made.Length == 1 ? "pack" : "packs")} it had put in place wait to be indexed, not checked until then");
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log.Write("library", $"after a sync that was cut off: {e.Message}");
+        }
+    }
+
     /// <summary>Runs a download tool (<paramref name="args"/> without --changed), then indexes what arrived and reloads.
     /// For a sync, <paramref name="expected"/> (the pack folders its plan names) and <paramref name="record"/> (the
     /// file the tool writes last in a pack's folder) tell which packs are in place when the run is cut off, and the
@@ -163,6 +189,7 @@ public sealed partial class MainWindow
         string changed = Path.Combine(work, "changed.txt"), failedFile = Path.Combine(work, "failed.json"), packs = _settings.Packs, index = _settings.Index;
         var r = new Fetched();
         var got = new DownloadLines();
+        Replaced? replaced = null;
         Busy(null);
         File.Delete(changed);
         File.Delete(failedFile);
@@ -170,10 +197,11 @@ public sealed partial class MainWindow
         {
             // first what an earlier run that was cut off left in place (those packs hold new files: the verdict of
             // the old ones goes now, not after the hours this download may take), then the state this run starts from
-            await Task.Run(() =>
+            replaced = await Task.Run(() =>
             {
                 Safety.Withdraw(index, FabSync.Arrived(work, packs));
                 FabSync.Mark(work, packs, record, expected);
+                return new Replaced(packs, index, record, expected);
             });
         }
 
@@ -185,6 +213,13 @@ public sealed partial class MainWindow
             exit = await FabSync.RunAsync(_settings, script, [.. args, "--changed", changed, .. report ? new[] { "--failed", failedFile } : []], l =>
             {
                 got.Add(l);
+                // the tool has gone on to the next pack (or ended): the one before holds its new files, and the verdict
+                // of its old ones goes now, not when the rest of the plan is down, which can be hours from here
+                if (replaced is not null && Replaced.BetweenPacks(l))
+                {
+                    Safety.Withdraw(index, replaced.Now());
+                }
+
                 status(l);
             }, cancel: JobToken);
             _whenCutOff = null;  // from here on the job does it itself, below
@@ -357,6 +392,29 @@ public static class JobFiles
         }
     }
 
+    /// <summary>Makes up for syncs that were cut off with nothing run after them (the app killed, the power gone): in
+    /// each of the <paramref name="works"/> folders, the packs such a sync had put in place go on the waiting list
+    /// and lose the verdict of the files they held before (<see cref="FabSync.Arrived"/>). Nothing is done while
+    /// someone holds the library: a sync that is running goes by that very mark, and does this itself at its end.
+    /// Returns the packs.</summary>
+    public static string[] AfterCutOff(IEnumerable<string> works, string packs, string index)
+    {
+        if (packs.Length == 0 || index.Length == 0 || LibraryLock.HolderOf(packs) is not null)
+        {
+            return [];
+        }
+
+        var all = new List<string>();
+        foreach (string work in works)
+        {
+            string[] here = FabSync.Arrived(work, packs);
+            Safety.Withdraw(index, here);
+            all.AddRange(here);
+        }
+
+        return [.. all];
+    }
+
     /// <summary>The packs that wait to be indexed: the list in the job's <paramref name="work"/> folder and the pack
     /// <paramref name="folders"/> a download just brought, each once, written back to the list (no list when nothing
     /// waits). A folder that is gone meanwhile is left out: it would make the indexer take another pack in its place
@@ -376,5 +434,65 @@ public static class JobFiles
         File.WriteAllLines(waiting, all);
         Safety.Withdraw(index, all);
         return all;
+    }
+}
+
+/// <summary>Which packs a sync that is still running has put in place so far, told from each pack's record (the file a
+/// sync tool writes last in a pack's folder) as <see cref="FabSync.Arrived"/> tells it at the end, but without using up
+/// the mark that goes by. Only the packs that have a verdict to lose are watched, so the first sync of a whole library
+/// looks at nothing here.</summary>
+public sealed class Replaced
+{
+    private readonly string _packs, _record;
+
+    // by pack folder: its record's time and size when the download began (null: there was none)
+    private readonly Dictionary<string, (DateTime, long)?> _before = new(StringComparer.Ordinal);
+
+    public Replaced(string packs, string index, string record, IEnumerable<string> expected)
+    {
+        _packs = packs;
+        _record = record;
+        foreach (string n in expected.Where(n => File.Exists(Path.Combine(index, n, "safety.json"))))
+        {
+            _before[n] = Stamp(n);
+        }
+    }
+
+    /// <summary>True for the lines a sync tool prints between two packs and at its end ("DOWNLOAD", "FAIL", "SYNC
+    /// DONE", "SYNC STOPPED"): the moments a pack can have come into place. Not its progress lines, which come many
+    /// to the second.</summary>
+    public static bool BetweenPacks(string line)
+    {
+        string t = FabSync.Text(line);
+        return t.StartsWith("DOWNLOAD ", StringComparison.Ordinal) || t.StartsWith("FAIL ", StringComparison.Ordinal) || t.StartsWith("SYNC ", StringComparison.Ordinal);
+    }
+
+    /// <summary>The watched packs whose record is there and is no longer what it was: their files were replaced.
+    /// Each is told once.</summary>
+    public string[] Now()
+    {
+        lock (_before)  // the tool's output and error lines come on two threads
+        {
+            string[] here = [.. _before.Where(p => Stamp(p.Key) is { } now && !(p.Value is { } was && was == now)).Select(p => p.Key)];
+            foreach (string n in here)
+            {
+                _before.Remove(n);
+            }
+
+            return here;
+        }
+    }
+
+    private (DateTime, long)? Stamp(string pack)
+    {
+        try
+        {
+            var i = new FileInfo(Path.Combine(_packs, pack, _record));
+            return i.Exists ? (i.LastWriteTimeUtc, i.Length) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;  // not seen now: looked at again at the next line, and the job's end goes by the mark anyway
+        }
     }
 }

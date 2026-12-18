@@ -1,7 +1,7 @@
 // Checks the parts of the pack actions that need no window: the removed list (an itch.io pack's game id, a removal
 // that left files behind and "Delete again"), how the app reads what tools/verify_pack.py prints, and a pack's safety
-// verdict as the app keeps it (read again when safety.json changes, taken away when the pack's files are replaced, and
-// only a finished scan counting as one).
+// verdict as the app keeps it (read again when safety.json changes, taken away when the pack's files are replaced,
+// only a finished scan counting as one, and what an unfinished scan did find still shown).
 // Run: tests/pack-actions-check.sh (it passes a scratch folder, made empty).
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -127,7 +127,7 @@ Verdict(null);
 Check(Safety.Of(seen) is null && Safety.Lines(seen, orNotChecked: true) is [(Safety.NotChecked, false)], "a verdict that was taken away is gone at once");
 
 // only a finished scan is a verdict: one that could not see all of the pack, one marked as not final and one with a
-// mark this version does not know all read as not checked
+// mark this version does not know all read as not checked, and say that the scan did not see everything
 foreach (string half in new[]
 {
     """{"level":"review","complete":false,"findings":[{"level":"review","rule":"Folder that could not be read","path":"raw/a","detail":""}]}""",
@@ -136,13 +136,30 @@ foreach (string half in new[]
 })
 {
     Verdict(half);
-    Check(Safety.Of(seen) is null && Safety.Unfinished(seen) && Safety.Lines(seen, orNotChecked: true) is [(Safety.NotChecked, false)], $"not a finished verdict: {half}");
+    Check(Safety.Of(seen) is null && Safety.Unfinished(seen) && Safety.Lines(seen, orNotChecked: true) is [.., (Safety.NotAllSeen, false)] && Safety.Lines(seen).All(l => !l.Blocking), $"not a finished verdict: {half}");
 }
+
+Check(Safety.Lines(seen) is [(Safety.NotAllSeen, false)], "an unfinished scan that found nothing says only that it did not see everything");
+// but what an unfinished scan did find is true of the pack: a program beside a folder that could not be read is still
+// named, as a warning that blocks, on the pack's page, in the details and in the send preview (the scan writes this
+// very result for such a pack, and for a folder that stays unreadable every scan after it does too)
+foreach (string mark in new[] { "\"complete\":false", "\"complete\":true,\"provisional\":true", "\"complete\":true,\"stage\":\"before unpacking\"" })
+{
+    Verdict($$"""{"level":"danger",{{mark}},"findings":[{"level":"danger","rule":"Executable or library","path":"raw/setup.exe","detail":""},{"level":"review","rule":"Folder that could not be read (not inspected)","path":"raw/locked","detail":"PermissionError"}]}""");
+    var shown = Safety.Lines(seen);
+    Check(Safety.Of(seen) is null && Safety.Unfinished(seen) && Safety.Seen(seen) is { Level: "danger", Findings.Count: 2 }, $"an unfinished scan that found a program is no verdict, and keeps what it found: {mark}");
+    Check(shown is [(_, true), .., (Safety.NotAllSeen, false)] && shown.Any(l => l.Text.Contains("Executable or library: raw/setup.exe", StringComparison.Ordinal))
+        && shown.Any(l => l.Text.Contains("raw/locked", StringComparison.Ordinal)) && Safety.Lines(seen, orNotChecked: true).SequenceEqual(shown),
+        $"its findings are shown, the program as a warning that blocks, then that the scan did not see everything: {mark}");
+}
+
+Verdict("""{"level":"review","complete":false,"findings":[{"level":"review","rule":"Script","path":"raw/tool.py","detail":""}]}""");
+Check(Safety.Lines(seen) is [(_, false), var script, (Safety.NotAllSeen, false)] && script.Text.Contains("Script: raw/tool.py", StringComparison.Ordinal), "so are the things to look at that an unfinished scan found");
 
 foreach (string whole in new[] { """{"level":"ok","findings":[]}""", """{"level":"review","complete":true,"provisional":false,"findings":[]}""" })
 {
     Verdict(whole);
-    Check(Safety.Of(seen) is not null && !Safety.Unfinished(seen), $"a finished verdict: {whole}");
+    Check(Safety.Of(seen) is not null && !Safety.Unfinished(seen) && Safety.Seen(seen) == Safety.Of(seen) && Safety.Lines(seen).All(l => l.Text != Safety.NotAllSeen), $"a finished verdict: {whole}");
 }
 
 // a sync replaced a pack's files: its verdict goes, and nothing else does

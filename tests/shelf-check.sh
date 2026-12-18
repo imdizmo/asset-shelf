@@ -2,9 +2,10 @@
 # The shelf command's check: a made-up library with one loose-file pack; search, show, pull (raw), the provenance
 # line and licence copy, no overwriting, refusing a format the asset does not have, only models and pictures copied
 # (never a script; a glTF's buffer and an OBJ's material list also from a folder under the model), nothing written
-# through a link in the target folder, a pack with no safety scan (or one that cannot be read as a verdict, or that did
-# not see all of the pack) refused unless forced, a scan command in that refusal that is safe to paste, and the scan's
-# own result read as it is written.
+# through a link in the target folder (and a pull that is refused for one leaves the folder as it was), a pack with no
+# safety scan (or one that cannot be read as a verdict, or that did not see all of the pack) refused unless forced,
+# what such a scan did find still named, a scan command in that refusal that is safe to paste, and the scan's own
+# result read as it is written.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 for p in dotnet python3 sha256sum; do
@@ -64,11 +65,28 @@ shelf pull "$id" --to "$s/out2" --format raw >/dev/null
 # to a file, or a link where the file itself goes (to something that is not there yet), stops the pull
 there=Crates_abc123/fbx/crates
 mkdir -p "$s/elsewhere" "$s/out6/$there"; ln -s "$s/elsewhere" "$s/out6/$there/textures"
+holds() { (cd "$1" && find . | LC_ALL=C sort); }
+was=$(holds "$s/out6")
 said=$(shelf pull "$id" --to "$s/out6" --format raw 2>&1) && bad "pulled through a linked folder: $said" || true
 [[ -z $(ls -A "$s/elsewhere") && $said == *"is a link"* ]] && ok "a linked folder in the target is not written through" || bad "a linked folder in the target: $said / $(ls -A "$s/elsewhere")"
-mkdir -p "$s/out7/$there"; ln -s "$s/victim" "$s/out7/$there/crate_big.fbx"
+# the link is seen before the first file is copied: a pull stopped at it half-way would leave models in the project
+# with no line in its list of pulls
+[[ $(holds "$s/out6") == "$was" ]] && ok "a pull refused for a link leaves the target as it was" || bad "a refused pull left files behind: $(holds "$s/out6")"
+# the same for a link where the licence text goes: seen first, not after the files and the line in the list (which a
+# second try would then add once more)
+echo "terms of the licence" > "$s/lib/index/Crates_abc123/provenance/licence-2026-11-18.txt"  # as recorded again: it is copied
+mkdir -p "$s/out11"; ln -s "$s/elsewhere" "$s/out11/licences"; was=$(holds "$s/out11")
+for try in 1 2; do
+  said=$(shelf pull "$id" --to "$s/out11" --format raw 2>&1) && bad "pulled beside a linked licences folder: $said" || true
+  [[ $said == *"is a link"* && $(holds "$s/out11") == "$was" && -z $(ls -A "$s/elsewhere") ]] || bad "a linked licences folder, try $try: $said / $(holds "$s/out11")"
+done
+ok "a link where the licence text goes refuses the pull before anything is copied or listed, every time"
+mkdir -p "$s/out12/licences"; ln -s "$s/victim5" "$s/out12/licences/Crates_abc123.txt"; was=$(holds "$s/out12")
+said=$(shelf pull "$id" --to "$s/out12" --format raw 2>&1) && bad "pulled over a linked licence text: $said" || true
+[[ $said == *"is a link"* && $(holds "$s/out12") == "$was" && ! -e "$s/victim5" ]] && ok "so does a link under the licence text's own name" || bad "a linked licence text: $said / $(holds "$s/out12")"
+mkdir -p "$s/out7/$there/textures"; ln -s "$s/victim" "$s/out7/$there/textures/wood.png"; was=$(holds "$s/out7")
 said=$(shelf pull "$id" --to "$s/out7" --format raw 2>&1) && bad "pulled over a link: $said" || true
-[[ ! -e "$s/victim" && -L "$s/out7/$there/crate_big.fbx" && $said == *"is a link"* ]] && ok "a link where a file goes is not written through" || bad "a link where a file goes: $said"
+[[ ! -e "$s/victim" && -L "$s/out7/$there/textures/wood.png" && $said == *"is a link"* && $(holds "$s/out7") == "$was" ]] && ok "a link where a file goes is not written through, and nothing else is copied" || bad "a link where a file goes: $said / $(holds "$s/out7")"
 mkdir -p "$s/out10"; ln -s "$s/victim4" "$s/out10/AssetShelf.provenance.jsonl"
 said=$(shelf pull "$id" --to "$s/out10" --format raw 2>&1) && bad "pulled beside a linked list of pulls: $said" || true
 [[ ! -e "$s/victim4" && ! -e "$s/out10/Crates_abc123" && $said == *"is a link"* ]] && ok "the list of pulls is not written through a link, and nothing is copied" || bad "a linked list of pulls: $said"
@@ -87,7 +105,8 @@ shelf pull "$id" --to "$s/out8" --format raw >/dev/null || bad "pull after a sto
 # a pack whose scan found something that runs by itself is refused; so is one that was never scanned (no verdict is
 # not a clean one), with the way to scan it; --force pulls either, still without the script
 echo '{"level":"danger","findings":[{"level":"danger","rule":"Program","path":"raw/fbx/crates/setup.sh","detail":""}]}' > "$s/lib/index/Crates_abc123/safety.json"
-! shelf pull "$id" --to "$s/out3" --format raw 2>/dev/null && [[ ! -e "$s/out3/Crates_abc123" ]] && ok "refuses a pack that runs code" || bad "refuses a pack that runs code"
+said=$(shelf pull "$id" --to "$s/out3" --format raw 2>&1) && bad "pulled from a pack that runs code" || true
+[[ ! -e "$s/out3/Crates_abc123" && $said == *"can run code (Program: raw/fbx/crates/setup.sh)"* && $said != *"could not read all"* ]] && ok "refuses a pack that runs code, and names the file" || bad "refuses a pack that runs code: $said"
 rm "$s/lib/index/Crates_abc123/safety.json"
 [[ $(shelf show "$id" --json) == *'"safety": "not scanned"'* ]] && ok "show says not scanned" || bad "show says not scanned"
 said=$(shelf pull "$id" --to "$s/out3" --format raw 2>&1) && bad "pulled from a pack that was never scanned" || true
@@ -103,16 +122,28 @@ for broken in '{"level":null,"findings":[]}' '{"level":"OK","findings":[]}' '[]'
 done
 ok "a scan result that is no verdict is refused like no scan"
 # a scan that could not see all of the pack, a result marked as not final and one with a mark this version does not
-# know are no verdict either: show says incomplete, and the refusal says to scan again
+# know are no verdict either: show says incomplete (after what the scan did find to look at), and the refusal says to
+# scan again
 for half in '{"level":"review","complete":false,"findings":[{"level":"review","rule":"Folder that could not be read","path":"raw/fbx","detail":""}]}' \
             '{"level":"ok","complete":false,"findings":[]}' '{"level":"ok","complete":null,"findings":[]}' '{"level":"ok","complete":"yes","findings":[]}' \
             '{"level":"ok","complete":true,"provisional":true,"findings":[]}' '{"level":"ok","complete":true,"stage":"before unpacking","findings":[]}'; do
   echo "$half" > "$s/lib/index/Crates_abc123/safety.json"
-  [[ $(shelf show "$id" --json) == *'"safety": "incomplete"'* ]] || bad "show reads $half as a verdict"
+  [[ $half == *'"level":"review"'* ]] && word="review (incomplete)" || word="incomplete"
+  [[ $(shelf show "$id" --json) == *"\"safety\": \"$word\""* ]] || bad "show does not say $word for $half"
   said=$(shelf pull "$id" --to "$s/out4" --format raw 2>&1) && bad "pulled with the scan result $half" || true
   [[ ! -e "$s/out4/Crates_abc123" && $said == *"not checked for code all the way"*"safety_scan.py"*"--force"* ]] || bad "scan result $half: $said"
 done
 ok "a scan that did not see all of the pack is refused, and show says incomplete"
+# but what such a scan did find is not lost with its verdict: the scan's own result for a pack with a program beside a
+# folder it could not read (danger, complete: false) still reads as danger, and the refusal names the program instead
+# of saying to scan again, which would change nothing
+for half in '"complete":false' '"complete":true,"provisional":true'; do
+  echo '{"level":"danger",'"$half"',"findings":[{"level":"danger","rule":"Executable or library","path":"raw/fbx/crates/setup.exe","detail":""},{"level":"review","rule":"Folder that could not be read (not inspected)","path":"raw/fbx/crates/locked","detail":"PermissionError"}]}' > "$s/lib/index/Crates_abc123/safety.json"
+  [[ $(shelf show "$id" --json) == *'"safety": "danger (incomplete)"'* ]] || bad "show hides the danger an unfinished scan found ($half): $(shelf show "$id" --json | grep safety)"
+  said=$(shelf pull "$id" --to "$s/out4" --format raw 2>&1) && bad "pulled from a pack whose unfinished scan found a program ($half)" || true
+  [[ ! -e "$s/out4/Crates_abc123" && $said == *"can run code (Executable or library: raw/fbx/crates/setup.exe)"*"could not read all of the pack"*"--force"* && $said != *"Check it with"* ]] || bad "an unfinished scan that found a program ($half): $said"
+done
+ok "a program found by a scan that did not see all of the pack: show says danger (incomplete), and the refusal names it"
 for whole in '{"level":"ok","complete":true,"findings":[]}' '{"level":"ok","complete":true,"provisional":false,"findings":[]}' '{"level":"ok","findings":[]}'; do
   echo "$whole" > "$s/lib/index/Crates_abc123/safety.json"
   [[ $(shelf show "$id" --json) == *'"safety": "ok"'* ]] || bad "show does not read $whole as ok"

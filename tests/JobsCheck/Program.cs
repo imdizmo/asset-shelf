@@ -18,6 +18,7 @@ try
     Lines();
     Plan();
     CutOff();
+    Replacing();
     Counts();
     Locks();
     await Stop();
@@ -143,6 +144,92 @@ void CutOff()
         Directory.CreateDirectory(Path.Combine(packs, pack));
         File.WriteAllText(Path.Combine(packs, pack, "pack.json"), $$"""{"title": "made up", "build": "{{build}}"}""");
     }
+}
+
+// ---- a pack's old verdict goes when its files are replaced: during the download, and after one that was cut off ----
+void Replacing()
+{
+    string packs = Path.Combine(scratch, "replace", "packs"), index = Path.Combine(scratch, "replace", "index"), work = Path.Combine(scratch, "replace", "work"), idle = Path.Combine(scratch, "replace", "no-sync-yet");
+    Directory.CreateDirectory(work);
+    string VerdictOf(string pack) => Path.Combine(index, pack, "safety.json");
+    void Record(string pack, string build, bool old = false)
+    {
+        string file = Path.Combine(packs, pack, "pack.json");
+        Directory.CreateDirectory(Path.Combine(packs, pack));
+        File.WriteAllText(file, $$"""{"title": "made up", "build": "{{build}}"}""");
+        if (old)
+        {
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-3));  // from the sync before, as in a real library
+        }
+    }
+
+    void Checked(string pack)
+    {
+        Directory.CreateDirectory(Path.Combine(index, pack));
+        File.WriteAllText(VerdictOf(pack), """{"level":"ok","findings":[],"complete":true}""");
+    }
+
+    // the plan: a new pack, three updated ones that were scanned, and one updated that never was
+    foreach (string n in new[] { "Fences_1", "Old_Barn_1", "Kept_1", "Bare_1" })
+    {
+        Record(n, "1", old: true);
+        if (n != "Bare_1")
+        {
+            Checked(n);
+        }
+    }
+
+    Checked("Other_1");  // not in the plan
+    string[] plan = ["Stone_Walls_1", "Fences_1", "Old_Barn_1", "Kept_1", "Bare_1"];
+    FabSync.Mark(work, packs, "pack.json", plan);
+    var replaced = new Replaced(packs, index, "pack.json", plan);
+    Check(Replaced.BetweenPacks("12:00:02 DOWNLOAD Stone Walls") && Replaced.BetweenPacks("12:00:10 FAIL Odd: Name: a file failed its check") && Replaced.BetweenPacks("12:00:20 SYNC DONE 2 downloaded, 1 failed")
+        && Replaced.BetweenPacks("SYNC STOPPED 1 downloaded, 2 not") && !Replaced.BetweenPacks("12:00:03   40/900 chunks, 2.1 MB/s") && !Replaced.BetweenPacks("12:00:03   Fences: 1.20 GB, 300 files, 900 chunks"),
+        "the packs' records are looked at when the tool goes on to the next pack or ends, not at every progress line");
+    Check(replaced.Now().Length == 0, "nothing is in place yet: no verdict goes");
+    // the tool, as the app's line handler follows it: at each line between two packs, the packs now in place lose
+    // the verdict of the files they held before, while the download of the rest goes on
+    void Line(string l)
+    {
+        if (Replaced.BetweenPacks(l))
+        {
+            Safety.Withdraw(index, replaced.Now());
+        }
+    }
+
+    Line("12:00:02 DOWNLOAD Stone Walls");
+    Record("Stone_Walls_1", "1");
+    Line("12:00:09 DOWNLOAD Fences");
+    Record("Fences_1", "2");
+    Line("12:00:10   40/900 chunks, 2.1 MB/s");
+    Check(File.Exists(VerdictOf("Fences_1")), "(a progress line changes nothing)");
+    Line("12:30:00 DOWNLOAD Old Barn");
+    Check(!File.Exists(VerdictOf("Fences_1")), "a pack whose files were replaced loses the old files' verdict when the tool goes on to the next pack, not at the download's end");
+    Check(File.Exists(VerdictOf("Old_Barn_1")) && File.Exists(VerdictOf("Kept_1")) && File.Exists(VerdictOf("Other_1")), "the packs still to come, and the ones not in the plan, keep theirs");
+    Checked("Fences_1");  // (as if it had been scanned again meanwhile)
+    Line("12:30:01 FAIL Old Barn: HTTP 503");
+    Check(File.Exists(VerdictOf("Fences_1")) && File.Exists(VerdictOf("Old_Barn_1")), "a pack is told once, and one whose download failed keeps its files and its verdict");
+    Line("12:30:02 DOWNLOAD Kept");
+    Record("Kept_1", "2");
+    Record("Bare_1", "2");
+    Line("13:10:00 SYNC DONE 4 downloaded, 1 failed");
+    Check(!File.Exists(VerdictOf("Kept_1")) && File.Exists(VerdictOf("Old_Barn_1")), "the last pack loses its verdict at the tool's last line");
+    Check(FabSync.Arrived(work, packs).SequenceEqual(["Stone_Walls_1", "Fences_1", "Kept_1", "Bare_1"]), "the mark the job's end goes by is not used up by this: every pack that arrived still gets on the waiting list");
+
+    // the app was killed in mid-download (nothing ran after the tool): the mark is still there at the next start, and
+    // the library's load makes up for it, unless someone holds the library (a sync that is running goes by that mark)
+    File.Delete(FabSync.ToIndex(work));
+    FabSync.Mark(work, packs, "pack.json", ["Fences_1", "Old_Barn_1"]);
+    Record("Fences_1", "3");
+    using (LibraryLock.Take(packs, "Fab sync"))
+    {
+        Check(JobFiles.AfterCutOff([idle, work], packs, index).Length == 0 && File.Exists(VerdictOf("Fences_1")) && !File.Exists(FabSync.ToIndex(work)), "while a job holds the library, nothing is made up for behind its back");
+    }
+
+    Check(JobFiles.AfterCutOff([idle, work], "", index).Length == 0 && File.Exists(VerdictOf("Fences_1")), "nor without a packs folder set");
+    Check(JobFiles.AfterCutOff([idle, work], packs, index).SequenceEqual(["Fences_1"]) && !File.Exists(VerdictOf("Fences_1")) && File.Exists(VerdictOf("Old_Barn_1")),
+        "after a sync that was cut off with nothing run after it, the next library load takes the old verdict off the packs it had put in place");
+    Check(File.ReadAllLines(FabSync.ToIndex(work)).SequenceEqual(["Fences_1"]) && JobFiles.AfterCutOff([idle, work], packs, index).Length == 0, "and they wait to be indexed; made up for once");
 }
 
 // ---- what a sync or a download says it did, and what waits to be indexed after it ----

@@ -2,7 +2,8 @@
 # The pack actions' check (needs dotnet): the removed list in a made-up library (an itch.io pack's game id, a removal
 # that could not delete everything and "Delete again"), how the app reads what tools/verify_pack.py prints, and a
 # pack's safety verdict as the app keeps it: read again when safety.json changes (a scan, a sync, an index run), taken
-# away when the pack's files are replaced, and only a finished scan counting as a verdict.
+# away when the pack's files are replaced, only a finished scan counting as a verdict, and what a scan that did not
+# see all of the pack found still shown.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 command -v dotnet >/dev/null || { echo "skipped: dotnet is not installed"; exit 0; }

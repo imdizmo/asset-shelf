@@ -20,7 +20,8 @@ public sealed partial class MainWindow
     private static readonly string[] PackArchives = [".zip", ".7z", ".rar"];
     private bool _packDropWired;
 
-    /// <summary>Called when a library is in use: who may change it gets the pack actions that write into it.</summary>
+    /// <summary>Called when a library is in use: who may change it gets the pack actions that write into it, and
+    /// what a sync that was cut off left undone to its packs is made up for.</summary>
     private void UsePackActions()
     {
         foreach (MenuItem mi in ((MenuFlyout)_fileMenu.Flyout!).Items.OfType<MenuItem>().Where(m => m.Header is AddPackEntry or AddInboxEntry))
@@ -51,6 +52,8 @@ public sealed partial class MainWindow
                 }
             });
         }
+
+        _ = AfterCutOffAsync();  // in MainWindow.Jobs.cs
     }
 
     private static string PackLine(string line) => line.Length > 9 && line[2] == ':' ? line[9..] : line;  // without the tools' HH:MM:SS
@@ -104,7 +107,8 @@ public sealed partial class MainWindow
                 ShowDetails(item);
             }
 
-            _status.Text = exit != 0 || Safety.Of(p) is not { } found ? $"{p.Title} could not be checked (see the debug log): it shows as not checked"
+            _status.Text = exit != 0 || Safety.Seen(p) is not { } found ? $"{p.Title} could not be checked (see the debug log): it shows as not checked"
+                : Safety.Unfinished(p) ? $"{p.Title}: the scan could not read all of the pack, so it still shows as not checked{(found.Findings.Count > 0 ? "; what it did find is on its page" : "")}"
                 : found.Level == "ok" ? $"{p.Title}: checked, nothing in it runs code"
                 : $"{p.Title}: checked, {found.Findings.Count} {(found.Findings.Count == 1 ? "thing" : "things")} to look at (on its page)";
         }

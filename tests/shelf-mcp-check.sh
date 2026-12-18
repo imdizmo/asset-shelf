@@ -192,12 +192,20 @@ try:
 
     # a pack whose scan could not see all of it is half unscanned: show says so, and pull refuses it like the others
     half = "Half_pqr678/fbx/fence_low/fence_low.fbx"
-    assert call("show", {"id": "Half_pqr678"})["structuredContent"]["safety"] == "incomplete"
+    assert call("show", {"id": "Half_pqr678"})["structuredContent"]["safety"] == "review (incomplete)"
     r = call("pull", {"ids": [half], "to": out, "format": "raw"})
     assert r["isError"] and "not checked for code all the way" in r["content"][0]["text"] and not os.path.exists(f"{out}/Half_pqr678"), r
     r = call("pull", {"ids": [half], "to": f"{s}/out-forced", "format": "raw", "force": True})
     assert not r.get("isError") and os.path.isfile(f"{s}/out-forced/Half_pqr678/fbx/fence_low/fence_low.fbx"), r
     ok("a pack whose scan could not see all of it: show says incomplete, pull refuses it, force: true pulls it")
+    # what such a scan did find is not lost with its verdict: a program beside the folder it could not read
+    with open(f"{s}/lib/index/Half_pqr678/safety.json", "w") as f:
+        f.write('{"level":"danger","complete":false,"findings":[{"level":"danger","rule":"Executable or library","path":"raw/setup.exe","detail":""}]}')
+    assert call("show", {"id": "Half_pqr678"})["structuredContent"]["safety"] == "danger (incomplete)"
+    r = call("pull", {"ids": [half], "to": out, "format": "raw"})
+    said = r["content"][0]["text"]
+    assert r["isError"] and "can run code (Executable or library: raw/setup.exe)" in said and "could not read all of the pack" in said and not os.path.exists(f"{out}/Half_pqr678"), r
+    ok("a program found by such a scan: show says danger (incomplete), and the refusal names it")
 
     r = call("licences", {"project": f"{s}/game"})
     d = r["structuredContent"]
@@ -327,6 +335,16 @@ has "- Source: javascript:alert(1)" "a page that is not https is not a link"
 grep -q "1 line of the list could not be read" "$s/licences.stderr" && ok "licences: a broken line is counted, on stderr" || bad "licences: a broken line is counted"
 shelf licences --project "$s/game" --out "$s/game/THIRD-PARTY.md" >/dev/null 2>&1 && [[ "$(cat "$s/game/THIRD-PARTY.md")" == "$md" ]] && ok "licences: --out writes the same text" || bad "licences: --out"
 shelf licences --project "$s/game" --out "$s/game/THIRD-PARTY.md" >/dev/null 2>&1 && ok "licences: --out replaces its own file" || bad "licences: --out replaces its own file"
+# never through a link: one lying under the name the temporary file once had ("<out>.part") is left alone with what
+# it points at, and a link where the file itself goes is refused
+echo keep > "$s/victim"; ln -s "$s/victim" "$s/game/CREDITS.md.part"
+shelf licences --project "$s/game" --out "$s/game/CREDITS.md" >/dev/null 2>&1 && [[ $(cat "$s/victim") == keep && -L "$s/game/CREDITS.md.part" && ! -L "$s/game/CREDITS.md" && "$(cat "$s/game/CREDITS.md")" == "$md" ]] \
+  && ok "licences: --out does not write through a link named like a temporary file" || bad "licences: --out wrote through a link: the file it points at holds $(head -c 60 "$s/victim")"
+[[ -z $(find "$s/game" -maxdepth 1 -name '*.part' ! -type l) ]] && ok "licences: --out leaves no temporary file" || bad "licences: --out left $(find "$s/game" -maxdepth 1 -name '*.part' ! -type l)"
+cp "$s/game/CREDITS.md" "$s/ours.md"; echo "<!-- changed -->" >> "$s/ours.md"; ln -s "$s/ours.md" "$s/game/LINKED.md"; was=$(cat "$s/ours.md")
+said=$(shelf licences --project "$s/game" --out "$s/game/LINKED.md" 2>&1 >/dev/null) && bad "licences: --out wrote where a link is" || true
+[[ $said == *"is a link"* && -L "$s/game/LINKED.md" && $(cat "$s/ours.md") == "$was" ]] && ok "licences: --out refuses a link where the file goes" || bad "licences: --out and a link where the file goes: $said"
+rm "$s/game/CREDITS.md" "$s/game/CREDITS.md.part" "$s/game/LINKED.md"
 echo "# My game" > "$s/game/README.md"
 ! shelf licences --project "$s/game" --out "$s/game/README.md" >/dev/null 2>&1 && [[ "$(cat "$s/game/README.md")" == "# My game" ]] && ok "licences: --out never replaces a file it did not write" || bad "licences: --out replaced a file it did not write"
 ! shelf licences --project "$s/out-cli-none" >/dev/null 2>&1 && ok "licences: a folder with no list is an error" || bad "licences: a folder with no list is an error"
