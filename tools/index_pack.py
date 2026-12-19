@@ -51,27 +51,30 @@ def capped(memory, cmd):
 
 
 @contextlib.contextmanager
-def host_lock(host):
-    """One editor job on the host project at a time (indexing and FBX exports share it)."""
+def host_lock(host, wait=True):
+    """One editor job on the host project at a time (indexing and FBX exports share it). With wait off, a host that
+    is taken raises BlockingIOError at once. Gives the lock file: a process that inherits it keeps the lock."""
     os.makedirs(host, exist_ok=True)
     with open(os.path.join(host, '.lock'), 'a') as f:  # 'a': never truncates a file another job holds locked
         if fcntl:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            yield
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            yield f
             return
         import msvcrt
         locked = False
         while not locked:
             try:
                 f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)  # tries for ten seconds, then raises
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)  # LK_LOCK tries for ten seconds, then raises
                 locked = True
             except OSError as e:
                 if e.errno not in (errno.EDEADLK, errno.EACCES):  # not "held by another job": go on without the lock
                     print('host lock not taken:', e, file=sys.stderr)
                     break
+                if not wait:
+                    raise BlockingIOError(e.errno, 'host in use') from e
         try:
-            yield
+            yield f
         finally:
             if locked:
                 f.seek(0)

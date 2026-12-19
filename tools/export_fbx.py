@@ -2,6 +2,7 @@
 """Export one Unreal asset to FBX, with the textures it uses as PNG, headless and lean.
 
     export_fbx.py --job job.json
+    export_fbx.py --job job.json --open    no export: the asset in Unreal's own editor for it (Niagara for an effect)
 
 job.json: {"pack": "<pack>/unreal", "asset": "/Game/X/SM_Y.SM_Y", "class": "StaticMesh", "out": "<dir>",
            "packages": ["/Game/X/SM_Y", ...the hard dependencies...], "textures": ["/Game/T/T_A.T_A", ...]}
@@ -53,6 +54,21 @@ if {quit!r}:
 '''
 
 
+# Opens the asset once the main window is up; the editor stays until the user closes it.
+OPEN_SCRIPT = '''import unreal
+state = {{'ticks': 0}}
+def tick(dt):
+    state['ticks'] += 1
+    if state['ticks'] == 30:
+        unreal.unregister_slate_post_tick_callback(handle)
+        asset = unreal.load_asset({path!r})
+        ok = asset is not None and unreal.get_editor_subsystem(unreal.AssetEditorSubsystem).open_editor_for_assets([asset])
+        unreal.log_warning('ASSETSHELF OPENED %s %s' % ({path!r}, ok))
+handle = unreal.register_slate_post_tick_callback(tick)
+'''
+OPEN_ARGS = ['-notraceserver', '-stdout']
+
+
 def make_export_host(host):
     """A bare blueprint project: engine plugins off by default (they are most of the start-up time), Python on."""
     up = os.path.join(host, 'AssetShelfExport.uproject')
@@ -68,7 +84,7 @@ def make_export_host(host):
 def stage(host, pack, packages):
     """Copies the asset's packages from the pack (on the NAS) into the host's Content, fresh each time."""
     content = os.path.join(host, 'Content')
-    assert os.path.basename(os.path.dirname(content)) == 'export-host', content  # never clear anything else
+    assert os.path.basename(os.path.dirname(content)) in ('export-host', 'open-host'), content  # never clear anything else
     shutil.rmtree(content)
     os.makedirs(content)
     src_root = os.path.join(pack, 'Content')
@@ -120,20 +136,53 @@ def default_engine():
     return max(found, key=lambda p: int(p.rsplit('.', 1)[1]), default=home)
 
 
+def open_in_editor(o, job):
+    """The asset and what it needs in a project of its own (open-host, beside the export host, so an export never
+    clears it under an open window), then Unreal's editor on it, here until the user closes it. Says how it went in
+    one "ASSETSHELF OPEN ..." line on stdout before the editor starts.
+    ponytail: one window at a time, it holds the host's lock; a second asset needs the first window closed (to open
+    more at once, talk to the running editor over Unreal's Python remote execution)."""
+    def failed(why):
+        print('ASSETSHELF OPEN failed: ' + why, flush=True)
+        sys.exit(1)
+    host = os.path.join(os.path.dirname(os.path.abspath(o.host)), 'open-host')
+    try:
+        with host_lock(host, wait=False) as lock:
+            up = make_export_host(host)
+            if not stage(host, os.path.abspath(job['pack']), job['packages']):
+                failed('none of its files are in ' + job['pack'])
+            script = os.path.join(host, 'Saved', 'asset_shelf_open.py')
+            os.makedirs(os.path.dirname(script), exist_ok=True)
+            open(script, 'w').write(OPEN_SCRIPT.format(path=job['asset']))
+            env = dict(os.environ, **{'UE-LocalDataCachePath': os.path.join(os.path.dirname(host), 'ddc')})
+            log = os.path.join(host, 'Saved', 'asset_shelf_open.log')
+            print('ASSETSHELF OPEN started, log ' + log, flush=True)
+            with open(log, 'w') as f:
+                # the editor inherits the lock file, so the host stays taken while its window is open even if this
+                # tool is stopped first
+                subprocess.run(capped('12G', [editor(o.engine), up, f'-ExecCmds=py {script}', *OPEN_ARGS]), stdout=f,
+                               stderr=subprocess.STDOUT, env=env, pass_fds=[lock.fileno()] if os.name == 'posix' else ())
+    except BlockingIOError:
+        failed('the effect opened before is still open in Unreal: close that Unreal window first')
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument('--engine', default=default_engine())
     a.add_argument('--host', default=os.path.expanduser('~/.cache/asset-shelf/export-host'))
     a.add_argument('--job', required=True)
+    a.add_argument('--open', action='store_true', help="no export: open the asset in Unreal's editor, in a window that stays")
     o = a.parse_args()
     job = json.load(open(o.job))
+    if not re.fullmatch(r'/Game/[^\s"\'=+]+', job['asset']):
+        sys.exit('refusing asset path ' + job['asset'])
+    if o.open:
+        return open_in_editor(o, job)
     out = os.path.abspath(job['out'])
     if os.path.exists(os.path.join(out, '.done')):
         os.utime(out)
         print('ASSETSHELF EXPORT reused', out)
         return
-    if not re.fullmatch(r'/Game/[^\s"\'=+]+', job['asset']):
-        sys.exit('refusing asset path ' + job['asset'])
     t0 = time.time()
     with host_lock(o.host):
         up = make_export_host(o.host)

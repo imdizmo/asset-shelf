@@ -7,7 +7,8 @@
 # arriving while an indexer is being started still stops it, that removed packs are left alone, that every pack is
 # scanned before an indexer opens it and a raw pack again after its archives were unpacked, that a raw pack has no
 # verdict until that second scan is done, that --unreal refuses a pack rated "danger", that a Python folder is never
-# linked into the host project, and that index_pack.py and export_fbx.py load where there is no fcntl (Windows).
+# linked into the host project, that export_fbx.py --open starts the editor on a project of its own and one window at
+# a time, and that index_pack.py and export_fbx.py load where there is no fcntl (Windows).
 set -euo pipefail
 command -v python3 >/dev/null || { echo "skipped: python3 is not installed"; exit 0; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -350,6 +351,49 @@ with contextlib.redirect_stdout(io.StringIO()):
     roots = index_pack.mount(host, pack)
 assert roots == ['/Game/Meshes'] and os.listdir(os.path.join(host, 'Content')) == ['Meshes'], roots
 print('ok a Python folder is not linked into the host project')
+PY
+
+# export_fbx.py --open, with a stand-in for Unreal's editor: only the asset's own packages are copied, into a project
+# of its own (open-host, not the export host), the editor is started on it with the script that opens the asset,
+# and while that window is open a second asset is refused instead of clearing the project under it
+python3 -I - "$root/tools" "$s/open" <<'PY'
+import json, os, subprocess, sys, time
+tools, s = sys.argv[1], sys.argv[2]
+sys.path.insert(0, tools)
+import export_fbx
+ed = export_fbx.editor(s + '/engine')
+os.makedirs(os.path.dirname(ed))
+open(ed, 'w').write('#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$1")/started"\nwhile [ ! -e "$(dirname "$1")/close" ]; do sleep 0.1; done\n')
+os.chmod(ed, 0o755)
+for rel in ('FX/NS_Fire.uasset', 'FX/M_Fire.uasset', 'Other/SM_Rock.uasset'):
+    os.makedirs(os.path.dirname(f'{s}/pack/Content/{rel}'), exist_ok=True)
+    open(f'{s}/pack/Content/{rel}', 'w').write('x')
+json.dump({'pack': s + '/pack', 'asset': '/Game/FX/NS_Fire.NS_Fire', 'packages': ['/Game/FX/NS_Fire', '/Game/FX/M_Fire', '/Game/../Other/SM_Rock']},
+          open(s + '/job.json', 'w'))
+# no memory cap here: a CI runner has systemd-run but no user session
+tool = [sys.executable, '-I', '-c', 'import sys; sys.path.insert(0, sys.argv.pop(1)); import export_fbx; export_fbx.capped = lambda memory, cmd: cmd; export_fbx.main()',
+        tools, '--engine', s + '/engine', '--host', s + '/export-host', '--job', s + '/job.json', '--open']
+first = subprocess.Popen(tool, stdout=subprocess.PIPE, text=True)
+said = first.stdout.readline()
+assert said.startswith('ASSETSHELF OPEN started'), said
+host = s + '/open-host'
+for _ in range(100):
+    if os.path.exists(host + '/started'):
+        break
+    time.sleep(0.1)
+args = open(host + '/started').read().split('\n')
+assert args[0] == host + '/AssetShelfExport.uproject' and args[1] == f'-ExecCmds=py {host}/Saved/asset_shelf_open.py', args
+assert "'/Game/FX/NS_Fire.NS_Fire'" in open(host + '/Saved/asset_shelf_open.py').read()
+assert sorted(os.listdir(host + '/Content/FX')) == ['M_Fire.uasset', 'NS_Fire.uasset'] and os.listdir(host + '/Content') == ['FX']
+assert not os.path.exists(s + '/export-host')
+second = subprocess.run(tool, capture_output=True, text=True)
+assert second.returncode == 1 and second.stdout.startswith('ASSETSHELF OPEN failed: ') and 'still open' in second.stdout, second
+assert os.path.exists(host + '/Content/FX/NS_Fire.uasset')
+open(host + '/close', 'w').close()
+assert first.wait(10) == 0
+with export_fbx.host_lock(host, wait=False):
+    pass
+print('ok export_fbx.py --open: a project of its own, only the asset\'s packages, one window at a time')
 PY
 
 # where there is no fcntl (Windows), index_pack.py and export_fbx.py must still load, and the host lock is taken

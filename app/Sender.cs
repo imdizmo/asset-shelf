@@ -297,6 +297,41 @@ public static class Sender
         }
     }
 
+    /// <summary>Opens an Unreal asset in Unreal's own editor for it (Niagara for an effect): tools/export_fbx.py --open
+    /// copies the asset and what it needs into a small project of its own and starts the editor there, which stays
+    /// until the user closes it. Returns once the editor is starting.</summary>
+    public static async Task OpenInUnrealAsync(Item item, Settings settings, Func<Task<string>> engine)
+    {
+        string unreal = await engine().ConfigureAwait(false);
+        string jobFile = Path.Combine(Path.GetDirectoryName(Outbox())!, "open", $"{DateTime.Now:yyyyMMdd-HHmmss-fff}.unreal.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(jobFile)!);
+        await File.WriteAllTextAsync(jobFile, JsonSerializer.Serialize(new
+        {
+            pack = Path.Combine(item.Pack.FilesDir, "unreal"),
+            asset = item.Path,
+            packages = Library.Needs(item).Select(i => i.Package).Prepend(item.Package).ToList(),
+        })).ConfigureAwait(false);
+        // not disposed, not waited for: the tool runs on for as long as the editor's window is open
+        Process p = Process.Start(new ProcessStartInfo(Run.Python(settings))
+        {
+            ArgumentList = { "-I", "-u", Path.Combine(settings.Tools, "export_fbx.py"), "--engine", unreal, "--job", jobFile, "--open" },
+            RedirectStandardOutput = true,
+        })!;
+        const string Mark = "ASSETSHELF OPEN ", Failed = Mark + "failed: ";
+        string? line;
+        do
+        {
+            line = await p.StandardOutput.ReadLineAsync().ConfigureAwait(false);
+        }
+        while (line is not null && !line.StartsWith(Mark, StringComparison.Ordinal));
+        File.Delete(jobFile);
+        Log.Write("unreal", $"open {item.Name} ({item.Class}): {line ?? "the tool ended without an answer"}");
+        if (line is null || line.StartsWith(Failed, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(line?[Failed.Length..] ?? "Unreal could not be started (see the log, Ctrl+Shift+L)");
+        }
+    }
+
     /// <summary>Exports an Unreal asset to FBX and hands it to the open Blender.</summary>
     public static async Task<string> UnrealToBlenderAsync(Item item, Settings settings, Func<Task<string>> engine, string? provenance = null)
     {

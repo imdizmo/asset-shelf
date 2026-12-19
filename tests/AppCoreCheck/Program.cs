@@ -5,6 +5,7 @@
 //     a folder that is already there is only called a failed send when it looks like one
 //   - tools: both pipes read at once, a time limit that stops the whole tree, a parent that outlives a child killed
 //     for memory
+//   - Open in Niagara: the tool's answer comes back (starting, or why not), with a stand-in for Unreal's editor
 // Run: tests/app-core-check.sh (it gives the scratch folder as the only argument).
 using System.Diagnostics;
 using System.Text.Json;
@@ -230,6 +231,52 @@ else
     {
         Check(oom.Out.Contains("child=137", StringComparison.Ordinal) && oom.Out.Contains("survived", StringComparison.Ordinal), $"a parent outlives a child killed for memory (said: {oom.Out.Trim().ReplaceLineEndings(", ")})");
     }
+}
+
+// ---- open an effect in Unreal -----------------------------------------------------------------------------------
+// the real tools/export_fbx.py --open, a stand-in for the editor (it ends at once) and a home folder of its own, so
+// the project it fills is not the user's ~/.cache/asset-shelf/open-host
+string open = Path.Combine(s, "open"), fxPacks = Path.Combine(open, "packs"), fxIndex = Path.Combine(open, "index");
+string standIn = Path.Combine(open, "engine", "Engine", "Binaries", "Linux", "UnrealEditor");
+Directory.CreateDirectory(Path.GetDirectoryName(standIn)!);
+File.WriteAllText(standIn, "#!/bin/sh\nexit 0\n");
+File.SetUnixFileMode(standIn, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+Directory.CreateDirectory(Path.Combine(fxIndex, "Fx_1"));
+File.WriteAllText(Path.Combine(fxIndex, "Fx_1", "index.json"), """
+    {"assets":[
+     {"path":"/Game/FX/NS_Fire.NS_Fire","package":"/Game/FX/NS_Fire","name":"NS_Fire","class":"NiagaraSystem","tags":{}},
+     {"path":"/Game/FX/NS_Gone.NS_Gone","package":"/Game/FX/NS_Gone","name":"NS_Gone","class":"NiagaraSystem","tags":{}}]}
+    """);
+Directory.CreateDirectory(Path.Combine(fxPacks, "Fx_1", "unreal", "Content", "FX"));
+File.WriteAllText(Path.Combine(fxPacks, "Fx_1", "unreal", "Content", "FX", "NS_Fire.uasset"), "x");
+Library fx = Library.Load(fxPacks, fxIndex);
+Item Effect(string name) => fx.Items.Single(i => i.Name == name);
+Check(Effect("NS_Fire") is { Kind: "VFX", Raw: false }, "a Niagara system is an effect (the Open in Niagara button is for those)");
+string? home = Environment.GetEnvironmentVariable("HOME"), outbox = Environment.GetEnvironmentVariable("ASSET_SHELF_OUTBOX");
+Environment.SetEnvironmentVariable("HOME", Path.Combine(open, "home"));
+Environment.SetEnvironmentVariable("ASSET_SHELF_OUTBOX", Path.Combine(open, "outbox"));
+Task<string> Engine() => Task.FromResult(Path.Combine(open, "engine"));
+try
+{
+    try
+    {
+        await Sender.OpenInUnrealAsync(Effect("NS_Gone"), new Settings(), Engine);
+        Check(false, "an effect whose files are not in the pack is not opened");
+    }
+    catch (InvalidOperationException e)
+    {
+        Check(e.Message.StartsWith("none of its files are in ", StringComparison.Ordinal), $"an effect whose files are not in the pack: the tool's reason is passed on (said: {e.Message})");
+    }
+
+    await Task.Delay(500);  // the tool that just answered gives the project back as it ends
+    await Sender.OpenInUnrealAsync(Effect("NS_Fire"), new Settings(), Engine);
+    Check(File.Exists(Path.Combine(open, "home", ".cache", "asset-shelf", "open-host", "Content", "FX", "NS_Fire.uasset")), "an effect is copied into the project made for it, and the app goes on once the editor is starting");
+    Check(Directory.GetFiles(Path.Combine(open, "open"), "*.json").Length == 0, "the job files are cleared away");
+}
+finally
+{
+    Environment.SetEnvironmentVariable("HOME", home);
+    Environment.SetEnvironmentVariable("ASSET_SHELF_OUTBOX", outbox);
 }
 
 Console.WriteLine("all passed");

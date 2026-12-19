@@ -236,7 +236,7 @@ finds and pulls assets the same way, and never copies from the library by hand.
 | `tools/index_raw.py` | indexes one pack of loose files with headless Blender; unpacks its archives within limits |
 | `tools/safety_scan.py` | lists what in a pack can run code (startup scripts, binaries, shortcuts, C++, plugins, engine scripts, config commands, links that open anything but a web page) and what it could not look into (archives it does not open, folders it could not read) |
 | `tools/add_pack.py` | adds your own folder or archive (.zip, .7z, .rar) as a loose-file pack, or everything in the library's `inbox/` with `--inbox`; never follows links, never writes over a pack |
-| `tools/export_fbx.py` | exports one Unreal asset to FBX and its textures, in a small throwaway project |
+| `tools/export_fbx.py` | exports one Unreal asset to FBX and its textures, in a small throwaway project; `--open` shows it in Unreal's own editor instead (Open in Niagara) |
 | `tools/fab_sync.py` | Epic sign-in and the Fab library sync |
 | `tools/itch_sync.py` | itch.io sign-in and library sync; a renamed game stays in its folder, `--failed <file>` lists the packs that failed, a `--free` game that was removed comes off the removed list when it is in the library |
 | `tools/sync_safe.py` | what the Fab and KitBash3D syncs share: the safe swap of an updated pack, files written whole, redirects without the sign-in headers, disk-space and size limits, the failure report; and what every download tool uses: a pack whose files were replaced loses the safety verdict of the old ones |

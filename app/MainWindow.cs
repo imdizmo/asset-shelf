@@ -2015,6 +2015,15 @@ public sealed partial class MainWindow : Window
         open.IsEnabled = item.Raw || item.Kind is "Mesh" or "Character" or "Animation";
         open.Click += async (_, _) => await OpenInBlenderAsync(item, open);
         _details.Children.Add(open);
+        if (item is { Raw: false, Kind: "VFX" })
+        {
+            // Unreal picks the editor by the asset's class: Niagara, or Cascade for an old ParticleSystem
+            Button fx = Chrome.IconTextButton("sun", item.Class == "ParticleSystem" ? "Open in Cascade" : "Open in Niagara", "Start Unreal with only this effect, in a small project of its own, and open it in its editor: watch it play and look inside. Nothing is added to your Unreal project, and changes made there are not kept.");
+            fx.HorizontalAlignment = HorizontalAlignment.Stretch;
+            fx.Margin = new Thickness(10, -4, 10, 10);
+            fx.Click += async (_, _) => await OpenInUnrealAsync(item, fx);
+            _details.Children.Add(fx);
+        }
         if (MeshPrep.Takes(item) && MeshPrep.Available(_settings))
         {
             // optional: only where Blender is; nothing changes without it
@@ -2645,6 +2654,32 @@ public sealed partial class MainWindow : Window
             _status.Text = $"{item.Name}: opening in a new Blender window…";
         }
         catch (InvalidOperationException e)
+        {
+            _status.Text = $"{item.Name}: {e.Message}";
+        }
+        finally
+        {
+            Idle();
+            button.IsEnabled = true;
+        }
+    }
+
+    private async Task OpenInUnrealAsync(Item item, Button button)
+    {
+        if (!await FetchAsync([item]))
+        {
+            return;
+        }
+
+        button.IsEnabled = false;
+        _status.Text = $"{item.Name}: copying it out of the pack…";
+        Busy(null);
+        try
+        {
+            await Sender.OpenInUnrealAsync(item, _settings, UnrealEngine);
+            _status.Text = $"{item.Name}: Unreal is starting (its window takes a minute or so)…";
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
         {
             _status.Text = $"{item.Name}: {e.Message}";
         }
