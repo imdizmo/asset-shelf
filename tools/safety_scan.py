@@ -389,7 +389,8 @@ def _check():
             assert level({'raw/' + name: json.dumps({'PreBuildSteps': {'Win64': ['calc.exe']}})})[0] == 'danger', name
             assert level({'raw/a.zip': zipped(['Proj\\' + name])})[0] == 'review', name
         assert level({'unreal/Content/Python/init_unreal.py.': ''})[0] == 'danger'
-        assert level({'raw/.gitignore': 'x', 'raw/.hidden': 'x', 'raw/notes.': 'x', 'raw/...': 'x'}) == ('ok', [])
+        # Windows cannot hold a file named '...'
+        assert level({'raw/.gitignore': 'x', 'raw/.hidden': 'x', 'raw/notes.': 'x', **({} if os.name == 'nt' else {'raw/...': 'x'})}) == ('ok', [])
         assert [ending(n) for n in ('Setup.EXE', 'a/b/.Sh', 'a\\b\\run.BAT', 'a.b/readme', 'a.tar.gz', '..exe', 'a.exe. ', 'a\\.exe', '. .')] \
             == ['.exe', '.sh', '.bat', '', '.gz', '.exe', '.exe', '.exe', '']
 

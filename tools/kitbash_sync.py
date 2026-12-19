@@ -471,7 +471,7 @@ def _check():
             """What the kit is now: its version, its file, and what lies in its folder."""
             f = os.path.join(pack, 'unreal', 'Content', 'Kit', 'a.uasset')
             return (json.load(open(os.path.join(pack, 'kitbash.json')))['version'], open(f).read() if os.path.exists(f) else None,
-                    sorted(os.path.join(r, n)[len(pack) + 1:] for r, _, fs in os.walk(pack) for n in fs))
+                    sorted(os.path.join(r, n)[len(pack) + 1:].replace(os.sep, '/') for r, _, fs in os.walk(pack) for n in fs))
         whole = ['kitbash.json', 'unreal/Content/Kit/a.uasset']
 
         verdict = os.path.join(index, 'kitbash_alpha', 'safety.json')

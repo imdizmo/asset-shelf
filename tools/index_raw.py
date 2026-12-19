@@ -118,6 +118,12 @@ def fits(count, size, biggest, left, entry, entries):
         raise OverBudget(f'more than the {amount(left)} this pack may still take')
 
 
+def within(path, raw):
+    """An asset's path in the index: under the pack's raw folder, with '/' on every system, so an index made on
+    Windows reads the same on Linux (and its pictures, named after this path, are found)."""
+    return os.path.relpath(path, raw).replace(os.sep, '/')
+
+
 def on_disk(folder, left, entry, entries, meanwhile=None):
     """What a folder really holds, links not followed: (bytes, whether a link is among it). Raises OverBudget as soon
     as it is seen to be over the limits, so a huge tree is not walked to its end. meanwhile is called once a second
@@ -136,7 +142,8 @@ def on_disk(folder, left, entry, entries, meanwhile=None):
                 elif e.is_dir(follow_symlinks=False):
                     todo.append(e.path)
                 else:
-                    n = e.stat(follow_symlinks=False).st_size
+                    # asked of the file itself: Windows lists a file that is still being written with an old size
+                    n = os.lstat(e.path).st_size
                     size += n
                 fits(count, size, n, left, entry, entries)
                 if meanwhile and time.monotonic() - called >= 1:
@@ -301,7 +308,7 @@ def materials(raw, out, images):
     cover = next((os.path.join(out, c) for c in ('cover.png', 'cover.jpg') if os.path.exists(os.path.join(out, c))), None)
     found = []
     for d, maps in sorted(by_dir.items()):
-        rel = os.path.relpath(d, raw)
+        rel = within(d, raw)
         a = {'path': rel, 'package': rel, 'name': os.path.basename(os.path.dirname(raw)) if rel in ('.', 'textures', 'material') else os.path.basename(d),
              'class': 'Material', 'source': 'raw', 'format': 'maps', 'tags': {'Maps': str(len(maps))}, 'deps': [], 'soft': [], 'refs': []}
         if cover:
@@ -346,8 +353,8 @@ def sheets(raw, out, images, models, size):
     for d, pics in sorted(by_dir.items()):
         if d in near_model or os.path.dirname(d) in near_model or (not models and is_material(pics)):
             continue
-        rel = os.path.relpath(d, raw)
-        parts = rel.split(os.sep)
+        rel = within(d, raw)
+        parts = rel.split('/')
         a = {'path': rel, 'package': rel, 'name': ' / '.join(parts[-2:]) if len(parts) > 2 else parts[-1], 'class': 'Texture2D',
              'source': 'raw', 'format': 'pictures', 'tags': {'Pictures': str(len(pics))}, 'deps': [], 'soft': [], 'refs': []}
         thumb = os.path.join(out, 'thumbs', hashlib.md5(rel.encode()).hexdigest() + '.png')
@@ -431,7 +438,7 @@ def main():
     models = one_format(models)
     jobs = []
     for p in models:
-        rel = os.path.relpath(p, raw)
+        rel = within(p, raw)
         name = hashlib.md5(rel.encode()).hexdigest() + '.png'
         jobs.append({'file': rel, 'abs': p, 'thumb': os.path.join(out, 'thumbs', name)})
     job = os.path.join(out, 'blender_job.json')
