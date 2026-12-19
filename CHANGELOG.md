@@ -48,6 +48,8 @@ Entries before 0.2.0 were written afterwards, from the git history.
 
 ### Fixed
 
+- On Windows, a pack of loose files indexed there now gets the same asset paths (with `/`) and picture names as on Linux, so a library indexed on one system reads the same on the other. Packs indexed on Windows before need indexing again.
+- On Windows, an archive that unpacks to more than its pack may take is now stopped while 7z writes it: a file that is still being written was measured at an old size, and where `7z` is a launcher (Chocolatey's) only the launcher was stopped.
 - One pack whose `index.json` or `pack.json` cannot be read (a stopped index run leaves exactly that) no longer empties the whole library or leaves a reload on "Reading the library…". The pack shows in the Packs view under **Not shown properly** with the reason ("its index could not be read"), also in its details, and the rest of the library loads as usual.
 - A pack's `index.json`, and the free sources' `free.json`, `pack.json`, `provenance.json` and catalog, are written whole or not at all: an index run that is stopped half-way no longer leaves a broken file that counts as indexed. **File > Index new packs** indexes a pack again when its index file is empty or was cut short, instead of answering that there is nothing to do. (An index that is damaged in another way still needs `index_library.py --redo`.)
 - When Blender is stopped for using too much memory during an index run, only Blender stops: the indexer goes on with the next file instead of dying with it and stalling on the same pack next time (Linux, systemd 253 or later).
