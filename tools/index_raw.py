@@ -91,11 +91,11 @@ def unpack(raw, total=UNPACK_TOTAL, entry=UNPACK_ENTRY, entries=UNPACK_ENTRIES):
             size, links = on_disk(part, left, entry, entries)
         except OverBudget as e:
             print(f'not unpacked (over the size limit: {e}):', f)
-            shutil.rmtree(part, ignore_errors=True)
+            clear(part)
             continue
         except Exception as e:
             print(f'not unpacked: {f} ({type(e).__name__})')
-            shutil.rmtree(part, ignore_errors=True)
+            clear(part)
             continue
         if links:
             print('not unpacked (it brought links along):', f)  # whatever the listing said: nothing of it is kept
@@ -201,6 +201,66 @@ def free_bytes(folder):
         return None
 
 
+def clear(folder):
+    """Deletes the folder an unpacker was stopped in; whether it is gone. On Windows a file stays taken for a moment
+    after the process that wrote it has ended (0.8 s was seen), so it is tried for five seconds there; what is left
+    then goes when the archive is tried again."""
+    for _ in range(50 if os.name == 'nt' else 1):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.exists(folder):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def job_of(p):
+    """Windows: puts a process that was started suspended into a job object of its own and lets it run. Returns what
+    ends it and everything it has started, at once, and waits until they are gone (so their files can be deleted).
+    '7z' can be a launcher there (Chocolatey's, Scoop's) that starts the real 7z.exe: ending only the launcher
+    leaves 7z writing, and taskkill /T takes seconds to act, in which 7z writes on. The job also ends them when
+    this tool dies. Where the job cannot be set up, 7z is not started at all: it would run without a way to stop it."""
+    import ctypes
+    c = ctypes
+
+    class Basic(c.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+        _fields_ = [('process_time', c.c_int64), ('job_time', c.c_int64), ('flags', c.c_uint32),
+                    ('least', c.c_size_t), ('most', c.c_size_t), ('processes', c.c_uint32), ('affinity', c.c_size_t),
+                    ('priority', c.c_uint32), ('scheduling', c.c_uint32)]
+
+    class Extended(c.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [('basic', Basic), ('io', c.c_uint64 * 6), ('memory', c.c_size_t * 4)]
+    k = c.WinDLL('kernel32', use_last_error=True)
+    k.CreateJobObjectW.restype = c.c_void_p
+    limits = Extended()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    job, h = c.c_void_p(k.CreateJobObjectW(None, None)), c.c_void_p(int(p._handle))
+    if not (job and k.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits))
+            and k.AssignProcessToJobObject(job, h) and c.WinDLL('ntdll').NtResumeProcess(h) == 0):
+        error = c.get_last_error()
+        p.kill()  # it has not run yet, or not been let run
+        p.wait()
+        if job:
+            k.CloseHandle(job)
+        raise OSError(f'7z could not be put where it can be stopped (Windows error {error}), so it was not run')
+
+    def end():
+        k.TerminateJobObject(job, 1)  # fails only when all of them have ended already, which the count below tells
+        info = (c.c_uint32 * 12)()  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION; [10] is ActiveProcesses
+        until = time.monotonic() + 10
+        try:
+            while True:
+                if not k.QueryInformationJobObject(job, 1, info, 48, None):
+                    raise OSError(f'7z may still be running: its job cannot be read (Windows error {c.get_last_error()})')
+                if not info[10]:
+                    return
+                if time.monotonic() > until:
+                    raise OSError('7z is still running ten seconds after it was ended')
+                time.sleep(0.02)
+        finally:
+            k.CloseHandle(job)  # ends what is left, too
+    return end
+
+
 def un7z(src, part, left, entry, entries, first=1, most=LOOK_EVERY, margin=UNPACK_MARGIN, free=free_bytes):
     """7z writes the files itself, so the folder is looked at while it works (first after `first` seconds): an
     archive that turns out larger than it declared, or that declared nothing (a bare compressed stream has no size
@@ -215,7 +275,10 @@ def un7z(src, part, left, entry, entries, first=1, most=LOOK_EVERY, margin=UNPAC
         now = free(where)
         if before is not None and now is not None and before - now > left + margin:
             raise OverBudget('the disk filled up faster than this pack may take')
-    p = subprocess.Popen(['7z', 'x', '-aos', '-bd', '-o' + part, src], stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    nt = os.name == 'nt'
+    p = subprocess.Popen(['7z', 'x', '-aos', '-bd', '-o' + part, src], stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                         creationflags=4 if nt else 0)  # 4: CREATE_SUSPENDED, job_of lets it run
+    end = job_of(p) if nt else None  # raises with 7z ended
     try:
         pause, looked = first, time.monotonic()
         while True:
@@ -235,17 +298,11 @@ def un7z(src, part, left, entry, entries, first=1, most=LOOK_EVERY, margin=UNPAC
             # looking takes a twentieth of the time, unless that would leave 7z unwatched for longer than `most`
             pause = min(most, max(first, 20 * (looked - began)))
     finally:
+        if end:
+            end()  # also when 7z ended by itself: the job's handle is closed there
         if p.poll() is None:
-            if os.name == 'nt':
-                # '7z' can be a launcher there (Chocolatey's) that starts the real 7z.exe: ending only the launcher
-                # leaves 7z writing. taskkill ends both.
-                # ponytail: it does not wait for them, hence the pause before the caller clears the folder; a job
-                # object would end them for certain
-                os.system(f'taskkill /F /T /PID {int(p.pid)} >NUL 2>&1')
-                time.sleep(1)
-            if p.poll() is None:
-                p.kill()
-            p.wait()
+            p.kill()
+        p.wait()
 
 
 def plain_archive(src, entries=UNPACK_ENTRIES):
@@ -682,7 +739,7 @@ def _check():
             except OverBudget:
                 pass
             assert on_disk(part, 1 << 30, 1 << 30, 5)[0] < 512 << 20, 'it was not stopped while it wrote'
-            shutil.rmtree(part)
+            assert clear(part), 'what the stopped 7z wrote could not be deleted: is it still running?'
         # How 7z is watched, with a stand-in for 7z that never ends by itself: only the watching can stop it.
         # A look at a large folder takes long, and the wait for the next one grew with it without a ceiling (twenty
         # times as long: 4 s after each look here), all of it time in which nothing was measured. Now a wait ends
