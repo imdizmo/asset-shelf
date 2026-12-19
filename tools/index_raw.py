@@ -236,7 +236,15 @@ def un7z(src, part, left, entry, entries, first=1, most=LOOK_EVERY, margin=UNPAC
             pause = min(most, max(first, 20 * (looked - began)))
     finally:
         if p.poll() is None:
-            p.kill()
+            if os.name == 'nt':
+                # '7z' can be a launcher there (Chocolatey's) that starts the real 7z.exe: ending only the launcher
+                # leaves 7z writing. taskkill ends both.
+                # ponytail: it does not wait for them, hence the pause before the caller clears the folder; a job
+                # object would end them for certain
+                os.system(f'taskkill /F /T /PID {int(p.pid)} >NUL 2>&1')
+                time.sleep(1)
+            if p.poll() is None:
+                p.kill()
             p.wait()
 
 
