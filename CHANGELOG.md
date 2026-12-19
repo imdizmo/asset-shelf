@@ -5,7 +5,7 @@ own list: [server/CHANGELOG.md](server/CHANGELOG.md). Each release's notes on Gi
 
 Entries before 0.2.0 were written afterwards, from the git history.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-19
 
 ### New
 

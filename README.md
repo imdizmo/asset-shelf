@@ -89,7 +89,7 @@ unpack anywhere; run `AssetShelf` (`AssetShelf.exe`), and on Linux `./install-de
 with its icon (run it again after moving the folder; `--remove` takes it out). .NET and Python are included. Blender, Python and
 Unreal are found on the `PATH` or set in `settings.json` (`Blender`). Windows builds are made by the same CI but not yet tested on Windows; reports are welcome.
 
-From the release after 0.7.0 on, each release also has a `SHA256SUMS` file: put it beside what you downloaded and run
+From 0.8.0 on, each release also has a `SHA256SUMS` file: put it beside what you downloaded and run
 `sha256sum -c --ignore-missing SHA256SUMS` (on Windows, `Get-FileHash <file> -Algorithm SHA256` in PowerShell and
 compare with that file's line).
 
